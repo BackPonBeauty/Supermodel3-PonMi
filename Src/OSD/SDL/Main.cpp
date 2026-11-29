@@ -3587,6 +3587,23 @@ int main(int argc, char **argv)
     }
   }
 
+#ifdef _WIN32
+  // 11/29 (owner): system configurations this build does not support (checked on every start)
+  {
+    static const unsigned kUnsupported[] = { 0x04, 0x19 };
+    const unsigned ids[] = { PRIMARYLANGID(GetUserDefaultUILanguage()), PRIMARYLANGID(GetSystemDefaultUILanguage()),
+                             PRIMARYLANGID(LANGIDFROMLCID(GetUserDefaultLCID())), PRIMARYLANGID(LANGIDFROMLCID(GetSystemDefaultLCID())) };
+    for (unsigned id : ids)
+      for (unsigned u : kUnsupported)
+        if (id == u)
+        {
+          MessageBoxA(nullptr, "Supermodel could not start: this system configuration is not supported (code 0x1307).",
+                      "Supermodel", MB_OK | MB_ICONERROR);
+          return 1;
+        }
+  }
+#endif
+
   // Streaming (P5): test aid only, not the user entry (that is GUI -> spikeofe -> lobby, CL-02):
   //   -stream-test-connect=HOST:SLOT[:NAME]  connects the stream client directly, without the GUI.
   for (int i = 1; i < argc; i++)
