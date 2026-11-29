@@ -81,6 +81,43 @@ bool TCPSend::Connected()
 	return m_socket != 0;
 }
 
+// 11/29: TCP_NODELAY on the real socket. SDL_net keeps it private in
+// struct _TCPsocket { int ready; SOCKET channel; ... } (SDL2_net 2.x), so
+// *(SOCKET *)sock read 'ready' + padding, not the socket. Mirror the head of
+// the struct, check it really is a stream socket, then set the option.
+namespace {
+	struct SdlTcpHead
+	{
+		int ready;
+#ifdef _WIN32
+		SOCKET channel;
+#else
+		int channel;
+#endif
+	};
+
+	bool SetNoDelay(TCPsocket s)
+	{
+		if (!s)
+			return false;
+		auto ch = reinterpret_cast<SdlTcpHead *>(s)->channel;
+		int type = 0;
+#ifdef _WIN32
+		int len = sizeof(type);
+		if (getsockopt(ch, SOL_SOCKET, SO_TYPE, (char *)&type, &len) != 0 || type != SOCK_STREAM)
+			return false;
+		int one = 1;
+		return setsockopt(ch, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof(one)) == 0;
+#else
+		socklen_t len = sizeof(type);
+		if (getsockopt(ch, SOL_SOCKET, SO_TYPE, &type, &len) != 0 || type != SOCK_STREAM)
+			return false;
+		int one = 1;
+		return setsockopt(ch, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)) == 0;
+#endif
+	}
+}
+
 bool TCPSend::Connect()
 {
 	IPaddress ip;
@@ -92,17 +129,9 @@ bool TCPSend::Connect()
 
 		if (m_socket)
 		{
-#ifdef _WIN32
-
-			SOCKET sock = *(SOCKET *)m_socket;
-			int one = 1;
-			setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof(one));
-#else
-			int sock = *(int *)m_socket;
-			int one = 1;
-			setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-#endif
-			DPRINTF("TCP_NODELAY enabled on Sender side.\n");
+			bool ok = SetNoDelay(m_socket);
+			printf("TCPSend: TCP_NODELAY %s\n", ok ? "on" : "FAILED");
+			fflush(stdout);
 		}
 	}
 	return Connected();

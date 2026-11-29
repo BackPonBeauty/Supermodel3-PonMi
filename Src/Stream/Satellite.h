@@ -18,11 +18,13 @@
 // ---------------------------------------------------------------------------------------------------------
 struct SatLinkEvent
 {
-  enum Type { Link, Frame, Broken };
+  enum Type { Link, Frame, Broken, Inputs };
   Type type = Frame;
   int numMachines = 0;                      // Link / Frame
   int node = 0;                             // Link: the sender's own node (its machine index + 1); 08 on the ring
   std::vector<std::vector<char>> segs;      // Frame: as 08 sent them; segs[i] = node (N - i)'s data
+                                            // Inputs (11/29): segs[0] = the host node's input record, the 0x20
+                                            // bytes at kSatInputOffset of its segment (comm RAM byte order)
 };
 
 bool SatelliteTapStart(int portIn, const std::string &addrOut, int portOut);
@@ -34,6 +36,8 @@ void SatelliteTapFeedReset();                  // a new connection: parse from t
 void SatelliteTapFeedBroken();                 // the connection is gone: "link broken" to the clone
 int SatelliteTapRelayState();               // 0 off, 1 connecting to 01, 2 waiting for 08, 3 relaying
 int SatelliteTapBacklog();                  // events not taken yet
+int SatelliteTapInputsBacklog();            // 11/29: of them, the early input records (netlink "NLIR")
+void SatelliteTapWaitAny(int timeoutMs);    // 11/29: sleep until an event is queued (or the time is up)
 bool SatelliteTapPop(SatLinkEvent &e, int timeoutMs);
 
 // Shared between the clone's net board (writes) and Model3.cpp (reads, before every main board frame).

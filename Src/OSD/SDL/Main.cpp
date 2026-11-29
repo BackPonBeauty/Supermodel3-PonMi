@@ -92,6 +92,7 @@
 #include "Stream/StreamClient.h"
 #include "Stream/Version.h"
 #include "Stream/RoomPassword.h"
+#include "Stream/Ticket.h"
 #include "SDLIncludes.h"
 #include "Debugger/SupermodelDebugger.h"
 #ifndef SUPERMODEL_OSX
@@ -2004,12 +2005,32 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
       s_nlPadInputs = nullptr;
     // 11/24: with no frame of the host's in hand (NetlinkBuffer = 0, or the line is late) the net board would block
     // inside RunFrame; wait here instead (up to 40 ms, then the net board waits as before), reading the pad meanwhile
-    if (s_nlPadInputs && !paused && SatelliteTapBacklog() == 0)
+    // 11/29: the frame needs only node k's input record of it (the host sends it before its ring loop) - take it
+    // here, before the frame, instead of waiting for the host's next frame at the end of the one before. While
+    // waiting, wake as soon as something comes (not every 1 ms tick), reading the pad at least every 1 ms.
+    CSimNetBoard *nlBoard = nullptr;
+    if (s_nlPadInputs && !paused)
+      if (CModel3 *m3 = dynamic_cast<CModel3 *>(Model3))
+        nlBoard = dynamic_cast<CSimNetBoard *>(m3->GetNetBoard());
+    if (nlBoard && nlBoard->CloneEarly())
+    {
+      if (!nlBoard->CloneInputsReady())
+      {
+        uint64_t until = SDL_GetPerformanceCounter() + s_perfCounterFrequency * 40 / 1000;
+        while (!nlBoard->CloneInputsReady() && SDL_GetPerformanceCounter() < until)
+        {
+          SatelliteTapWaitAny(1);
+          NetlinkPadPeek();
+        }
+      }
+      nlBoard->CloneBeginFrame();   // (waits on if 40 ms went by)
+    }
+    else if (s_nlPadInputs && !paused && SatelliteTapBacklog() == 0)
     {
       uint64_t until = SDL_GetPerformanceCounter() + s_perfCounterFrequency * 40 / 1000;
       while (SatelliteTapBacklog() == 0 && SDL_GetPerformanceCounter() < until)
       {
-        SDL_Delay(1);
+        SatelliteTapWaitAny(1);
         NetlinkPadPeek();
       }
     }
@@ -2447,7 +2468,11 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
     // shows as judder); 2 for a shaky line.
     bool throttleNow = s_runtime_config["Throttle"].ValueAs<bool>();
     if (NetlinkClientOn())
-      throttleNow = SatelliteTapBacklog() <= s_netlinkBuffer && s_netlinkBuffer > 0;
+    {
+      // 11/29: a NETLINK client counts the frames in hand by their early input records (the satellite: frames)
+      int inHand = NetlinkClientIsWatch() ? SatelliteTapBacklog() : SatelliteTapInputsBacklog();
+      throttleNow = inHand <= s_netlinkBuffer && s_netlinkBuffer > 0;
+    }
     if (paused || throttleNow)
     {
       SuperSleepUntil(nextTime);
@@ -4060,6 +4085,13 @@ int main(int argc, char **argv)
     int linkplay = (int)s_runtime_config["LinkPlay"].ValueAsDefault<int64_t>(0);
     bool shouldPostFirebase = (linkplay >= 0 && linkplay <= 8) && streaming;   // P6: slots 1..8 (0 = old two-slot mode)
 
+    // 11/29 (owner): an online slot starts only if the entry-ticket server says so (no answer = no)
+    if (shouldPostFirebase && !s_runtime_config["SatelliteClone"].ValueAsDefault<bool>(false) && !Ticket::HostAllowed())
+    {
+      ErrorLog("Could not check the Discord login with the entry-ticket server. The online slot cannot start now. Please try again later.");
+      exitCode = 1;
+      goto Exit;
+    }
     if (shouldPostFirebase)
     {
         // P1 (11/16): the ViGEm virtual pad and the XInput listener were removed (remote input: P3/P4).

@@ -500,8 +500,10 @@ namespace
         }
         for (auto &f : batch)
         {
-          if (!SendChunk(c, pk, f, prev, true)) { ok = false; break; }
-          frames++;
+          const bool isFrame = f.size() > 0x100;   // 11/29: an early input record ("NLIR", 44 bytes) is not a frame
+          if (!SendChunk(c, pk, f, prev, isFrame)) { ok = false; break; }
+          if (isFrame)
+            frames++;
         }
         if (!ok)
           break;
@@ -1187,7 +1189,7 @@ void NetlinkHostFrame(const uint8_t *commRAM, int numMachines, int node, int seg
       continue;
     {
       std::lock_guard<std::mutex> lk(ch.mutex);
-      if (ch.queue.size() >= kMaxQueue)
+      if (ch.queue.size() >= (ch.watch ? kMaxQueue : 2 * kMaxQueue))   // 11/29: the client's queue has 2 items a frame
       {
         ch.overflow.store(true);
         continue;
@@ -1196,6 +1198,28 @@ void NetlinkHostFrame(const uint8_t *commRAM, int numMachines, int node, int seg
     }
     ch.cv.notify_all();
   }
+}
+
+void NetlinkHostEarlyInputs(const uint8_t *record)
+{
+  HostChan &ch = s_chan[0];
+  if (!record || !ch.streaming.load() || ch.awaitState.load())
+    return;
+  std::vector<char> f;
+  char msg[4 + 0x20];
+  memcpy(msg, "NLIR", 4);
+  memcpy(msg + 4, record, 0x20);
+  PutMsg(f, msg, (int) sizeof(msg));
+  {
+    std::lock_guard<std::mutex> lk(ch.mutex);
+    if (ch.queue.size() >= 2 * kMaxQueue)
+    {
+      ch.overflow.store(true);
+      return;
+    }
+    ch.queue.push_back(std::move(f));
+  }
+  ch.cv.notify_all();
 }
 
 bool NetlinkHostTakeSaveRequest()
@@ -1280,7 +1304,7 @@ NetlinkStats NetlinkClientStats()
   st.slot = s_sess.slot;
   st.node = g_satClone.node;
   st.rttMs = s_sess.want ? s_rttMs.load() : -1;
-  st.backlog = SatelliteTapBacklog();
+  st.backlog = NetlinkClientIsWatch() ? SatelliteTapBacklog() : SatelliteTapInputsBacklog();   // 11/29: early input records = frames in hand
   // link data in the last second (measured over about one second between calls)
   static uint64_t lastT = 0, lastBytes = 0;
   static double kbps = 0;

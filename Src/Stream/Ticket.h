@@ -37,6 +37,10 @@ namespace Ticket
     long long   exp = 0; // unix seconds
   };
   bool Verify(const std::string &payload, const std::string &sig, Info &out);
+
+  // --- Host: may this PC run an online slot? Asks the entry-ticket server (11/29). True only on its "ok";
+  // no answer is a no too. True if this build has no entry-ticket server.
+  bool HostAllowed();
 }
 
 #endif // INCLUDED_STREAM_TICKET_H

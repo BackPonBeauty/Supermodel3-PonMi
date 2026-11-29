@@ -709,6 +709,8 @@ void CSimNetBoard::RunFrame(void)
 		if (m_spikeofe && !m_clone)
 		{
 			PutInputRecord();
+			if (m_netlinkServe)		// 11/29: the NETLINK client's next frame needs only this - send it before the ring loop
+				NetlinkHostEarlyInputs(CommRAM + 0x100 + kSatInputOffset);
 			NetStateBegin();
 		}
 		if (m_clone)
@@ -1096,8 +1098,20 @@ bool CSimNetBoard::CloneReady(void)
 		cur = std::move(m_cloneNext);
 		m_cloneHaveNext = false;
 	}
-	else if (!CloneWait(cur))
-		return false;
+	else
+	{
+		for (;;)
+		{
+			if (!CloneWait(cur))
+				return false;
+			if (cur.type != SatLinkEvent::Inputs)
+				break;
+			if (!CloneEarly())
+				continue;	// (the satellite: not sent to it; ignore)
+			printf("[Netlink] Client: an input record before the frame it belongs to - taken late\n");
+			CloneTakeEvent(std::move(cur));
+		}
+	}
 	if (bad(cur))
 	{
 		printf("[Satellite] Clone: link broken\n");
@@ -1109,6 +1123,32 @@ bool CSimNetBoard::CloneReady(void)
 	}
 	if (m_segDump)
 		SegDump(cur);
+	if (CloneEarly())
+	{
+		// 11/29: the frame's own data only; CloneBeginFrame takes the next frame's inputs before that frame
+		CloneChoose(cur.segs, nullptr, n);
+		const int k = g_satClone.node;
+		for (int j = 1; j <= n; j++)
+		{
+			int m = ((k - 1 - j) % n + n) % n + 1;
+			const auto& s = cur.segs[n - m];
+			size_t len = s.size() < m_segmentSize ? s.size() : m_segmentSize;
+			memcpy(CommRAM + 0x100 + j * m_segmentSize, s.data(), len);
+		}
+		const auto& own = cur.segs[n - k];
+		if (own.size() >= 0x900)
+		{
+			for (int o = 0; o < 0x900; o += 4)
+			{
+				uint32_t b0 = (uint8_t)own[o ^ 2], b1 = (uint8_t)own[(o + 1) ^ 2], b2 = (uint8_t)own[(o + 2) ^ 2], b3 = (uint8_t)own[(o + 3) ^ 2];
+				g_satClone.packet[o / 4] = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3;
+			}
+			g_satClone.havePacket = true;
+		}
+		g_satClone.haveInputs = false;
+		m_cloneInputsTaken = false;
+		return true;
+	}
 	if (!CloneWait(m_cloneNext))
 		return false;
 	m_cloneHaveNext = true;
@@ -1148,8 +1188,16 @@ bool CSimNetBoard::CloneTakeInputs(const SatLinkEvent& e, int k)
 	if (k < 1 || k > n)
 		return false;
 	const auto& s = e.segs[n - k];
-	auto at = [&](unsigned b) { return (uint8_t)s[(kSatInputOffset + b) ^ 2]; };
-	if (s.size() < kSatInputOffset + 0x20 || at(0) != kSatInputMagic)
+	if (s.size() < kSatInputOffset + 0x20)
+		return false;
+	return CloneTakeRecord(s.data() + kSatInputOffset);
+}
+
+// 11/29: the 0x20-byte record itself (comm RAM byte order: PPC byte b is rec[b ^ 2]; kSatInputOffset is 4-aligned)
+bool CSimNetBoard::CloneTakeRecord(const char* rec)
+{
+	auto at = [&](unsigned b) { return (uint8_t)rec[b ^ 2]; };
+	if (at(0) != kSatInputMagic)
 		return false;
 	for (int p = 0; p < 3; p++)
 	{
@@ -1167,10 +1215,67 @@ bool CSimNetBoard::CloneTakeInputs(const SatLinkEvent& e, int k)
 	return true;
 }
 
+// 11/29 (CloneEarly): an event that gives the coming frame its inputs - the early record, or (an old order, or the
+// first frame) the frame itself, which is then kept for CloneReady. Anything else (broken) is kept for CloneReady too.
+bool CSimNetBoard::CloneTakeEvent(SatLinkEvent&& e)
+{
+	if (e.type == SatLinkEvent::Inputs)
+	{
+		g_satClone.haveInputs = false;
+		if (!e.segs.empty() && e.segs[0].size() >= 0x20)
+			CloneTakeRecord(e.segs[0].data());
+		m_cloneInputsTaken = true;
+		return true;
+	}
+	if (e.type == SatLinkEvent::Link)
+		return false;	// the host's link header after its state: we are linked already
+	g_satClone.haveInputs = false;
+	if (e.type == SatLinkEvent::Frame)
+		CloneTakeInputs(e, g_satClone.node);
+	m_cloneNext = std::move(e);
+	m_cloneHaveNext = true;
+	m_cloneInputsTaken = true;
+	return true;
+}
+
+bool CSimNetBoard::CloneInputsReady(void)
+{
+	if (!CloneEarly() || m_state != State::ready || m_cloneInputsTaken)
+		return true;
+	SatLinkEvent e;
+	while (SatelliteTapPop(e, 0))
+		if (CloneTakeEvent(std::move(e)))
+			return true;
+	return false;
+}
+
+void CSimNetBoard::CloneBeginFrame(void)
+{
+	if (!CloneEarly() || m_state != State::ready)
+		return;
+	while (!m_cloneInputsTaken && !m_quit)
+	{
+		SatLinkEvent e;
+		if (SatelliteTapPop(e, 200))
+			CloneTakeEvent(std::move(e));
+	}
+}
+
 void CSimNetBoard::ClonePrime(void)
 {
 	if (!m_netlinkClient || m_state != State::ready)
 		return;
+	if (CloneEarly())
+	{
+		// 11/29: the host sends F+1's input record first (then frame F+1, which CloneReady takes at our frame's end)
+		m_cloneHaveNext = false;
+		m_cloneInputsTaken = false;
+		g_satClone.haveInputs = false;
+		CloneBeginFrame();
+		InfoLog("Netlink: first frame primed (node %d inputs %s).", g_satClone.node, g_satClone.haveInputs ? "taken" : "missing");
+		NetlinkTime("client: first frame primed");
+		return;
+	}
 	SatLinkEvent e;
 	if (!CloneWait(e))
 		return;

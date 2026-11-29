@@ -64,6 +64,25 @@ namespace Ticket
     return !k.ticketUrl.empty() && !k.ticketPublicKey.empty();
   }
 
+  bool HostAllowed()
+  {
+    std::wstring whost;
+    std::string path;
+    if (!Configured() || !SplitUrl(StreamSecrets::Get().ticketUrl, whost, path))
+      return true;
+    for (int attempt = 0; attempt < 2; attempt++)
+    {
+      std::string resp;
+      int status = StreamHttp::Request(whost.c_str(), L"GET", "/host", "", "", &resp, 8000);
+      if (status == 200 && resp.find("\"ok\":true") != std::string::npos)
+        return true;
+      printf("[Ticket] host check: HTTP %d\n", status);
+      if (status != 0)
+        break;   // an answer that is not ok: no second try
+    }
+    return false;
+  }
+
   Fetch Request(const std::string &discordToken, const std::string &host, int slot, uint32_t nonce,
                 std::string &payload, std::string &sig)
   {

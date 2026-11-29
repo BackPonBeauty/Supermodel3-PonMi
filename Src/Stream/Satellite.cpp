@@ -33,6 +33,7 @@ namespace
   std::condition_variable s_tapCv;
   std::deque<SatLinkEvent> s_tapQueue;
   std::atomic<int> s_tapBacklog{ 0 };
+  std::atomic<int> s_tapInBacklog{ 0 };     // 11/29: Inputs events in the queue
 
   struct TapParser
   {
@@ -47,6 +48,8 @@ namespace
     {
       {
         std::lock_guard<std::mutex> lk(s_tapMutex);
+        if (e.type == SatLinkEvent::Inputs)
+          s_tapInBacklog.fetch_add(1);
         s_tapQueue.push_back(std::move(e));
         s_tapBacklog.store((int) s_tapQueue.size());
       }
@@ -96,6 +99,16 @@ namespace
           e.node = index + 1;
           Push(std::move(e));
         }
+        return;
+      }
+      // 11/29 netlink: the host node's input record of its coming frame, sent before its ring loop ("NLIR" + 0x20)
+      if (phase == 3 && len == 4 + 0x20 && memcmp(p, "NLIR", 4) == 0)
+      {
+        SatLinkEvent e;
+        e.type = SatLinkEvent::Inputs;
+        e.numMachines = numMachines;
+        e.segs.emplace_back(p + 4, p + len);
+        Push(std::move(e));
         return;
       }
       if (phase != 3 || len < 0x100)
@@ -322,6 +335,14 @@ void SatelliteTapFeedBroken()
 
 int SatelliteTapRelayState() { return s_relayState.load(); }
 int SatelliteTapBacklog() { return s_tapBacklog.load(); }
+int SatelliteTapInputsBacklog() { return s_tapInBacklog.load(); }
+
+void SatelliteTapWaitAny(int timeoutMs)
+{
+  std::unique_lock<std::mutex> lk(s_tapMutex);
+  if (s_tapQueue.empty())
+    s_tapCv.wait_for(lk, std::chrono::milliseconds(timeoutMs), [] { return !s_tapQueue.empty() || !s_relayRun.load(); });
+}
 
 bool SatelliteTapPop(SatLinkEvent &e, int timeoutMs)
 {
@@ -332,6 +353,8 @@ bool SatelliteTapPop(SatLinkEvent &e, int timeoutMs)
     return false;
   e = std::move(s_tapQueue.front());
   s_tapQueue.pop_front();
+  if (e.type == SatLinkEvent::Inputs)
+    s_tapInBacklog.fetch_sub(1);
   s_tapBacklog.store((int) s_tapQueue.size());
   return true;
 }

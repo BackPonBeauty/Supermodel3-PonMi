@@ -79,6 +79,14 @@ public:
 	// and take node k's inputs from it, so our first frame plays what the node read (Main.cpp)
 	void ClonePrime(void);
 
+	// 11/29 (netlink client, not the satellite): the inputs node k read in our coming frame are taken before the
+	// frame starts (the host sends them ahead of its ring loop), not at the end of the frame before - our frame no
+	// longer waits for the host's next frame. CloneInputsReady: take them if they have come (no wait); true when we
+	// have them or this is not such a client. CloneBeginFrame: the same, waiting (Main.cpp, before RunFrame).
+	bool CloneEarly(void) const { return m_clone && m_netlinkClient && !m_netlinkWatch; }
+	bool CloneInputsReady(void);
+	void CloneBeginFrame(void);
+
 private:
 	// Config
 	const Util::Config::Node& m_config;
@@ -129,12 +137,15 @@ private:
 	bool m_spikeofe = false;
 	SatLinkEvent m_cloneNext;
 	bool m_cloneHaveNext = false;
+	bool m_cloneInputsTaken = false;	// 11/29 (CloneEarly): the coming frame's inputs are set
+	bool CloneTakeEvent(SatLinkEvent&& e);
 	bool CloneTesting(uint8_t& numMachines, uint8_t& machineIndex);
 	bool CloneWait(SatLinkEvent& e);
 	bool CloneReady(void);
 	void CloneChoose(const std::vector<std::vector<char>>& segs, const std::vector<std::vector<char>>* next, int n);
 	void PutInputRecord(void);
 	bool CloneTakeInputs(const SatLinkEvent& e, int k);
+	bool CloneTakeRecord(const char* rec);
 
 	// 11/23 main6 (netlink): ini SatelliteSegDump = 1 -> segdump.bin, every frame the clone takes, to measure how
 	// small the link data gets (raw / delta / compressed) before sending it over the internet. Per frame:

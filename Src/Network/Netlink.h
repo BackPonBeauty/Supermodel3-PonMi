@@ -73,6 +73,10 @@ void NetlinkHostStop();                           // (both channels)
 // Every ready frame, after the ring loop and before the bank swap: commRAM = the net board's bank (slot j at
 // 0x100 + j * segSize, 0 = ours going out, 1..N received), node = our 1-based index.
 void NetlinkHostFrame(const uint8_t *commRAM, int numMachines, int node, int segSize);
+// 11/29: every ready frame, right after our input record is put in our segment and before the ring loop: send the
+// record (0x20 bytes from kSatInputOffset, comm RAM byte order) to the NETLINK client at once, so its next frame can
+// start without waiting for the ring to go round (the watch channel does not get it)
+void NetlinkHostEarlyInputs(const uint8_t *record);
 void NetlinkHostBroken();
 
 bool NetlinkClientStart(const std::string &host, int port);
