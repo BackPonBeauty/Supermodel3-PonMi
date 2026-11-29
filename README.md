@@ -7,13 +7,13 @@
 **Start a host in the launcher, pick a slot in the lobby, and play.**
 **StreamReceiver, XinputReceiver and ViGEmBus are no longer needed.**
 
-> Build 20261127 / PonLuncher 3.0.2
+> Build 20261129 / PonLuncher 3.0.3
 
 ---
 
 ## 🆕 What's new
 
-- **NETLINK (new in 20261123)** — a second way to join over the internet: instead of video, the host sends the link data, and the client runs the game itself from its own ROM. Low latency (button → game about 22–24 ms on a nearby connection with NET BUFFER 1) and little traffic (about 20–50 kbit/s). In the lobby NETLINK slots are blue. Players without the ROM can still join the STREAM slots
+- **NETLINK (new in 20261123)** — a second way to join over the internet: instead of video, the host sends the link data, and the client runs the game itself from its own ROM. Low latency (button → game about 22–24 ms on a nearby connection with NET BUFFER 1) and little traffic (about 20–50 kbit/s). In the lobby NETLINK slots are blue. Players without the ROM can still join the STREAM slots. Since 20261129: about 20 ms less from button to screen — the host sends each frame's inputs ahead of the rest of the link data, and the client starts the frame as soon as they arrive
 - **Spikeout Final Edition with up to 8 players** (2–8 links). Bots can play the cabinets nobody is using
 - **The client is the same supermodel.exe** — no StreamReceiver. Start it with `-lobby` and it opens straight in the lobby
 - **PonLuncher 3.0.0** (new in 20261125) — one full-screen launcher in the game's own font: the link line-up (MAIN), the host settings (HOST), the game's REGION / DIFFICULTY written into every node's NVRAM (GAME), the display size, Discord and the test options (DEVELOP). **LUNCH** starts the link, **STOP** ends it, **LOBBY** opens the client lobby on this PC
@@ -190,7 +190,7 @@ Allow `supermodel.exe` on both private and public networks.
 
 Put the ROM file (`spikeofe.zip` etc.) in `PonMi/Roms/`.
 
-### 3. Start PonLuncher (3.0.2)
+### 3. Start PonLuncher (3.0.3)
 
 PonLuncher opens full screen. Its tabs (CONTROLS, GRAPHICS and AUDIO are greyed out for now):
 

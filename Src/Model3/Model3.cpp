@@ -389,6 +389,8 @@ static bool SpikeoutA75BossOnly(const UINT8 *ram)
 // another area), so the next start begins bosses-only again. Set in the target pick (each cabinet runs one bot).
 static bool g_a75Near = false;
 static bool g_spikeoutAITargetMarker = false;
+static bool g_spikeoutSenchoOnly = false;  // 11/30 (owner): ini SenchoOnly = 1 - the same script against KEISER in areas 81 / 82
+static bool g_spikeoutRyujiOnly = false;   // 11/29 (owner): ini RyujiOnly = 1 - the RYUJI script in areas 38 / 41 / 47 (same map 0x12); 0 = the usual AI
 // BotCanOpenGate=0/1 (11/21, owner; default 1 = as before): 0 = the bots never break a gate (shutters, the doors handled
 // as gates, the recorded jump-kick spots, area 44's hidden-route doors). They wait 3.5 short of it until a player
 // breaks it; once it is broken they go through as before. Doors that open by walking into them still open.
@@ -2561,6 +2563,10 @@ static void SpikeoutWpKickLoad()
 
 // 11/26 (owner): area 40 marathon mode - see the target search in SpikeoutAIInputBits.
 static bool g_marOn = false; static float g_marX = 0.0f, g_marZ = 0.0f;
+// 11/29 (owner, area 38 anew): g_a38Mv 0 off, 1 dash to (g_a38X, g_a38Z), 4 walk there, 6 lever neutral + g_a38Btn
+static int g_a38Mv = 0; static float g_a38X = 0.0f, g_a38Z = 0.0f; static UINT8 g_a38Btn = 0;
+// 7 = the lever toward (g_a38X, g_a38Z) + g_a38Btn (the throw); g_a38NoHit: fighting RYUJI but a small fry is close - no B / C
+static bool g_a38NoHit = false;
 static int g_aiLogA75 = 0;   // for ai.txt: 0 none, 2..5 start-room Door#2..5, 9 going to the area's exit (ROM table), 10 at it
 static int g_aiLogEhp = -1;
 static UINT32 g_aiLogArflg = 0;   // for ai.txt: area flags (0x60 = gate open)   // for ai.txt: enemy slot assigned to this bot (-1 = none: shares its nearest)
@@ -2910,7 +2916,7 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 				static unsigned mArea = 0;
 				const unsigned curAm = ram[0x10402D ^ 3];
 				const bool areaChanged = curAm != mArea; mArea = curAm;
-				const bool inA40 = (curAm == 40 || curAm == 27 || curAm == 29 || curAm == 43 || curAm == 6 || curAm == 47 || curAm == 41) && (pflags & 1) && !areaChanged;
+				const bool inA40 = (curAm == 40 || curAm == 27 || curAm == 29 || curAm == 43 || curAm == 6 || curAm == 47 || curAm == 41 || curAm == 20) && (pflags & 1) && !areaChanged;
 				const int hpMe = (short) *(const UINT16 *) &ram[(rob + 0x3F02) ^ 2];
 				const float myYm = *(const float *) &ram[rob + 0x384];
 				static UINT32 mNoTgtF = 0;                                                // 11/28: areas 47 / 41, the last frame with a target
@@ -2956,10 +2962,14 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 					{ -41.393f, -72.974f }, { -47.681f, -75.295f }, { -54.672f, -73.967f }, { -55.597f, -65.591f }, { -50.523f, -59.231f },
 					{ -42.116f, -60.104f }, { -40.933f, -71.666f },
 				};
+				// 11/29 (owner, 7th): area 20 - the area 20 lines of bin64\PonMi\waypoints.txt (11/29 17:26), in that order (y -6.9..-7.1).
+				static const std::pair<float, float> wp20[] = {
+					{  -9.005f,  11.107f }, {  -3.778f,   9.147f }, {  -4.163f,   3.257f }, { -11.047f,   4.579f }, {  -8.007f,   7.649f },
+				};
 				// 11/28 (owner): area 41 = the same room as 47 - the same route.
 				const bool a47 = curAm == 47 || curAm == 41;
-				const std::pair<float, float> *wp = curAm == 27 ? wp27 : curAm == 29 ? wp29 : curAm == 43 ? wp43 : curAm == 6 ? wp6 : a47 ? wp47 : wp40;
-				const int nWp = curAm == 27 ? (int) (sizeof(wp27) / sizeof(wp27[0])) : curAm == 29 ? (int) (sizeof(wp29) / sizeof(wp29[0])) : curAm == 43 ? 3
+				const std::pair<float, float> *wp = curAm == 20 ? wp20 : curAm == 27 ? wp27 : curAm == 29 ? wp29 : curAm == 43 ? wp43 : curAm == 6 ? wp6 : a47 ? wp47 : wp40;
+				const int nWp = curAm == 20 ? (int) (sizeof(wp20) / sizeof(wp20[0])) : curAm == 27 ? (int) (sizeof(wp27) / sizeof(wp27[0])) : curAm == 29 ? (int) (sizeof(wp29) / sizeof(wp29[0])) : curAm == 43 ? 3
 				                                                                                   : curAm == 6 ? 2 : a47 ? (int) (sizeof(wp47) / sizeof(wp47[0]))
 				                                                                                   : (int) (sizeof(wp40) / sizeof(wp40[0]));
 				if (!inA40 || hpMe <= 0 || nWp == 0)
@@ -3036,9 +3046,153 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 				g_aiTgtOnMe = false; g_aiDnKeep = false; g_aiBossDownWait = false;
 			}
 		}
+		// 11/29 (owner, area 38 anew): only while RYUJI (the enemy named RYUJI in the game's name table) is out; else the usual AI.
+		//   - RYUJI held: B mashed (4 on / 4 off, lever neutral) - the throw; when the hold is over, the run-away mode again.
+		//   - RYUJI within 3 and dizzy (mot_kind 0x00000800): first of all, walk into it (the grab).
+		//   - Run-away mode: RYUJI or a small fry after us within 3 (height within 2.65): dash away from them.
+		//   - Otherwise (2nd): RYUJI is the target and we fight it (the usual attacks); a small fry within 1.8 of us (same level):
+		//     no B / C that frame (only RYUJI may be hit).
+		//   - RYUJI held (2nd): B mashed with the lever away from the small fry (the throw goes that way; none: lever neutral).
+		//   - An ally held (3rd): let go at once. A small fry held: C mashed until we hold it from behind, then jump only.
+		// a75 = 191. The script's input is put back at the end (a38Bits). Log: [A38] (gatelog, AIPlayerLog = 1).
+		{
+			static UINT32 sLastF = ~0u; static int sWhat = -1; static int sBoss = -1; static UINT32 sJumpF = 0;
+			if (g_ppcTraceFrame != sLastF)
+			{
+				sLastF = g_ppcTraceFrame;
+				g_a38Mv = 0; g_a38Btn = 0; g_a38NoHit = false; sBoss = -1;
+				int what = -1;
+				const float myY = *(const float *) &ram[rob + 0x384];
+				const UINT32 me = rob & 0x7FFFFF;
+				int boss = -1; float bx = 0.0f, bz = 0.0f, by = 0.0f, bD2 = 1e30f; bool dizzy = false;
+				float ax = 0.0f, az = 0.0f; bool threat = false;
+				float fax = 0.0f, faz = 0.0f; bool fryClose = false;   // away from all the small fry (within 10); one within 1.8
+				const unsigned curA38 = ram[0x10402D ^ 3];   // 11/29: areas 38 / 41 / 47 (the same map), ini RyujiOnly = 1 only
+				const bool a38Ryu = g_spikeoutRyujiOnly && (curA38 == 38 || curA38 == 41 || curA38 == 47);
+				const bool a38Kei = g_spikeoutSenchoOnly && (curA38 == 81 || curA38 == 82);   // 11/30: KEISER instead of RYUJI
+				const char *const kName = a38Kei ? "KEISER" : "RYUJI"; const int kNameLen = a38Kei ? 6 : 5;
+				if ((a38Ryu || a38Kei) && (pflags & 1) && (short) *(const UINT16 *) &ram[(rob + 0x3F02) ^ 2] > 0)
+				{
+					for (unsigned e = estart; e < 20; e++)
+					{
+						const UINT32 er = 0x1A0000 + e * 0x4000;
+						if (!(*(const UINT32 *) &ram[er] & 1) || (short) *(const UINT16 *) &ram[(er + 0x3F02) ^ 2] <= 0) continue;
+						bool ryuji = false;   // by name: CROM 0xFFF80A60 + Rob +0x15C x 4
+						{
+							const unsigned ni = *(const UINT16 *) &ram[(er + 0x15C) ^ 2];
+							if (g_spikeoutCrom && ni < 2000)
+							{
+								const UINT32 np = *(const UINT32 *) &g_spikeoutCrom[0x780A60 + ni * 4];
+								if (np >= 0xFF800000u && np < 0xFFFFFFF0u)
+								{
+									const UINT32 o = np - 0xFF800000u;
+									ryuji = true;
+									for (int k = 0; k <= kNameLen && ryuji; k++) { const UINT8 ch = g_spikeoutCrom[(o + k) ^ 3]; if (k < kNameLen ? ch != (UINT8) kName[k] : (ch >= 0x20 && ch < 0x7F)) ryuji = false; }
+								}
+							}
+						}
+						const float ex2 = *(const float *) &ram[er + 0x380], ez2 = *(const float *) &ram[er + 0x388], ey2 = *(const float *) &ram[er + 0x384];
+						const float ox = ex2 - px, oz = ez2 - pz, d2 = ox * ox + oz * oz;
+						if (ryuji && boss < 0)
+						{
+							boss = (int) e; bx = ex2; bz = ez2; by = ey2; bD2 = d2;
+							dizzy = (*(const UINT32 *) &ram[er + 0x44] & 0x00000800u) != 0;
+						}
+						if (!ryuji && d2 < 100.0f && fabsf(ey2 - myY) < 2.65f)
+						{
+							const float w2 = 1.0f / (d2 > 0.01f ? d2 : 0.01f);
+							fax -= ox * w2; faz -= oz * w2;
+							if (d2 < 3.24f) fryClose = true;
+						}
+						if ((*(const UINT32 *) &ram[er + 0x32E4] & 0x7FFFFF) == me && d2 < 9.0f && fabsf(ey2 - myY) < 2.65f)
+						{
+							threat = true;
+							const float w = 1.0f / (d2 > 0.01f ? d2 : 0.01f);
+							ax -= ox * w; az -= oz * w;
+						}
+					}
+				}
+				if (boss >= 0)
+				{
+					// whom we hold: the nearest other Rob within 2 that is held (mot_kind2 0x00100000)
+					int held = -1;
+					if (*(const UINT32 *) &ram[rob + 0x48] & 0x00200000u)
+					{
+						float hd2 = 4.0f;
+						for (unsigned r = 0; r < 20; r++)
+						{
+							const UINT32 rb = 0x1A0000 + r * 0x4000; if (rb == rob) continue;
+							if (!(*(const UINT32 *) &ram[rb + 0x48] & 0x00100000u)) continue;
+							const float qx = *(const float *) &ram[rb + 0x380] - px, qz = *(const float *) &ram[rb + 0x388] - pz;
+							if (qx * qx + qz * qz < hd2) { hd2 = qx * qx + qz * qz; held = (int) r; }
+						}
+					}
+					sBoss = boss;
+					if (held < 0 && sJumpF && g_ppcTraceFrame - sJumpF >= 30u) sJumpF = 0;
+					if (held >= 0 && held == boss)
+					{
+						const UINT8 b = (g_ppcTraceFrame & 7u) < 4u ? 0x01 : 0;
+						const float fl = sqrtf(fax * fax + faz * faz);
+						if (fl > 1e-4f) { g_a38X = px + fax / fl * 5.0f; g_a38Z = pz + faz / fl * 5.0f; g_a38Mv = 7; }   // the lever away from the small fry
+						else { g_a38X = px; g_a38Z = pz; g_a38Mv = 6; }
+						g_a38Btn = b; what = 1;
+					}
+					else if (held >= 0 && held < (int) estart)        // 3rd: an ally held - let go at once (lever left, down, right, up 4 frames each, B on the up)
+					{
+						static const UINT8 kRot[4] = { 0x80, 0x10, 0x40, 0x20 };
+						const unsigned st = (g_ppcTraceFrame >> 2) & 3u;
+						g_a38X = px; g_a38Z = pz; g_a38Mv = 6; g_a38Btn = (UINT8) (kRot[st] | (st == 3 ? 0x01 : 0)); what = 5;
+					}
+					else if (held >= 0 || sJumpF)                       // 3rd: a small fry held - C mashed until from behind; from behind: jump only
+					{
+						const int myMot = (short) *(const UINT16 *) &ram[(rob + 0x3C) ^ 2];
+						const bool back = myMot == 749 || (*(const UINT32 *) &ram[rob + 0x48] & 0x00002000u) != 0;
+						if (back && !sJumpF) sJumpF = g_ppcTraceFrame ? g_ppcTraceFrame : 1;
+						g_a38X = px; g_a38Z = pz; g_a38Mv = 6; what = 6;
+						if (sJumpF) g_a38Btn = g_ppcTraceFrame - sJumpF < 20u ? 0x08 : 0;   // J 20 frames, then nothing (lever neutral, no B / C)
+						else g_a38Btn = (g_ppcTraceFrame & 7u) < 4u ? 0x02 : 0;           // C 4 on / 4 off
+						if (sJumpF && g_ppcTraceFrame - sJumpF > 120u) sJumpF = 0;
+					}
+					else if (dizzy && bD2 < 9.0f && fabsf(by - myY) < 2.65f) { g_a38X = bx; g_a38Z = bz; g_a38Mv = 4; what = 2; }
+					else if (threat)
+					{
+						float l = sqrtf(ax * ax + az * az);
+						if (l < 1e-4f) { ax = 1.0f; az = 0.0f; l = 1.0f; }
+						g_a38X = px + ax / l * 5.0f; g_a38Z = pz + az / l * 5.0f; g_a38Mv = 1; what = 3;
+					}
+					else { g_a38NoHit = fryClose; what = 4; }   // 2nd: fight RYUJI (target set below)
+				}
+				if (what != sWhat)
+				{
+					if (what == 1) SpikeoutGateNote(g_ppcTraceFrame, "[A38] node %u: holding RYUJI - B mashed\n", node);
+					else if (what == 2) SpikeoutGateNote(g_ppcTraceFrame, "[A38] node %u: RYUJI dizzy within 3 - grabbing it\n", node);
+					else if (what == 5) SpikeoutGateNote(g_ppcTraceFrame, "[A38] node %u: holding an ally - letting go\n", node);
+					else if (what == 6) SpikeoutGateNote(g_ppcTraceFrame, "[A38] node %u: holding a small fry - C to its back, then jump\n", node);
+					else if (what == 4) SpikeoutGateNote(g_ppcTraceFrame, "[A38] node %u: fighting RYUJI\n", node);
+					else if (what == 3) SpikeoutGateNote(g_ppcTraceFrame, "[A38] node %u: after us within 3 - dashing away\n", node);
+					sWhat = what;
+				}
+			}
+			if (g_a38Mv)
+			{
+				found = 0; tSlot = -1; g_aiLogTarget = -1;
+				g_aiTgtOnMe = false; g_aiDnKeep = false; g_aiBossDownWait = false;
+				g_marOn = false;
+			}
+			else if (sBoss >= 0)                                 // 2nd: RYUJI is our only target
+			{
+				const UINT32 br = 0x1A0000 + (unsigned) sBoss * 0x4000;
+				ex = *(const float *) &ram[br + 0x380]; ez = *(const float *) &ram[br + 0x388];
+				bestd = (ex - px) * (ex - px) + (ez - pz) * (ez - pz); found = 1;
+				tSlot = sBoss; g_aiLogTarget = sBoss;
+				g_aiTgtOnMe = (*(const UINT32 *) &ram[br + 0x32E4] & 0x7FFFFF) == (rob & 0x7FFFFF);
+				g_marOn = false;
+			}
+		}
 	}
 	const UINT8 UP = 0x20, DOWN = 0x10, LEFT = 0x80, RIGHT = 0x40, BEAT = 0x01;
 	UINT8 bits = 0;
+	UINT8 a38Bits = 0;   // 11/29: area 38 - what the script presses, put back over everything after it
 	int mode = 0;   // 0 idle, 1 engage enemy, 2 follow P1, 3 calibration
 	unsigned phase = 0;
 	if ((pflags & 1) && SpikeoutInStage(ram))   // active AND actually in a live stage (any stage's scene id); ignore stale Rob during attract/join
@@ -3665,7 +3819,14 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 				if (l < 1e-4f) { evX = -nx; evZ = -nz; l = sqrtf(evX * evX + evZ * evZ); }   // they cancel out: away from the nearest
 				if (l > 1e-4f) { evX /= l; evZ /= l; } else { evX = 1.0f; evZ = 0.0f; }
 			}
-			if (g_marOn)                                             // 11/26 (owner): area 40 marathon - to the next waypoint
+			if (g_a38Mv)                                             // 11/29 (owner): area 38 (RYUJI)
+			{
+				mode = 2; if (prevMode != 2) fstate = 0;
+				tx = g_a38X; tz = g_a38Z; followMode = 1;
+				dashMode = g_a38Mv == 1;
+				g_aiLogA75 = 191;
+			}
+			else if (g_marOn)                                        // 11/26 (owner): area 40 marathon - to the next waypoint
 			{
 				mode = 2; if (prevMode != 2) fstate = 0;
 				tx = g_marX; tz = g_marZ; followMode = 1;
@@ -3910,7 +4071,7 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 				if (hpMe > 0 && hpMax > 0 && hpMe * 2 < hpMax) wantBits |= 0x31;
 				if (ram[(rob + 0x3F25) ^ 3] <= 4) wantBits |= 0x04;
 				static UINT32 nearSince = 0; static int nearIdx = -1;
-				if (AI_ITEM_SEEK && !g_marOn && hpMe > 0 && mgr >= 0x100000 && mgr < 0x7FF000)   // 11/26: not in the marathon
+				if (AI_ITEM_SEEK && !g_marOn && !g_a38Mv && hpMe > 0 && mgr >= 0x100000 && mgr < 0x7FF000)   // 11/26: not in the marathon
 				{
 					int cnt = *(const UINT16 *) &ram[(mgr + 0x10) ^ 2];
 					if (cnt > 0x106) cnt = 0x106;
@@ -3958,7 +4119,7 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 				// and no target within 2.5; within 0.8: B+C (4 on / 8 off, below via g_aiWeaponPress). 4 s without
 				// getting it: leave it for 10 s. a75 = 92.
 				g_aiWeaponPress = false;
-				if (AI_ITEM_SEEK && seekIdx < 0 && !teOn && !g_marOn && hpMe > 0 && mgr >= 0x100000 && mgr < 0x7FF000)   // 11/18: not on the way to the gate; 11/23: nor while guarding
+				if (AI_ITEM_SEEK && seekIdx < 0 && !teOn && !g_marOn && !g_a38Mv && hpMe > 0 && mgr >= 0x100000 && mgr < 0x7FF000)   // 11/18: not on the way to the gate; 11/23: nor while guarding
 				{
 					static const UINT32 s_holdDefs[] = { 0xFFF6F3EC, 0xFFF6F574, 0xFFF6F880, 0xFFF6F904, 0xFFF6FB24,
 					                                     0xFFF701C8, 0xFFF7026C, 0xFFF7068C, 0xFFF6FCB4 };
@@ -4908,6 +5069,9 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 					}
 				}
 			}
+			if (g_a38Mv == 1 || g_a38Mv == 4) { bits &= ~0x07; g_aiLogA75 = 191; a38Bits = bits; }   // 11/29: area 38, dash / walk (no B / C / Shift; jumps kept)
+			else if (g_a38Mv == 6) { bits = g_a38Btn; g_aiLogA75 = 191; a38Bits = bits; }          // 11/29: area 38, lever neutral + the script's button
+			else if (g_a38Mv == 7) { bits = (UINT8) ((bits & DIRS) | g_a38Btn); g_aiLogA75 = 191; a38Bits = bits; }   // 11/29: area 38, the lever kept + the script's button
 			if (evMove)                                         // 11/25 (owner, test): evade mode - Shift held, no buttons
 			{
 				bits &= ~0x0F;
@@ -5586,6 +5750,8 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 			}
 		}
 	}
+	if (g_a38Mv && (pflags & 1)) { bits = a38Bits; g_aiLogA75 = 191; }   // 11/29: area 38 - nothing else changes the script's input
+	else if (g_a38NoHit && (pflags & 1)) bits &= (UINT8) ~0x03;          // 11/29: area 38, fighting RYUJI with a small fry close - no B / C
 	if (g_spikeoutAILog && g_stValid)
 	{
 		static FILE *sf = NULL; static long sfBytes = 0; static float lpx = 0, lpz = 0; static UINT32 lastF = ~0u;
@@ -9902,6 +10068,8 @@ Result CModel3::LoadGame(const Game &game, const ROMSet &rom_set)
   g_spikeoutAIProfile = (game.name == "spikeofe" && m_config["AIProfile"].ValueAsDefault<bool>(false));   // 11/23
   g_spikeoutCpicLog = (game.name == "spikeofe" && m_config["CpicLog"].ValueAsDefault<bool>(false));
   g_spikeoutAITargetMarker = (game.name == "spikeofe" && m_config["AITargetMarker"].ValueAsDefault<bool>(false));
+  g_spikeoutRyujiOnly = (game.name == "spikeofe" && m_config["RyujiOnly"].ValueAsDefault<bool>(false));
+  g_spikeoutSenchoOnly = (game.name == "spikeofe" && m_config["SenchoOnly"].ValueAsDefault<bool>(false));   // 11/30
   g_downLogOn = (game.name == "spikeofe" && m_config["DownLog"].ValueAsDefault<bool>(false));
   g_holdLogOn = (game.name == "spikeofe" && m_config["HoldLog"].ValueAsDefault<bool>(false));   // 11/27: holdlog.txt   // 11/26: downlog.txt
   g_enemyHudOn = (game.name == "spikeofe" && m_config["EnemyHud"].ValueAsDefault<bool>(false));   // 11/25: the enemy list on screen
