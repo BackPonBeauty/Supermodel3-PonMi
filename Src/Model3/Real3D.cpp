@@ -61,6 +61,56 @@
 #include <functional>
 #include <string>
 #include <vector>
+#include "Graphics/stb_image.h"   // 11/30 poster.png (the implementation is in SuperAA.cpp)
+
+// 11/30 (owner): the red FIREHORSE poster (Spikeout, a 64 x 64 4444 texture; its texels hash to 0xBCA7504F) is replaced
+// by Config\poster.png (any size, scaled to 64 x 64 and to each mipmap level; drawn opaque). Matched by content, so
+// it works wherever the game puts it. ini PosterSwap = 0 turns it off.
+bool g_posterSwap = false;
+static const uint32_t kPosterHash = 0xBCA7504Fu;
+static std::vector<uint8_t> s_posterRGB;   // w x h x 3
+static int s_posterW = 0, s_posterH = 0;
+static bool s_posterTried = false;
+static bool PosterLoad(void)
+{
+  if (!s_posterTried)
+  {
+    s_posterTried = true;
+    for (const char *path : { "Config/poster.png", "../Config/poster.png" })
+    {
+      int w = 0, h = 0, n = 0;
+      stbi_set_flip_vertically_on_load(false);   // (SuperAA turns flipping on for its GL textures)
+      unsigned char *px = stbi_load(path, &w, &h, &n, 3);
+      if (!px) continue;
+      s_posterRGB.assign(px, px + (size_t) w * h * 3);
+      s_posterW = w; s_posterH = h;
+      stbi_image_free(px);
+      InfoLog("PosterSwap: %s loaded (%dx%d).", path, w, h);
+      break;
+    }
+    if (s_posterRGB.empty()) InfoLog("PosterSwap: no poster.png (Config or ../Config) - the game's poster.");
+  }
+  return !s_posterRGB.empty();
+}
+static uint32_t PosterHash(const uint16_t *tex, unsigned x0, unsigned y0)
+{
+  uint32_t v = 2166136261u;
+  for (unsigned y = 0; y < 64; y++)
+    for (unsigned x = 0; x < 64; x++)
+      v = (v ^ tex[(y0 + y) * 2048 + x0 + x]) * 16777619u;
+  return v;
+}
+void PosterScanAll(uint16_t *tex);
+static void PosterWrite(uint16_t *tex, unsigned x0, unsigned y0, unsigned w, unsigned h)
+{
+  for (unsigned y = 0; y < h; y++)
+    for (unsigned x = 0; x < w; x++)
+    {
+      const unsigned sx = (x * s_posterW + s_posterW / (2 * w)) / w, sy = (y * s_posterH + s_posterH / (2 * h)) / h;   // nearest, centred
+      const uint8_t *p = &s_posterRGB[((size_t) (sy < (unsigned) s_posterH ? sy : s_posterH - 1) * s_posterW + (sx < (unsigned) s_posterW ? sx : s_posterW - 1)) * 3];
+      tex[(y0 + y) * 2048 + x0 + x] = (uint16_t) (((p[0] >> 4) << 12) | ((p[1] >> 4) << 8) | ((p[2] >> 4) << 4) | 0xF);   // 4444, opaque
+    }
+}
 
 // Macros that divide memory regions into pages and mark them as dirty when they are written to
 #define PAGE_WIDTH 12
@@ -160,6 +210,10 @@ void CReal3D::LoadState(CBlockFile *SaveState)
   }
 
   SaveState->Read(memoryPool, MEM_POOL_SIZE_RW);
+
+  // 11/30 (owner): a saved state has the game's poster in it - swap it (level 0, wherever it is)
+  if (g_posterSwap)
+    PosterScanAll(textureRAM);   // 11/30 (owner): level 0 and its mipmaps
 
   // If multi-threaded, update read-only snapshots too
   if (m_gpuMultiThreaded)
@@ -515,6 +569,30 @@ static constexpr int mipXBase[] = { 0, 1024, 1536, 1792, 1920, 1984, 2016, 2032,
 static constexpr int mipYBase[] = { 0, 512, 768, 896, 960, 992, 1008, 1016, 1020, 1022, 1023 };
 static constexpr int mipDivisor[] = { 1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024 };
 
+// 11/30 (owner): the poster's places (x, y, page of level 0) - a later "mipmaps only" upload there is swapped too
+static std::set<uint32_t> s_posterPlaces;
+static void PosterWriteLevels(uint16_t *tex, unsigned x, unsigned y, unsigned page)
+{
+  unsigned w = 64, h = 64;
+  PosterWrite(tex, x, y + page * 1024, w, h);
+  for (int i = 1; w >= 4 && h >= 4; i++)   // the same places as UploadTexture's mipmap loop
+  {
+    w /= 2; h /= 2;
+    PosterWrite(tex, mipXBase[i] + x / mipDivisor[i], mipYBase[i] + y / mipDivisor[i] + page * 1024, w, h);
+  }
+}
+void PosterScanAll(uint16_t *tex)
+{
+  for (unsigned page = 0; page < 2; page++)
+    for (unsigned y = 0; y + 64 <= 1024; y += 32)
+      for (unsigned x = 0; x + 64 <= 2048; x += 32)
+        if (PosterHash(tex, x, y + page * 1024) == kPosterHash && PosterLoad())
+        {
+          s_posterPlaces.insert((page << 24) | (y << 12) | x);
+          PosterWriteLevels(tex, x, y, page);
+        }
+}
+
 // Tables of texel offsets corresponding to an NxN texel texture tile
 
 static constexpr unsigned decode8x8[64] =
@@ -566,6 +644,7 @@ static constexpr unsigned decode8x2[16] =
 ******************************************************************************/
 
 bool g_costumeSwap = false;
+
 bool g_costumeSpikeJr = false;                        // 11/23 SpikeJr=1: every Jr (Spike) in the 1P colour - no new colours for Spike
 static uint32_t s_csHdr[8][10];                       // slot 0-7 piece headers (11/14 col8: was 4-7)
 static const uint8_t *s_csRam = nullptr;              // PPC RAM: the colour bytes fa_player +0xA0 + slot (11/14 col8)
@@ -867,6 +946,18 @@ void CReal3D::StoreTexture(unsigned level, unsigned xPos, unsigned yPos, unsigne
     }
   }
 
+  // 11/30 (owner): the FIREHORSE poster -> poster.png (level 0 decides, the later levels of the same upload follow)
+  if (g_posterSwap && sixteenBit && !m_ghostUpload)
+  {
+    if (level == 0)
+    {
+      m_posterUpload = width == 64 && height == 64 && PosterHash(textureRAM, xPos, yPos) == kPosterHash && PosterLoad();
+      if (m_posterUpload) s_posterPlaces.insert(((yPos / 1024) << 24) | ((yPos % 1024) << 12) | xPos);
+    }
+    if (m_posterUpload)
+      PosterWrite(textureRAM, xPos, yPos, width, height);
+  }
+
   // Signal to renderer that textures have changed
   // TO-DO: mipmaps? What if a game writes non-mipmap textures to mipmap area?
   if (m_gpuMultiThreaded)
@@ -927,6 +1018,7 @@ void CReal3D::UploadTexture(uint32_t header, const uint16_t *texData)
   bool     writeLowerByte = (header >> 21) & 0x1;
   uint32_t offset         = 0;
 
+  m_posterUpload = g_posterSwap && type == 0x02 && s_posterPlaces.count((page << 24) | (y << 12) | x) && PosterLoad();   // 11/30: its mipmaps alone
   // Spikeout 8 players: a texture based in the mipmap quadrant goes to the ghost pages (all its levels)
   m_ghostUpload = g_texGhost && ghostRAM && type <= 0x02 && x >= 1024 && y >= 512;
 

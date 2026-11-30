@@ -168,9 +168,26 @@ void CTileGen::RenderFrameBottom(void)
   Render2D->RenderFrameBottom();
 }
 
+void CTileGen::SetKeep43(bool on)
+{
+  Render2D->SetKeep43(on);
+}
+
+void CTileGen::SetSkyVShift(float lines)
+{
+  Render2D->SetSkyVShift(lines);
+}
+
+void CTileGen::SetSkyScroll(bool on, float loops, float viewLoops)
+{
+  Render2D->SetSkyScroll(on, loops, viewLoops);
+}
+
 void CTileGen::RenderFrameTop(void)
 {
-  Render2D->RenderFrameTop();
+  // 11/30 (owner): layer 2 above the 3D = the title's full-screen pictures (white, TEAM SPIKEOUT PRESENTS, the yellow
+  // SPIKEOUT FINAL EDITION) - then the 2D above the 3D is stretched to the window (WideScreen)
+  Render2D->RenderFrameTop((IsEnabled(2) && Above3D(2)) || m_stretchTop);
 }
 
 void CTileGen::SatOverlay(bool inGame, const std::string &title, const std::string &ticker, const SatHud *hud)

@@ -80,7 +80,10 @@ public:
 	 * call to PreRenderFrame(). Previously drawn graphics layers will be visible
 	 * through transparent regions.
 	 */
-	void RenderFrameTop(void);
+	void RenderFrameTop(bool stretch = false);
+	void SetKeep43(bool on) { m_keep43 = on; }
+	void SetSkyVShift(float lines) { m_skyVShift = lines; }   // 11/30 (owner): satellite - our camera looks up more -> the sky lower
+	void SetSkyScroll(bool on, float loops, float viewLoops) { m_skyScrollOn = on; m_skyScrollU = loops; m_skyViewU = viewLoops; }   // 11/30 (owner): in a game, slow the stretched sky to 75%   // 11/30 (owner): character select - the background layer stays 4:3 (no WideBackground)   // 11/30 (owner): stretch = layer 2 above the 3D (the title pictures)
 
 	/*
 	 * 11/20 satellite clone (Stream/Satellite.h): our own top layer, in the game's 8x8 font (ASCII tiles 0x20-0x7E
@@ -218,6 +221,13 @@ private:
 	GLuint m_vao;
 	GLuint m_textureIDs[2];
 	GLSLShader m_drawShader;
+	bool m_keep43 = false;
+	bool m_skyScrollOn = false;
+	float m_skyScrollU = 0.0f;
+	float m_skyViewU = 0.0f;
+	float m_skyVShift = 0.0f;
+	bool m_scrollTried = false, m_scrollOk = false;
+	GLSLShader m_scrollShader;
 	std::shared_ptr<TileGenBuffer> m_drawBuffers[2];
 	GLuint m_satTex = 0;
 	std::vector<uint32_t> m_satBuf;

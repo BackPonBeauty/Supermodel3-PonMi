@@ -8704,6 +8704,8 @@ static void SatelliteCamUpdate(const UINT8 *ram)
 {
 	SatViewState &v = g_satView;
 	v.camValid = false;
+	v.skyPitchDiff = 0.0f;
+	v.skyYawDiff = 0.0f;
 	if (!v.inGame || !v.cam)
 		return;
 	auto rf = [&](UINT32 a) { return *(const float *) &ram[a]; };
@@ -8815,6 +8817,16 @@ static void SatelliteCamUpdate(const UINT8 *ram)
 	float Rn[9];
 	if (!view(ne, nf, Rn))
 		return;
+	// 11/30 (owner): the game's 2D sky follows the game's camera; ours looks up / down differently -> Render2D moves it
+	{
+		const float pg = std::atan2(gf[1], std::sqrt(gf[0] * gf[0] + gf[2] * gf[2]));
+		const float pn = std::atan2(nf[1], std::sqrt(nf[0] * nf[0] + nf[2] * nf[2]));
+		v.skyPitchDiff = (pn - pg) * 57.29578f;
+		float dyw = (std::atan2(nf[0], nf[2]) - std::atan2(gf[0], gf[2])) * 57.29578f;
+		while (dyw > 180.0f) dyw -= 360.0f;
+		while (dyw < -180.0f) dyw += 360.0f;
+		v.skyYawDiff = dyw;
+	}
 
 	// C = [Rn Rg^T, Rn (ge - ne)]
 	float M[9];
@@ -9235,6 +9247,36 @@ void CModel3::RenderFrame(void)
     TileGen.BeginFrame();
     GPU.BeginFrame();
     TileGen.PreRenderFrame();
+    TileGen.SetKeep43(m_game.name == "spikeofe" && (ram[0x104008 ^ 3] == 5 || (ram[0x104008 ^ 3] == 6 && ram[0x104009 ^ 3] == 0)));   // 11/30 (owner): character select (mode 5) and mode 0600 stay 4:3
+    if (m_game.name == "spikeofe")   // 11/30 (owner): the stretched background moves at 75% (= with the 3D), always
+    {
+      const UINT32 cam = *(const UINT32 *) &ram[0x104150] & 0x7FFFFF;
+      float yaw = 0.0f;
+      if (cam >= 0x100000 && cam < 0x800000 - 0x410)
+      {
+        const float dx = *(const float *) &ram[cam + 0x404] - *(const float *) &ram[cam + 0x10];
+        const float dz = *(const float *) &ram[cam + 0x40C] - *(const float *) &ram[cam + 0x18];
+        if (dx != 0.0f || dz != 0.0f)
+          yaw = atan2f(dx, dz) * 57.29578f;
+      }
+      // 11/30 (owner): only in a game (mode 7), not on the map explanation (area 95)
+      TileGen.SetSkyVShift(g_satView.on && g_satView.camValid ? g_satView.skyPitchDiff * (496.0f / 72.0f) : 0.0f);   // 11/30 (owner): satellite
+      // 11/30 (owner): use the game's own sky input. The game (0x50834) scrolls the sky by the camera's 16-bit yaw
+      // (camera +0x2A, 496 pixels per 13098 = 72 degrees) and uses the previous frame's value (a 1-frame buffer), so
+      // the correction takes the same value one frame late - with the current one it drifted while the camera turned.
+      static float prevLoops = 0.0f;
+      float loops = prevLoops;
+      if (cam >= 0x100000 && cam < 0x800000 - 0x410)
+        prevLoops = (float) *(const UINT16 *) &ram[(cam + 0x2A) ^ 2] / 13098.0f;
+      (void) yaw;
+      // 11/30 (owner): the satellite shows its own camera - the sky moves at 72.6% of that camera's turn
+      const float viewLoops = loops + (g_satView.on && g_satView.camValid ? g_satView.skyYawDiff / 71.9495f : 0.0f);   // degrees -> loops (13098 / 65536 x 360)
+      TileGen.SetSkyScroll(ram[0x104008 ^ 3] == 7 && ram[0x10402D ^ 3] != 95, loops, viewLoops);   // 11/30 (owner): in sky loops; Render2D takes back 1 - 2D width / window width of it
+    }
+    {
+      const unsigned mode = (ram[0x104008 ^ 3] << 8) | ram[0x104009 ^ 3];   // 11/30 (owner): the yellow FINAL EDITION after the character select
+      TileGen.SetStretchTop(m_game.name == "spikeofe" && (mode == 0x0701 || mode == 0x0708));
+    }
     TileGen.RenderFrameBottom();
     GPU.RenderFrame();
     if (!(g_satView.on && g_satView.hideUI && g_satView.inGame))   // 11/20 satellite clone: no HUD
@@ -10069,6 +10111,7 @@ Result CModel3::LoadGame(const Game &game, const ROMSet &rom_set)
   g_spikeoutCpicLog = (game.name == "spikeofe" && m_config["CpicLog"].ValueAsDefault<bool>(false));
   g_spikeoutAITargetMarker = (game.name == "spikeofe" && m_config["AITargetMarker"].ValueAsDefault<bool>(false));
   g_spikeoutRyujiOnly = (game.name == "spikeofe" && m_config["RyujiOnly"].ValueAsDefault<bool>(false));
+  { extern bool g_posterSwap; g_posterSwap = (game.name == "spikeofe" && m_config["PosterSwap"].ValueAsDefault<bool>(true)); }   // 11/30 (owner): Config\poster.png
   g_spikeoutSenchoOnly = (game.name == "spikeofe" && m_config["SenchoOnly"].ValueAsDefault<bool>(false));   // 11/30
   g_downLogOn = (game.name == "spikeofe" && m_config["DownLog"].ValueAsDefault<bool>(false));
   g_holdLogOn = (game.name == "spikeofe" && m_config["HoldLog"].ValueAsDefault<bool>(false));   // 11/27: holdlog.txt   // 11/26: downlog.txt

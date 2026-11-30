@@ -47,6 +47,10 @@ public:
 	const UINT32 *SatPal(int i) const { return m_pal[i]; }
 	void SatOverlay(bool inGame, const std::string &title, const std::string &ticker, const struct SatHud *hud = nullptr);
 	void EnemyOverlay(const struct EnemyHud *hud, int x0);   // 11/25 ini EnemyHud
+	void SetKeep43(bool on);
+	void SetStretchTop(bool on) { m_stretchTop = on; }   // 11/30 (owner): modes 0701 / 0708 (the yellow FINAL EDITION after the character select)
+	void SetSkyScroll(bool on, float loops, float viewLoops);
+	void SetSkyVShift(float lines);                          // 11/30 (owner): satellite - the sky down by this many game lines                 // 11/30 (owner): in a game the stretched sky at 75%                                 // 11/30 (owner): character select stays 4:3
 	/*
 	 * SaveState(SaveState):
 	 *
@@ -324,7 +328,8 @@ private:
 
 	UINT8*		memoryPool;		// all memory allocated here
 	UINT8*		m_vram;			// 1.125MB of VRAM
-	UINT32*		m_vramP;		// vram pointer but integer size
+	UINT32*		m_vramP;
+	bool		m_stretchTop = false;		// vram pointer but integer size
 	UINT32*		m_palP;			// just a pointer to the palette ram which comes after the vram
 
 	UINT32*		m_pal[2];		// cached decoded pallettes. 0 = layer 0&1, 1 = layer 2&3

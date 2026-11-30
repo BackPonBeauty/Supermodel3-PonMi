@@ -529,6 +529,7 @@ private:
   uint16_t  *ghostRAMRO = nullptr;
   bool      ghostDirty = false;
   bool      m_ghostUpload = false;
+  bool      m_posterUpload = false;   // 11/30 (owner): this upload is the red FIREHORSE poster -> Config\poster.png
 
   // Queued texture uploads
   std::vector<QueuedUploadTextures> queuedUploadTextures;

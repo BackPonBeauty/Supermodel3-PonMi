@@ -287,6 +287,7 @@
 
 #include "Render2D.h"
 #include <algorithm>
+#include <cmath>
 
 #include "Supermodel.h"
 #include "Shader.h"
@@ -324,7 +325,7 @@ void CRender2D::Setup2D(bool isBottom)
 	}
 
 	// Set up the viewport and orthogonal projection
-	bool stretchBottom = m_config["WideBackground"].ValueAs<bool>() && isBottom;
+	bool stretchBottom = m_config["WideBackground"].ValueAs<bool>() && isBottom && !m_keep43;   // 11/30 (owner): not on the character select
 	if (!stretchBottom)
 	{
 		glViewport(m_xOffset - m_correction, m_yOffset + m_correction, m_xPixels, m_yPixels); //Preserve aspect ratio of tile layer by constraining and centering viewport
@@ -371,15 +372,72 @@ void CRender2D::PreRenderFrame(void)
 	glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
 }
 
+// 11/30 (owner): WideBackground stretches the game's sky 4:3 -> 16:9, so it ran 1.33 times as fast as the 3D. Always,
+// the stretched layer is sampled a quarter of the camera's turn back (u + 0.25 x yaw / 72 degrees; the sky is a 496-pixel
+// loop = 72 degrees, so it wraps) - 1.33 x 0.75 = 1: it moves with the 3D again.
+static const char s_scrollFragmentShader[] = R"glsl(
+	#version 410 core
+	uniform sampler2D tex1;
+	uniform float ua;
+	uniform float va;
+	in vec2 fsTexCoord;
+	out vec4 fragColor;
+	void main()
+	{
+		fragColor = texture(tex1, vec2(fract(ua + fsTexCoord.x), clamp(fsTexCoord.y + va, 0.0, 1.0)));
+	}
+	)glsl";
+
 void CRender2D::RenderFrameBottom(void)
 {
 	Setup2D(true);
+	if ((m_skyScrollOn || m_skyVShift != 0.0f) && m_config["WideBackground"].ValueAs<bool>() && !m_keep43)
+	{
+		if (!m_scrollTried)
+		{
+			m_scrollTried = true;
+			m_scrollOk = m_scrollShader.LoadShaders(s_vertexShader, s_scrollFragmentShader);
+			if (m_scrollOk)
+			{
+				m_scrollShader.GetUniformLocationMap("tex1");
+				m_scrollShader.GetUniformLocationMap("ua");
+				m_scrollShader.GetUniformLocationMap("va");
+			}
+		}
+		if (m_scrollOk)
+		{
+			if (m_aaTarget)
+				glBindFramebuffer(GL_FRAMEBUFFER, m_aaTarget);
+			m_scrollShader.EnableShader();
+			glUniform1i(m_scrollShader.uniformLocMap["tex1"], 0);
+			// 11/30 (owner): the shift comes from the window: stretched by total / 2D width (1600 / 1162 = 1.377 at
+			// 1600 x 900), so a turn is taken back by 1 - 2D width / total -> the sky moves at 2D width / total = with the 3D.
+			const float back = 1.0f - 0.726f;   // 11/30 (owner): the sky at 72.6%, every node and the satellite (was worked out from the window)
+			// u = game - 0.726 x view: on a node view = game (-> back x game); on the satellite view = its own camera
+			const float u = m_skyScrollOn ? m_skyScrollU - (1.0f - back) * m_skyViewU : 0.0f;
+			glUniform1f(m_scrollShader.uniformLocMap["ua"], u - std::floor(u));
+			glUniform1f(m_scrollShader.uniformLocMap["va"], -m_skyVShift / 384.0f);   // + lines = the picture lower on the screen
+			glEnable(GL_BLEND);
+			glBindVertexArray(m_vao);
+			glActiveTexture(GL_TEXTURE0);
+			glBindTexture(GL_TEXTURE_2D, m_textureIDs[0]);
+			glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+			glBindVertexArray(0);
+			glDisable(GL_BLEND);
+			m_scrollShader.DisableShader();
+			if (m_aaTarget)
+				glBindFramebuffer(GL_FRAMEBUFFER, 0);
+			return;
+		}
+	}
 	DrawSurface(m_textureIDs[0]);
 }
 
-void CRender2D::RenderFrameTop(void)
+void CRender2D::RenderFrameTop(bool stretch)
 {
 	Setup2D(false);
+	if (stretch && m_config["WideScreen"].ValueAsDefault<bool>(false))   // 11/30 (owner): the title pictures to 16:9
+		glViewport(0, (int)m_yOffset + (int)m_correction, m_totalXPixels, m_yPixels);
 	DrawSurface(m_textureIDs[1]);
 }
 
