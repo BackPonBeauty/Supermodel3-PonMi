@@ -7,7 +7,7 @@
 **Start a host in the launcher, pick a slot in the lobby, and play.**
 **StreamReceiver, XinputReceiver and ViGEmBus are no longer needed.**
 
-> Build 20261129 / PonLuncher 3.0.3
+> Build 20261130 / PonLuncher 3.0.4
 
 ---
 
@@ -75,6 +75,14 @@
   - A back grab's jump throw goes away from the nearest ally within 3; with no ally near, toward the nearest other enemy
 - **Bots (20261126):** the bot AI has been rebuilt and is smarter
 - **Bots (20261127):** marathon mode in areas 6, 27, 29, 40, 41, 43 and 47 — a bot that has a target but neither takes nor lands a hit for 15 seconds (in areas 41 / 47: has no target for 15 seconds) runs a fixed route through the room instead of standing by; being hit ends it
+- **Bots (20261130):**
+  - Reaching an enemy at dash speed, the bot uses the dash attack (B+C with the lever still pushed)
+  - Coming within 3 of its target at dash speed, a bot keeps dashing 20% of the time (then the dash attack) and lets go of the lever 80% of the time
+  - Juggling an enemy in the air, a bot now and then (10%) holds C+J and follows with B
+  - LINDA holding a boss from the front plays a fixed combo (Beat ×3, Charge held, then B+J)
+- **Wide screen (20261130):** the bundled `Supermodel.ini` files have `WideBackground = 1`. The full-screen title pictures (TEAM SPIKEOUT PRESENTS, SPIKEOUT FINAL EDITION) fill the 16:9 screen, the character select stays 4:3, and the stretched background sky scrolls at the same speed as the 3D scenery (the satellite too)
+- **Posters (20261130):** the red poster and the "IS THIS REALLY VANDALISM?" billboard show our own pictures, built into the exe (a `Config/poster.png` or `Config/miyabi.png` next to supermodel.exe replaces them; `PosterSwap = 0` turns it off)
+- **PonLuncher 3.0.4:** SAVE also writes the DEVELOP values to the single player folder 00, and 00 gets its bot setting (AIPlayer, AIChar) from SLOT 1
 - **DEVELOP options (20261127):** MOON SOMERSAULT / MOON SOMERSAULT (CHEST) (how high a downed enemy bounces), PLAYER JUMP (1.0–6.0), BALLERINA THROW (NORAH) (NORAH can follow her front hold with the ballerina throw, which the enemy NORAH never used), FIRST AID CROSS (RED / GREEN)
 - **Area 4 garage (20261127):** the shutters stay open during the fight, so enemies that appear later are no longer shut in with 5 or more players
 - **Single cabinet (20261127):** with LINKS 1 (or the single player folder 00) Shift + Beat + Charge + Jump + Start enters the 3-minute mode again; it stays blocked on linked cabinets
@@ -190,7 +198,7 @@ Allow `supermodel.exe` on both private and public networks.
 
 Put the ROM file (`spikeofe.zip` etc.) in `PonMi/Roms/`.
 
-### 3. Start PonLuncher (3.0.3)
+### 3. Start PonLuncher (3.0.4)
 
 PonLuncher opens full screen. Its tabs (CONTROLS, GRAPHICS and AUDIO are greyed out for now):
 
