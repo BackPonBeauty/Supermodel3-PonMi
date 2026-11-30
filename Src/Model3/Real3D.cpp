@@ -48,6 +48,7 @@
  */
 
 #include <set>
+#include <map>
 #include "Real3D.h"
 
 #include "Supermodel.h"
@@ -62,53 +63,84 @@
 #include <string>
 #include <vector>
 #include "Graphics/stb_image.h"   // 11/30 poster.png (the implementation is in SuperAA.cpp)
+#include "EmbeddedPoster.h"        // 11/30 (owner): the poster built into the exe
+#include "EmbeddedMiyabi.h"        // 11/30 (owner): the billboard picture built into the exe
 
-// 11/30 (owner): the red FIREHORSE poster (Spikeout, a 64 x 64 4444 texture; its texels hash to 0xBCA7504F) is replaced
-// by Config\poster.png (any size, scaled to 64 x 64 and to each mipmap level; drawn opaque). Matched by content, so
-// it works wherever the game puts it. ini PosterSwap = 0 turns it off.
+// 11/30 (owner): textures swapped for our own pictures, matched by content (FNV-1a of the level-0 texels), so it works
+// wherever the game puts them; each mipmap level is made from the picture too (nearest). ini PosterSwap = 0 turns all off.
+//   0: the red FIREHORSE poster, 64 x 64 4444 -> Config\poster.png (or the built-in one), drawn opaque
+//   1: the "IS THIS REALLY VANDALISM?" billboard, 128 x 128 1555 (page 0 x 896 y 0 in the area 4 save) -> Config\miyabi.png
 bool g_posterSwap = false;
-static const uint32_t kPosterHash = 0xBCA7504Fu;
-static std::vector<uint8_t> s_posterRGB;   // w x h x 3
-static int s_posterW = 0, s_posterH = 0;
-static bool s_posterTried = false;
-static bool PosterLoad(void)
+struct TexSwap
 {
-  if (!s_posterTried)
+  uint32_t hash; unsigned size; bool is1555; const char *file; const unsigned char *emb; size_t embLen;
+  std::vector<uint8_t> rgb; int w = 0, h = 0; bool tried = false;
+};
+static TexSwap s_swaps[] = {
+  { 0xBCA7504Fu, 64, false, "poster.png", kEmbeddedPoster, sizeof(kEmbeddedPoster) },
+  { 0x79F6E024u, 128, true, "miyabi.png", kEmbeddedMiyabi, sizeof(kEmbeddedMiyabi) },
+};
+static const int kSwapCount = (int) (sizeof(s_swaps) / sizeof(s_swaps[0]));
+static bool PosterLoad(int i)
+{
+  TexSwap &t = s_swaps[i];
+  if (!t.tried)
   {
-    s_posterTried = true;
-    for (const char *path : { "Config/poster.png", "../Config/poster.png" })
+    t.tried = true;
+    for (const std::string path : { std::string("Config/") + t.file, std::string("../Config/") + t.file })
     {
       int w = 0, h = 0, n = 0;
       stbi_set_flip_vertically_on_load(false);   // (SuperAA turns flipping on for its GL textures)
-      unsigned char *px = stbi_load(path, &w, &h, &n, 3);
+      unsigned char *px = stbi_load(path.c_str(), &w, &h, &n, 3);
       if (!px) continue;
-      s_posterRGB.assign(px, px + (size_t) w * h * 3);
-      s_posterW = w; s_posterH = h;
+      t.rgb.assign(px, px + (size_t) w * h * 3);
+      t.w = w; t.h = h;
       stbi_image_free(px);
-      InfoLog("PosterSwap: %s loaded (%dx%d).", path, w, h);
+      InfoLog("PosterSwap: %s loaded (%dx%d).", path.c_str(), w, h);
       break;
     }
-    if (s_posterRGB.empty()) InfoLog("PosterSwap: no poster.png (Config or ../Config) - the game's poster.");
+    if (t.rgb.empty())
+    {
+      stbi_set_flip_vertically_on_load(false);
+      int w = 0, h = 0, n = 0;
+      unsigned char *px = stbi_load_from_memory(t.emb, (int) t.embLen, &w, &h, &n, 3);
+      if (px)
+      {
+        t.rgb.assign(px, px + (size_t) w * h * 3);
+        t.w = w; t.h = h;
+        stbi_image_free(px);
+        InfoLog("PosterSwap: the built-in %s (%dx%d).", t.file, w, h);
+      }
+    }
   }
-  return !s_posterRGB.empty();
+  return !t.rgb.empty();
 }
-static uint32_t PosterHash(const uint16_t *tex, unsigned x0, unsigned y0)
+static uint32_t PosterHash(const uint16_t *tex, unsigned x0, unsigned y0, unsigned size)
 {
   uint32_t v = 2166136261u;
-  for (unsigned y = 0; y < 64; y++)
-    for (unsigned x = 0; x < 64; x++)
+  for (unsigned y = 0; y < size; y++)
+    for (unsigned x = 0; x < size; x++)
       v = (v ^ tex[(y0 + y) * 2048 + x0 + x]) * 16777619u;
   return v;
 }
-void PosterScanAll(uint16_t *tex);
-static void PosterWrite(uint16_t *tex, unsigned x0, unsigned y0, unsigned w, unsigned h)
+static int PosterMatch(const uint16_t *tex, unsigned x0, unsigned y0, unsigned w, unsigned h)   // -1 = none
 {
+  for (int i = 0; i < kSwapCount; i++)
+    if (w == s_swaps[i].size && h == s_swaps[i].size && x0 + w <= 2048 && PosterHash(tex, x0, y0, w) == s_swaps[i].hash && PosterLoad(i)) return i;
+  return -1;
+}
+void PosterScanAll(uint16_t *tex);
+static void PosterWrite(int i, uint16_t *tex, unsigned x0, unsigned y0, unsigned w, unsigned h)
+{
+  const TexSwap &t = s_swaps[i];
   for (unsigned y = 0; y < h; y++)
     for (unsigned x = 0; x < w; x++)
     {
-      const unsigned sx = (x * s_posterW + s_posterW / (2 * w)) / w, sy = (y * s_posterH + s_posterH / (2 * h)) / h;   // nearest, centred
-      const uint8_t *p = &s_posterRGB[((size_t) (sy < (unsigned) s_posterH ? sy : s_posterH - 1) * s_posterW + (sx < (unsigned) s_posterW ? sx : s_posterW - 1)) * 3];
-      tex[(y0 + y) * 2048 + x0 + x] = (uint16_t) (((p[0] >> 4) << 12) | ((p[1] >> 4) << 8) | ((p[2] >> 4) << 4) | 0xF);   // 4444, opaque
+      const unsigned sx = (x * t.w + t.w / (2 * w)) / w, sy = (y * t.h + t.h / (2 * h)) / h;   // nearest, centred
+      const uint8_t *p = &t.rgb[((size_t) (sy < (unsigned) t.h ? sy : t.h - 1) * t.w + (sx < (unsigned) t.w ? sx : t.w - 1)) * 3];
+      tex[(y0 + y) * 2048 + x0 + x] = t.is1555
+        ? (uint16_t) (((p[0] >> 3) << 10) | ((p[1] >> 3) << 5) | (p[2] >> 3))                       // 1555, opaque (top bit clear)
+        : (uint16_t) (((p[0] >> 4) << 12) | ((p[1] >> 4) << 8) | ((p[2] >> 4) << 4) | 0xF);        // 4444, opaque
     }
 }
 
@@ -569,28 +601,32 @@ static constexpr int mipXBase[] = { 0, 1024, 1536, 1792, 1920, 1984, 2016, 2032,
 static constexpr int mipYBase[] = { 0, 512, 768, 896, 960, 992, 1008, 1016, 1020, 1022, 1023 };
 static constexpr int mipDivisor[] = { 1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024 };
 
-// 11/30 (owner): the poster's places (x, y, page of level 0) - a later "mipmaps only" upload there is swapped too
-static std::set<uint32_t> s_posterPlaces;
-static void PosterWriteLevels(uint16_t *tex, unsigned x, unsigned y, unsigned page)
+// 11/30 (owner): the swapped textures' places (page, y, x of level 0 -> which swap) - a later "mipmaps only" upload there is swapped too
+static std::map<uint32_t, int> s_posterPlaces;
+static void PosterWriteLevels(int i, uint16_t *tex, unsigned x, unsigned y, unsigned page)
 {
-  unsigned w = 64, h = 64;
-  PosterWrite(tex, x, y + page * 1024, w, h);
-  for (int i = 1; w >= 4 && h >= 4; i++)   // the same places as UploadTexture's mipmap loop
+  unsigned w = s_swaps[i].size, h = s_swaps[i].size;
+  PosterWrite(i, tex, x, y + page * 1024, w, h);
+  for (int l = 1; w >= 4 && h >= 4; l++)   // the same places as UploadTexture's mipmap loop
   {
     w /= 2; h /= 2;
-    PosterWrite(tex, mipXBase[i] + x / mipDivisor[i], mipYBase[i] + y / mipDivisor[i] + page * 1024, w, h);
+    PosterWrite(i, tex, mipXBase[l] + x / mipDivisor[l], mipYBase[l] + y / mipDivisor[l] + page * 1024, w, h);
   }
 }
 void PosterScanAll(uint16_t *tex)
 {
-  for (unsigned page = 0; page < 2; page++)
-    for (unsigned y = 0; y + 64 <= 1024; y += 32)
-      for (unsigned x = 0; x + 64 <= 2048; x += 32)
-        if (PosterHash(tex, x, y + page * 1024) == kPosterHash && PosterLoad())
-        {
-          s_posterPlaces.insert((page << 24) | (y << 12) | x);
-          PosterWriteLevels(tex, x, y, page);
-        }
+  for (int i = 0; i < kSwapCount; i++)
+  {
+    const unsigned sz = s_swaps[i].size;
+    for (unsigned page = 0; page < 2; page++)
+      for (unsigned y = 0; y + sz <= 1024; y += 32)
+        for (unsigned x = 0; x + sz <= 2048; x += 32)
+          if (PosterHash(tex, x, y + page * 1024, sz) == s_swaps[i].hash && PosterLoad(i))
+          {
+            s_posterPlaces[(page << 24) | (y << 12) | x] = i;
+            PosterWriteLevels(i, tex, x, y, page);
+          }
+  }
 }
 
 // Tables of texel offsets corresponding to an NxN texel texture tile
@@ -951,11 +987,11 @@ void CReal3D::StoreTexture(unsigned level, unsigned xPos, unsigned yPos, unsigne
   {
     if (level == 0)
     {
-      m_posterUpload = width == 64 && height == 64 && PosterHash(textureRAM, xPos, yPos) == kPosterHash && PosterLoad();
-      if (m_posterUpload) s_posterPlaces.insert(((yPos / 1024) << 24) | ((yPos % 1024) << 12) | xPos);
+      m_posterUpload = PosterMatch(textureRAM, xPos, yPos, width, height);
+      if (m_posterUpload >= 0) s_posterPlaces[((yPos / 1024) << 24) | ((yPos % 1024) << 12) | xPos] = m_posterUpload;
     }
-    if (m_posterUpload)
-      PosterWrite(textureRAM, xPos, yPos, width, height);
+    if (m_posterUpload >= 0)
+      PosterWrite(m_posterUpload, textureRAM, xPos, yPos, width, height);
   }
 
   // Signal to renderer that textures have changed
@@ -1018,7 +1054,10 @@ void CReal3D::UploadTexture(uint32_t header, const uint16_t *texData)
   bool     writeLowerByte = (header >> 21) & 0x1;
   uint32_t offset         = 0;
 
-  m_posterUpload = g_posterSwap && type == 0x02 && s_posterPlaces.count((page << 24) | (y << 12) | x) && PosterLoad();   // 11/30: its mipmaps alone
+  {   // 11/30: its mipmaps alone
+    auto it = s_posterPlaces.find((page << 24) | (y << 12) | x);
+    m_posterUpload = (g_posterSwap && type == 0x02 && it != s_posterPlaces.end() && PosterLoad(it->second)) ? it->second : -1;
+  }
   // Spikeout 8 players: a texture based in the mipmap quadrant goes to the ghost pages (all its levels)
   m_ghostUpload = g_texGhost && ghostRAM && type <= 0x02 && x >= 1024 && y >= 512;
 

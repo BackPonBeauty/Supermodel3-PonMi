@@ -2677,6 +2677,7 @@ static void SpikeoutGateFlagLog(const UINT8 *ram, unsigned node)
 	pArea = area; pArflg = arflg;
 	fflush(f);
 }
+static bool g_lindaSeqOn = false;   // 11/30: Linda's front-hold sequence is running (set at the end of SpikeoutAIInputBits)
 static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits to press
 {
 	static unsigned fr = 0; fr++;
@@ -3193,6 +3194,8 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 	const UINT8 UP = 0x20, DOWN = 0x10, LEFT = 0x80, RIGHT = 0x40, BEAT = 0x01;
 	UINT8 bits = 0;
 	UINT8 a38Bits = 0;   // 11/29: area 38 - what the script presses, put back over everything after it
+	UINT8 dashAtkBits = 0;   // 11/30: the dash attack (lever + B+C), put back over everything after it
+	UINT8 ds3Lever = 0;      // 11/30: in 3 at dash speed - the lever kept at the target (its bits) or 0xFF = neutral, put back at the end
 	int mode = 0;   // 0 idle, 1 engage enemy, 2 follow P1, 3 calibration
 	unsigned phase = 0;
 	if ((pflags & 1) && SpikeoutInStage(ram))   // active AND actually in a live stage (any stage's scene id); ignore stale Rob during attract/join
@@ -4635,7 +4638,7 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 			// 11/25 (owner, 13th): the dash stop / the dash attack (from before today) - the first frame in range (attack) while
 			// moving at dash speed (0.095+ a frame; a walk is 0.05-0.09, a dash 0.10-0.12): 20% B+C 4 frames (lever kept), else
 			// Shift alone 4 frames. No combo starts in those 4 frames.
-			static float dsX = 0.0f, dsZ = 0.0f, dsV = 0.0f; static UINT32 dsF = 0, dsStopUntil = 0, dsAtkUntil = 0, dsRng = 0x2545F491u; static bool dsPrevAtk = false;
+			static float dsX = 0.0f, dsZ = 0.0f, dsV = 0.0f; static UINT32 dsF = 0, dsStopUntil = 0, dsAtkUntil = 0, dsRng = 0x2545F491u; static bool dsPrevAtk = false; static int ds3Mode = 0; static UINT32 ds3F = 0; static bool ds3Prev = false;
 			if (g_ppcTraceFrame != dsF)                       // called several times a frame: once
 			{
 				const float mx = px - dsX, mz = pz - dsZ;
@@ -4644,11 +4647,23 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 				if (attack && !dsPrevAtk && dsV >= 0.095f)
 				{
 					dsRng = dsRng * 1103515245u + 12345u + node;
-					if (((dsRng >> 16) % 100u) < 20u && !tgtInvul && !SpikeoutHolding(ram, rob)) dsAtkUntil = g_ppcTraceFrame + 4;
+					if (!tgtInvul && !SpikeoutHolding(ram, rob)) dsAtkUntil = g_ppcTraceFrame + 4;   // 11/30 (owner): the dash attack first (was 20%); the stop only when it can't
 					else dsStopUntil = g_ppcTraceFrame + 4;
 					cbPat = -1;
 				}
 				dsPrevAtk = attack != 0;
+				// 11/30 (owner): entering 3 at dash speed - decide once: 20% keep dashing at the target (then the dash attack
+				// at 2, above), 80% the lever neutral (the dash ends). Neutral lasts until we have stopped (0.03 a frame) or
+				// 15 frames; keep-dashing until we are in range (2), out of 3 again, or 40 frames.
+				const bool in3 = found && bestd < 9.0f && !heightChase;
+				if (in3 && !ds3Prev && !attack && dsV >= 0.095f)
+				{
+					dsRng = dsRng * 1103515245u + 12345u + node;
+					ds3Mode = (((dsRng >> 16) % 100u) < 20u) ? 1 : 2; ds3F = g_ppcTraceFrame;
+				}
+				if (ds3Mode == 1 && (attack || !in3 || g_ppcTraceFrame - ds3F >= 40)) ds3Mode = 0;
+				if (ds3Mode == 2 && (dsV < 0.03f || g_ppcTraceFrame - ds3F >= 15)) ds3Mode = 0;
+				ds3Prev = in3;
 			}
 			const bool dashStop = attack && g_ppcTraceFrame < dsStopUntil && !grabbing && !grabbed;
 			const bool dashAtk = attack && g_ppcTraceFrame < dsAtkUntil && !grabbing && !grabbed;
@@ -5109,7 +5124,33 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 			// 11/25 (owner, 13th, from before today): the first frame in range while moving at dash speed: 80% Shift alone 4 frames
 			// (the dash stopped, a75 = 120), 20% B+C 4 frames with the lever kept (the dash attack, a75 = 132; not holding a thing
 			// or with the target down / invincible).
-			if (dashAtk) { bits &= ~0x0F; bits |= BEAT | CHG; g_aiLogA75 = 132; }
+			if (ds3Mode == 1 && !dashAtk && !dashStop)          // 11/30: keep dashing at the target (lever at it)
+			{
+				const float vx = ex - px, vz = ez - pz;
+				const float fwd = vx * g_stFx + vz * g_stFz, rgt = vx * (-g_stFz) + vz * g_stFx, th = 0.38f * sqrtf(vx * vx + vz * vz);
+				UINT8 lv = 0;
+				if (fwd > th) lv |= UP; else if (fwd < -th) lv |= DOWN;
+				if (rgt > th) lv |= RIGHT; else if (rgt < -th) lv |= LEFT;
+				if (lv) { bits = (UINT8) ((bits & ~DIRS) | lv); ds3Lever = lv; }
+				g_aiLogA75 = 148;
+			}
+			else if (ds3Mode == 2 && !dashAtk && !dashStop)     // 11/30: the lever neutral
+			{
+				bits &= ~DIRS; ds3Lever = 0xFF; g_aiLogA75 = 149;
+			}
+			if (dashAtk)
+			{
+				// 11/30 (owner): "the dash attack does not come out" - the logs had B+C with the lever neutral (the in-range
+				// steering lets go of it, which ends the dash). Now the lever is pushed at the target (camera-relative 8 ways)
+				// with B+C, and it is put back over everything at the end (dashAtkBits).
+				const float vx = ex - px, vz = ez - pz;
+				const float fwd = vx * g_stFx + vz * g_stFz, rgt = vx * (-g_stFz) + vz * g_stFx, th = 0.38f * sqrtf(vx * vx + vz * vz);
+				UINT8 lv = 0;
+				if (fwd > th) lv |= UP; else if (fwd < -th) lv |= DOWN;
+				if (rgt > th) lv |= RIGHT; else if (rgt < -th) lv |= LEFT;
+				bits = (UINT8) ((lv ? lv : (bits & DIRS)) | BEAT | CHG);
+				dashAtkBits = bits; g_aiLogA75 = 132;
+			}
 			else if (dashStop) { bits &= ~(DIRS | 0x0F); bits |= SHIFT; g_aiLogA75 = 120; }
 			// 11/25 (owner): the target down and in the air (mot_kind down 0x00020000 + air 0x08000000, not muteki) within 2:
 			// b-b repeated (B 3 frames on, 3 off) for as long as it stays so, no combo. Any height. Not in a hold / grab special.
@@ -5122,13 +5163,29 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 					jug = (jk & 0x00020000u) && (jk & 0x08000000u) && !(jk & 0x00000001u);
 				}
 				static UINT32 jugF = 0; static bool jugPrev = false;
-				if (jug && !jugPrev) jugF = g_ppcTraceFrame;
+				// 11/30 (owner): at the start of each b-b round, 10%: C+J held 30 frames, let go, 15 frames later B (15 frames),
+				// then the b-b rounds again (a75 = 147). Off as soon as the target is no longer down in the air.
+				static bool jugSp = false; static UINT32 jugSpF = 0;
+				if (jug && !jugPrev) { jugF = g_ppcTraceFrame; jugSp = false; }
 				jugPrev = jug;
+				if (!jug) jugSp = false;
 				if (jug)
 				{
 					bits &= ~0x0F; cbPat = -1;
-					{ const unsigned jp = (g_ppcTraceFrame - jugF) % 35u; if (jp < 5u || (jp >= 15u && jp < 20u)) bits |= BEAT; }   // 11/25: b(5)-(10)-b(5)-(15), 35 frames a round
-					g_aiLogA75 = 137;
+					if (!jugSp && (g_ppcTraceFrame - jugF) % 35u == 0u && (rand() % 100) < 10) { jugSp = true; jugSpF = g_ppcTraceFrame; }
+					if (jugSp)
+					{
+						const UINT32 e = g_ppcTraceFrame - jugSpF;
+						if (e < 30u) bits |= CHG | JUMP;                 // C+J 30 frames
+						else if (e >= 45u && e < 60u) bits |= BEAT;      // let go 15, then B 15
+						if (e >= 59u) { jugSp = false; jugF = g_ppcTraceFrame + 1; }   // the b-b rounds again
+						g_aiLogA75 = 147;
+					}
+					else
+					{
+						const unsigned jp = (g_ppcTraceFrame - jugF) % 35u; if (jp < 5u || (jp >= 15u && jp < 20u)) bits |= BEAT;   // 11/25: b(5)-(10)-b(5)-(15), 35 frames a round
+						g_aiLogA75 = 137;
+					}
 				}
 			}
 			// 11/25 (owner): the downed target we kept (g_aiDnKeep) gets up (rise 0x00010000): C held (a75 = 138) until it is no
@@ -5472,17 +5529,19 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 				// 11/14 re-recorded (user: the timing is tight - same frames): inputlog.txt 09:42, grab (mot 1118) at f=2708,
 				// played from THAT frame (frame 0 = the first frame of mot 1118, tracked below) to f=2841 (134 frames):
 				// B B B (the 3rd with C held), C, C+J (with B), release C. (The 07:42 recording started 12 frames late.)
+				// 11/30 (user): Linda holding ANY enemy from the front (mot 1118), frame 0 = the first frame of 1118, lever
+				// neutral: 30 -, B 8, 14 -, B 7, 18 -, B 8, 19 -, C 60, C+B+J 8, C 44, release C (00 inputlog f=6252-6444).
 				static const GkRun s_lindaBoss[] = {
-					{ 10, 0 }, { 5, BEAT }, { 9, 0 }, { 9, BEAT }, { 6, 0 }, { 16, CHG }, { 8, BEAT | CHG },
-					{ 37, CHG }, { 25, BEAT | CHG | JUMP }, { 5, CHG }, { 3, 0 },   // 11/15 (user): B and J held together 100-124 (released at 125), C released at 130
+					{ 30, 0 }, { 8, BEAT }, { 14, 0 }, { 7, BEAT }, { 18, 0 }, { 8, BEAT }, { 19, 0 },
+					{ 60, CHG }, { 8, BEAT | CHG | JUMP }, { 44, CHG }, { 1, 0 },
 				};
-				const unsigned LINDA_BOSS_LEN = 133;   // 11/15: B+J 100-124, C off at 130 (sum of the runs above)
+				const unsigned LINDA_BOSS_LEN = 217;   // 11/30: the runs above (C released at 216)
 				static int gkPrevMot = -1; static UINT32 gk1118F = 0;   // the frame our motion turned 1118 (the grab)
 				if (gkMot == 1118 && gkPrevMot != 1118) gk1118F = g_ppcTraceFrame;
 				gkPrevMot = gkMot;
 				bool gkLinda = gkPh == 6 && g_ppcTraceFrame - gkLast <= 1 && g_ppcTraceFrame - gkPhF < LINDA_BOSS_LEN;
-				bool gkOn = !grabSpecial && (grabEnemy || gkLinda || (gkCont && (gkPh == 2 || grabbing || gkBack || (gkPh != 3 && g_ppcTraceFrame - gkSeenF < 20) ||
-				                                               (gkPh == 3 && g_ppcTraceFrame - gkPhF < 80))));   // after the jump: over as soon as the hold is (11/17: but the jump - up to its top and the C there, 80 frames - always)
+				bool gkOn = !g_lindaSeqOn && (gkLinda || (!grabSpecial && (grabEnemy || (gkCont && (gkPh == 2 || grabbing || gkBack || (gkPh != 3 && g_ppcTraceFrame - gkSeenF < 20) ||
+				                                               (gkPh == 3 && g_ppcTraceFrame - gkPhF < 80))))));   // after the jump: over as soon as the hold is (11/17: but the jump - up to its top and the C there, 80 frames - always)
 				if (gkOn)
 				{
 					// 11/17 (user, log 17:09): the throw failed, we landed, took it from behind again (0800020D -> 02ED,
@@ -5496,7 +5555,7 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 						// Linda (Rob +0x3F00 = 2) holding a boss (class Rob +0x73 >= 4) from the front: her special instead
 						bool bossHeld = grabEnemy && grabIdx >= 0 && (unsigned) grabIdx >= (unsigned) pcnt && ram[(0x1A0000 + (unsigned) grabIdx * 0x4000 + 0x73) ^ 3] >= 4;
 						(void) bossHeld;   // 11/14 (user): not only bosses any more - any enemy held from the front
-						if (false && gkMot == 1118 && grabEnemy && ram[(rob + 0x3F00) ^ 3] == 2)   // 11/17: not in the test (B-B-C like the rest)
+						if (false)   // 11/30: Linda's front hold moved to the end of SpikeoutAIInputBits (runs before / over every other hold handling)
 						{
 							gkPh = 6;
 							if (g_ppcTraceFrame - gk1118F < 30) gkPhF = gk1118F;   // count from the frame the grab motion started
@@ -5633,6 +5692,7 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 					}
 					if (gkPh == 6)                                    // Linda, boss held from the front: the recorded input
 					{
+						// 11/30 (user): the motion 2063 check (C to a back hold) was tried and taken out again - always the runs.
 						unsigned le = pe;
 						for (const GkRun &r : s_lindaBoss) { if (le < r.n) { bits |= r.btn; break; } le -= r.n; }
 					}
@@ -5752,6 +5812,56 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 	}
 	if (g_a38Mv && (pflags & 1)) { bits = a38Bits; g_aiLogA75 = 191; }   // 11/29: area 38 - nothing else changes the script's input
 	else if (g_a38NoHit && (pflags & 1)) bits &= (UINT8) ~0x03;          // 11/29: area 38, fighting RYUJI with a small fry close - no B / C
+	if (dashAtkBits && (pflags & 1)) { bits = dashAtkBits; g_aiLogA75 = 132; }   // 11/30 (owner): the dash attack first
+	else if (ds3Lever && (pflags & 1)) { bits = (UINT8) ((bits & 0x0F) | (ds3Lever == 0xFF ? 0 : ds3Lever)); }   // 11/30: in 3 at dash speed
+	// 11/30 (user): Linda holding an ENEMY from the front (motion 1118) - takes priority over all the other hold handling
+	// (the normal hold code ran first and Shift + lever came out, no B), so it is put over everything here. Frame 0 = the
+	// first frame of 1118, lever neutral: 6 -, B 8, 14 -, B 7, 18 -, B 8, 19 -, C 60, C+B+J 8, C 44, release C. Played to
+	// the end even when the hold is over; once per hold. The partner = the nearest Rob within 2 that is held (mot_kind2
+	// tsukamare 0x00100000); an enemy = slot >= the player count.
+	{
+		struct LsRun { UINT8 n; UINT8 btn; };
+		const UINT8 LB = 0x01, LC = 0x02, LJ = 0x08;
+		static const LsRun s_lindaFront[] = {
+			{ 6, 0 }, { 8, LB }, { 14, 0 }, { 7, LB }, { 18, 0 }, { 8, LB }, { 19, 0 },
+			{ 60, LC }, { 8, LB | LC | LJ }, { 44, LC }, { 1, 0 },
+		};
+		const unsigned LS_LEN = 193;
+		static bool lsRun = false; static UINT32 lsStart = 0, lsLast = 0, ls1118F = 0, lsUsed = 0xFFFFFFFFu; static int lsPrevMot = -1;
+		const UINT32 now = g_ppcTraceFrame;
+		const int lsMot = (short) *(const UINT16 *) &ram[(rob + 0x3C) ^ 2];
+		const bool linda = (pflags & 1) && ram[(rob + 0x3F00) ^ 3] == 2;
+		if (lsMot == 1118 && lsPrevMot != 1118) ls1118F = now;
+		lsPrevMot = lsMot;
+		if (lsRun && now - lsLast > 1) lsRun = false;                    // not called for a while (left the stage etc.)
+		if (lsRun && now - lsStart >= LS_LEN) lsRun = false;              // done
+		if (!lsRun && linda && lsMot == 1118 && ls1118F != lsUsed)
+		{
+			float lb2 = 4.0f; int li = -1;
+			for (unsigned r = 0; r < 20; r++)
+			{
+				UINT32 rb = 0x1A0000 + r * 0x4000; if (rb == rob) continue;
+				if (!(*(const UINT32 *) &ram[rb + 0x48] & 0x00100000u)) continue;
+				float ox = *(const float *) &ram[rb + 0x380] - px, oz = *(const float *) &ram[rb + 0x388] - pz;
+				float d2 = ox * ox + oz * oz;
+				if (d2 < lb2) { lb2 = d2; li = (int) r; }
+			}
+			// 11/30 (owner, 2nd): only when the one we hold is a BOSS (class Rob +0x73 >= 4)
+			if (li >= 0 && (unsigned) li >= (unsigned) pcnt && ram[(0x1A0000 + (unsigned) li * 0x4000 + 0x73) ^ 3] >= 4)
+			{
+				lsRun = true; lsUsed = ls1118F;
+				lsStart = (now - ls1118F < 30) ? ls1118F : now;
+			}
+		}
+		if (lsRun && linda)
+		{
+			unsigned le = now - lsStart; UINT8 b = 0;
+			for (const LsRun &r : s_lindaFront) { if (le < r.n) { b = r.btn; break; } le -= r.n; }
+			bits = b; lsLast = now; g_aiLogA75 = 79;
+		}
+		else lsRun = false;
+		g_lindaSeqOn = lsRun;
+	}
 	if (g_spikeoutAILog && g_stValid)
 	{
 		static FILE *sf = NULL; static long sfBytes = 0; static float lpx = 0, lpz = 0; static UINT32 lastF = ~0u;
