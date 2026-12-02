@@ -159,9 +159,7 @@ struct SatViewState
   int overlay = 1;                          // ini SatelliteOverlay: our own top layer (Render2D::RenderSatelliteOverlay)
   std::string title = "SPIKEOUT SATELLITE";  // ini SatelliteTitle
   std::string ticker = "THIS IS PONMI SPIKEOUTFE STREAMING SYSTEM";   // ini SatelliteTicker
-  float camFix[16] = {};
-  float skyPitchDiff = 0.0f;
-  float skyYawDiff = 0.0f;                  // 11/30 (owner): our camera's left / right angle minus the game's (degrees, -180..180)                // 11/30 (owner): our camera's up / down angle minus the game's (degrees; + = ours looks up more)                    // Real3D eye space -> eye space (column major), our camera / the game's
+  float camFix[16] = {};                    // Real3D eye space -> eye space (column major), our camera / the game's
   SatHud hud;
 };
 extern SatViewState g_satView;

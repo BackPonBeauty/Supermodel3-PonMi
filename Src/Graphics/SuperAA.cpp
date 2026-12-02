@@ -3,6 +3,7 @@
 #include <algorithm> // for std::max
 #define STB_IMAGE_IMPLEMENTATION
 #include "stb_image.h"
+#include "EmbeddedPictures.h"   // 12/01 (owner): the pictures built into the exe
 
 SuperAA::SuperAA(int aaValue, CRTcolor CRTcolors, bool scanLine, int scanlineStrength, int totalXRes, int totalYRes, int ubarrelStrength, const char *gameTitle, bool wideScreen, bool overlay, const char *configFilePath) : m_aa(aaValue),
                                                                                                                                                                                                                               m_crtcolors(CRTcolors),
@@ -763,8 +764,16 @@ void SuperAA::LoadOverlayByTitle(const std::string &gameTitle)
     // 4. If file not found, load embedded image
     if (m_overlayTex == 0)
     {
-        printf("[SuperAA] Overlay file not found.\n");
-        // m_overlayTex = LoadTextureFromMemory(warning_text_png, warning_text_png_len);
+        if (processedTitle == "Spikeout-Final-Edition")   // 12/01 (owner): the built-in overlay
+        {
+            m_overlayTex = LoadTextureFromMemory(kPicOverlaySpikeofe, (int)sizeof(kPicOverlaySpikeofe));
+            if (m_overlayTex)
+            {
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            }
+        }
+        printf(m_overlayTex ? "[SuperAA] Loaded the built-in overlay.\n" : "[SuperAA] Overlay file not found.\n");
     }
     else
     {

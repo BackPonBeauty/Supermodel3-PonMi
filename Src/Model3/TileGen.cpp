@@ -168,26 +168,64 @@ void CTileGen::RenderFrameBottom(void)
   Render2D->RenderFrameBottom();
 }
 
-void CTileGen::SetKeep43(bool on)
-{
-  Render2D->SetKeep43(on);
-}
-
-void CTileGen::SetSkyVShift(float lines)
-{
-  Render2D->SetSkyVShift(lines);
-}
-
-void CTileGen::SetSkyScroll(bool on, float loops, float viewLoops)
-{
-  Render2D->SetSkyScroll(on, loops, viewLoops);
-}
-
 void CTileGen::RenderFrameTop(void)
 {
-  // 11/30 (owner): layer 2 above the 3D = the title's full-screen pictures (white, TEAM SPIKEOUT PRESENTS, the yellow
-  // SPIKEOUT FINAL EDITION) - then the 2D above the 3D is stretched to the window (WideScreen)
-  Render2D->RenderFrameTop((IsEnabled(2) && Above3D(2)) || m_stretchTop);
+  Render2D->SetTitleOffset(m_colourOffsetRegs[1].r / 255.0f, m_colourOffsetRegs[1].g / 255.0f, m_colourOffsetRegs[1].b / 255.0f);
+  // 12/01 (owner): the gate before a game (layer 0, modes 07 08 / 07 09): it starts with the yellow SPIKEOUT FINAL EDITION
+  // between the red plates, then the plates slide out. Column x 10 of layer 0: all drawn = the whole gate (starting on a red plate at line 0); else
+  // the plates end where it turns see-through. Over once no plate is left at the top and the bottom.
+  {
+    bool on = false, full = false; int top = 0, bot = 384;
+    if (m_gateMode && IsEnabled(0) && Above3D(0))   // 12/01 (owner, 2nd): stretched, title_gate.png is no longer used
+    {
+      auto opaque = [&](int y) { return LayerPixel(0, 10, y) >= 0x1000000; };
+      while (top < 384 && opaque(top)) top++;
+      full = top >= 384;                       // the whole column drawn = the whole gate (its yellow also flashes in from dark)
+      if (!full)
+        while (bot > top && opaque(bot - 1)) bot--;
+      if (m_gateCanStart && top > 0)           // 12/01 (owner): from the closing (the plates coming in) - a red plate at line 0
+      {
+        const UINT32 m = LayerPixel(0, 10, 0);   // (line 0: 139,24,16)
+        if ((m & 0xFF) > 60 && ((m >> 8) & 0xFF) < 60)
+          m_gateLatch = true;
+      }
+      if (m_gateLatch && (full || top > 0 || bot < 384))
+        on = true;
+      else
+        m_gateLatch = false;
+    }
+    else
+      m_gateLatch = false;
+    if (!on && m_a88 && IsEnabled(3) && Above3D(3))   // 12/01 (owner): the face over the clouds (stage 7 area 88) - stretched as the gate
+    {
+      on = true; full = true; top = 384; bot = 384;
+    }
+    // 12/01 (owner, plan 2): any top 2D (above the 3D) that fills the screen to its left and right edges = a whole-screen
+    // picture -> stretched too. Columns x 1 and 494, every 8th line, any layer above the 3D: 95% drawn on both sides.
+    // (The HUD leaves the edges see-through. A layer left out for our title picture is not counted.)
+    if (!on)
+    {
+      int n[2] = { 0, 0 }, total = 0;
+      for (int y = 0; y < 384; y += 8, total++)
+        for (int side = 0; side < 2; side++)
+        {
+          const int x = side ? 494 : 1;
+          for (int L = 0; L < 4; L++)
+            if (IsEnabled(L) && Above3D(L) && !(L == 2 && m_titleSkipL2) && LayerPixel(L, x, y) >= 0x1000000)
+            {
+              n[side]++;
+              break;
+            }
+        }
+      if (n[0] * 100 >= total * 95 && n[1] * 100 >= total * 95)
+      {
+        on = true; full = true; top = 384; bot = 384;
+      }
+    }
+    Render2D->SetGate(on, top, bot, full);
+    Render2D->SetGateOffset(m_colourOffsetRegs[0].r / 255.0f, m_colourOffsetRegs[0].g / 255.0f, m_colourOffsetRegs[0].b / 255.0f);
+  }
+  Render2D->RenderFrameTop();
 }
 
 void CTileGen::SatOverlay(bool inGame, const std::string &title, const std::string &ticker, const SatHud *hud)
@@ -611,7 +649,7 @@ void CTileGen::DrawLine(int line)
 		const int primaryIndex	= i * 2;
 		const int altIndex		= (i * 2) + 1;
 
-		bool hasLayer[2] = { IsEnabled(primaryIndex), IsEnabled(altIndex) };
+		bool hasLayer[2] = { IsEnabled(primaryIndex) && !(primaryIndex == 2 && m_titleSkipL2), IsEnabled(altIndex) };
 		if (!hasLayer[0] && !hasLayer[1]) {
 			continue;	// both disabled let's try next pair
 		}
@@ -655,4 +693,48 @@ void CTileGen::DrawLine(int line)
 		}
 
 	}
+}
+
+// 12/01 (owner): in a stage that has a Config\sky_stageN.png the bottom 2D layer is that picture (display only).
+// One 496-pixel loop of the sky = 72 degrees of camera yaw (as the game's own sky).
+// 12/01 (owner): the TEAM SPIKEOUT PRESENTS screen (mode 03 03, layer 2 on and above the 3D) -> Config\title_white.png
+// across the window. Set at the start of a frame; layer 2 is then left out of the lines (layer 0's text stays on top).
+void CTileGen::SetTitle(int idx)
+{
+	if (!(IsEnabled(2) && Above3D(2)) || !Render2D->TitleAvailable(idx))
+		idx = -1;
+	m_titleSkipL2 = idx >= 0;
+	Render2D->SetTitle(idx);
+}
+
+UINT32 CTileGen::LayerPixel(int layer, int x, int y) const
+{
+	const int sx = GetXScroll(layer), sy = GetYScroll(layer);
+	const int tileData = GetTileData(layer, GetTilePairNumber(x, y, sx, sy));
+	const int h = GetHFine(x, sx), v = GetVFine(y, sy);
+	const int half = (h < 8) ? (tileData >> 16) : tileData;
+	const UINT32 *pal = m_pal[layer / 2];
+	int idx;
+	if (Is4Bit(layer))
+	{
+		const int pat = (((tileData >> (h < 8 ? 16 : 0)) & 0x3FFF) << 1) | ((h < 8 ? (tileData >> 31) : (tileData >> 15)) & 1);
+		const UINT32 row = m_vramP[(pat * 32) / 4 + v];
+		idx = (half & 0x7FF0) | ((row >> ((7 - (h & 7)) * 4)) & 0xF);
+	}
+	else
+	{
+		const UINT32 row = m_vramP[((half & 0x3FFF) * 64) / 4 + v * 2 + ((h & 7) / 4)];
+		idx = (half & 0x7F00) | ((row >> ((3 - (h & 3)) * 8)) & 0xFF);
+	}
+	return pal[idx & 0x7FFF];
+}
+
+void CTileGen::SetCharSel(bool on)
+{
+	Render2D->SetCharSel(on && Render2D->TitleAvailable(2));
+}
+
+void CTileGen::SetSky(int stage, float yawDeg, float pitchDeg)
+{
+	Render2D->SetSky(stage, -yawDeg / 72.0f, pitchDeg, m_colourOffsetRegs[1].r / 255.0f, m_colourOffsetRegs[1].g / 255.0f, m_colourOffsetRegs[1].b / 255.0f);
 }

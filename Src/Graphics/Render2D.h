@@ -80,10 +80,7 @@ public:
 	 * call to PreRenderFrame(). Previously drawn graphics layers will be visible
 	 * through transparent regions.
 	 */
-	void RenderFrameTop(bool stretch = false);
-	void SetKeep43(bool on) { m_keep43 = on; }
-	void SetSkyVShift(float lines) { m_skyVShift = lines; }   // 11/30 (owner): satellite - our camera looks up more -> the sky lower
-	void SetSkyScroll(bool on, float loops, float viewLoops) { m_skyScrollOn = on; m_skyScrollU = loops; m_skyViewU = viewLoops; }   // 11/30 (owner): in a game, slow the stretched sky to 75%   // 11/30 (owner): character select - the background layer stays 4:3 (no WideBackground)   // 11/30 (owner): stretch = layer 2 above the 3D (the title pictures)
+	void RenderFrameTop(void);
 
 	/*
 	 * 11/20 satellite clone (Stream/Satellite.h): our own top layer, in the game's 8x8 font (ASCII tiles 0x20-0x7E
@@ -92,6 +89,13 @@ public:
 	 */
 	void RenderSatelliteOverlay(const uint32_t *vramP, const uint32_t *pal, bool inGame, const std::string &title, const std::string &ticker, const struct SatHud *hud = nullptr);
 	void RenderEnemyOverlay(const uint32_t *vramP, const uint32_t *pal, const struct EnemyHud *hud, int x0);   // 11/25 ini EnemyHud
+	void SetSky(int stage, float u0, float pitchDeg, float offR, float offG, float offB);   // 12/01 (owner): stage N's background = Config\sky_stageN.png
+	bool TitleAvailable(int idx);                                // 12/01 (owner): picture idx (0 title_white.png, 1 title_yellow.png, 2 CharSel.png) found (loaded on the first ask)
+	void SetTitle(int idx) { m_titleIdx = idx; }                 // -1 = none
+	void SetCharSel(bool on) { m_charSelOn = on; }
+	void SetGate(bool on, int top, int bottom, bool full) { m_gateOn = on; m_gateTop = top; m_gateBot = bottom; m_gateFull = full; }   // 12/01 (owner): the gate before a game -> title_gate.png               // 12/01 (owner): the character select screen (bottom layers) -> CharSel.png
+	void SetTitleOffset(float r, float g, float b) { m_titleOff[0] = r; m_titleOff[1] = g; m_titleOff[2] = b; }
+	void SetGateOffset(float r, float g, float b) { m_gateOff[0] = r; m_gateOff[1] = g; m_gateOff[2] = b; }   // 12/01 (owner): layers 2 / 3 colour offset (fades)
 
 	/*
 	 * EndFrame(void):
@@ -221,18 +225,40 @@ private:
 	GLuint m_vao;
 	GLuint m_textureIDs[2];
 	GLSLShader m_drawShader;
-	bool m_keep43 = false;
-	bool m_skyScrollOn = false;
-	float m_skyScrollU = 0.0f;
-	float m_skyViewU = 0.0f;
-	float m_skyVShift = 0.0f;
-	bool m_scrollTried = false, m_scrollOk = false;
-	GLSLShader m_scrollShader;
 	std::shared_ptr<TileGenBuffer> m_drawBuffers[2];
 	GLuint m_satTex = 0;
 	std::vector<uint32_t> m_satBuf;
 	unsigned m_satFrame = 0;
 	GLuint m_enemyTex = 0;                   // 11/25: the enemy list layer (RenderEnemyOverlay)
+	// 12/01 (owner): stage sky pictures (sky_stageN.png)
+	bool   DrawSky(void);
+	bool   m_skyOn = false;
+	float  m_skyU0 = 0.0f, m_skyPitch = 0.0f, m_skyOff[3] = { 0.0f, 0.0f, 0.0f };
+	int    m_skyStage = -1;
+	bool   m_skyTried[32] = {};
+	GLuint m_skyTex[32] = {};
+	int    m_skyW[32] = {}, m_skyH[32] = {};
+	bool   m_skyShaderOk = false;
+	GLSLShader m_skyShader;
+	// 12/01 (owner): the TEAM SPIKEOUT PRESENTS picture (title_white.png)
+	bool   DrawTitle(int idx);
+	int    m_titleIdx = -1;
+	bool   m_charSelOn = false;
+	void   DrawCharSelText(void);            // 12/01 (owner): the game's texts on CharSel.png
+	bool   m_cstShaderOk = false;
+	GLSLShader m_cstShader;
+	bool   m_titleTried[4] = {};
+	GLuint m_titleTex[4] = {};
+	int    m_titleW[4] = {}, m_titleH[4] = {};
+	bool   m_gateOn = false, m_gateFull = true;
+	float  m_gateOff[3] = { 0.0f, 0.0f, 0.0f };
+	int    m_gateTop = 88, m_gateBot = 296;
+	bool   DrawGate(void);
+	bool   m_gateShaderOk = false;
+	GLSLShader m_gateShader;
+	float  m_titleOff[3] = { 0.0f, 0.0f, 0.0f };
+	bool   m_titleShaderOk = false;
+	GLSLShader m_titleShader;
 	std::vector<uint32_t> m_enemyBuf;
 };
 

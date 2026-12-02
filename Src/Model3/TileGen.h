@@ -47,10 +47,12 @@ public:
 	const UINT32 *SatPal(int i) const { return m_pal[i]; }
 	void SatOverlay(bool inGame, const std::string &title, const std::string &ticker, const struct SatHud *hud = nullptr);
 	void EnemyOverlay(const struct EnemyHud *hud, int x0);   // 11/25 ini EnemyHud
-	void SetKeep43(bool on);
-	void SetStretchTop(bool on) { m_stretchTop = on; }   // 11/30 (owner): modes 0701 / 0708 (the yellow FINAL EDITION after the character select)
-	void SetSkyScroll(bool on, float loops, float viewLoops);
-	void SetSkyVShift(float lines);                          // 11/30 (owner): satellite - the sky down by this many game lines                 // 11/30 (owner): in a game the stretched sky at 75%                                 // 11/30 (owner): character select stays 4:3
+	void SetSky(int stage, float yawDeg, float pitchDeg);                   // 12/01 (owner): stage N's background -> sky_stageN.png
+	void SetTitle(int idx);                                                    // 12/01 (owner): TEAM SPIKEOUT PRESENTS (layer 2) -> title_white.png
+	void SetCharSel(bool on);   // 12/01 (owner): the character select screen (bottom layers) -> CharSel.png
+	void SetGateMode(bool on, bool canStart) { m_gateMode = on; m_gateCanStart = canStart; }   // 12/01 (owner): 06 00 / 07 01 / 07 08 (closing, shown, can start) and 07 09 (opening)
+	void SetA88(bool on) { m_a88 = on; }   // 12/01 (owner): stage 7 area 88 - the face over the clouds (layer 3 above the 3D) stretched
+	UINT32 LayerPixel(int layer, int x, int y) const;
 	/*
 	 * SaveState(SaveState):
 	 *
@@ -299,6 +301,9 @@ private:
 	};
 
 	ColourOffsetRegister m_colourOffsetRegs[2];
+	bool m_titleSkipL2 = false;   // 12/01 (owner): layer 2 not drawn - our title picture shows instead
+	bool m_gateMode = false, m_gateCanStart = false, m_gateLatch = false;   // 12/01 (owner): the gate (layer 0) -> title_gate.png
+	bool m_a88 = false;
 
 	bool	IsEnabled			(int layerNumber) const;
 	bool	Above3D				(int layerNumber) const;
@@ -328,8 +333,7 @@ private:
 
 	UINT8*		memoryPool;		// all memory allocated here
 	UINT8*		m_vram;			// 1.125MB of VRAM
-	UINT32*		m_vramP;
-	bool		m_stretchTop = false;		// vram pointer but integer size
+	UINT32*		m_vramP;		// vram pointer but integer size
 	UINT32*		m_palP;			// just a pointer to the palette ram which comes after the vram
 
 	UINT32*		m_pal[2];		// cached decoded pallettes. 0 = layer 0&1, 1 = layer 2&3
