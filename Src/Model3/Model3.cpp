@@ -1689,20 +1689,23 @@ static bool SpikeoutWallNav(const UINT8 *ram, float px, float py, float pz, floa
 	if (sC < 0 || gC < 0) { g_aiLogWn = 2; return false; }
 	if (sC == gC || WnSees(sC, gC, sC, gC)) { *tx = gx; *tz = gz; g_aiLogWn = 1; return true; }   // in plain sight
 	// distance field from the goal; reused while the goal stays within 2 cells for under 10 frames
-	bool reuse = g_wn.goal >= 0 && g_ppcTraceFrame - g_wn.goalF < 10 &&
-	             abs(g_wn.goal % g_wn.w - gC % g_wn.w) <= 2 && abs(g_wn.goal / g_wn.w - gC / g_wn.w) <= 2 && g_wn.dist[sC] != 0xFFFF;
+	// 12/02 (owner, Ⓩ): reused 15 frames (was 10), and also when the last search went through every cell it could reach
+	// without meeting us (no path: was searched again every frame - heavy in area 3)
+	static bool wnFull = false;
+	bool reuse = g_wn.goal >= 0 && g_ppcTraceFrame - g_wn.goalF < 15 &&
+	             abs(g_wn.goal % g_wn.w - gC % g_wn.w) <= 2 && abs(g_wn.goal / g_wn.w - gC / g_wn.w) <= 2 && (g_wn.dist[sC] != 0xFFFF || wnFull);
 	if (!reuse)
 	{
 		int N = g_wn.w * g_wn.h;
 		g_aipWnSearch++;
 		memset(g_wn.dist, 0xFF, (size_t) N * sizeof(UINT16));
 		int qh = 0, qt = 0;
-		g_wn.dist[gC] = 0; g_wnQueue[qt++] = gC;
+		g_wn.dist[gC] = 0; g_wnQueue[qt++] = gC; wnFull = true;
 		static const int ddx[8] = { 1, -1, 0, 0, 1, 1, -1, -1 }, ddz[8] = { 0, 0, 1, -1, 1, -1, 1, -1 };
 		while (qh < qt)
 		{
 			int c = g_wnQueue[qh++];
-			if (c == sC) break;
+			if (c == sC) { wnFull = false; break; }
 			int cx = c % g_wn.w, cz = c / g_wn.w; UINT16 d = g_wn.dist[c];
 			for (int k = 0; k < 8; k++)
 			{
@@ -2075,6 +2078,60 @@ static int SpikeoutFloorNav(const UINT8 *ram, float px, float py, float pz, floa
 	else { *tx = FnCx(g_fn.ncell[best]); *tz = FnCz(g_fn.ncell[best]); }
 	g_aiLogFn = 1;
 	return 1;
+}
+// 12/02 (owner, Ⓧ): "is there a floor path from (px, feet) to (gx, gfeet)?" for the spot pickers (lure point, gather
+// spot, safe spot). Its own breadth-first search (the main path field of SpikeoutFloorNav is left alone, so the bot's own
+// path is not thrown away), at most 20000 cells per check (more = no path), answers kept 180 frames per start / goal cell,
+// and at most 40000 cells a frame for all checks: past that it answers -1 (not checked yet - ask again next frame).
+static int SpkFnReach(const UINT8 *ram, float px, float py, float pz, float gx, float gfeet, float gz)
+{
+	if (!FloorNavBuild(ram)) return 0;
+	const int s = FnNodeAt(px, pz, py - FN_BODY, false);
+	const int g = FnNodeAt(gx, gz, gfeet + 0.4f - FN_STEP, false);
+	if (s < 0 || g < 0) return 0;
+	if (s == g) return 1;
+	struct RC { int s, g; UINT32 f; bool ok; };
+	static std::vector<RC> cache; static size_t cacheN = 0; static unsigned cacheArea = 999;
+	static UINT32 budF = ~0u; static int budLeft = 0;
+	const unsigned area = ram[0x10402D ^ 3];
+	if (area != cacheArea || cacheN != g_fn.y.size()) { cache.clear(); cacheArea = area; cacheN = g_fn.y.size(); }
+	for (size_t i = 0; i < cache.size(); )
+	{
+		if (g_ppcTraceFrame - cache[i].f >= 180u) { cache[i] = cache.back(); cache.pop_back(); continue; }
+		if (cache[i].s == s && cache[i].g == g) return cache[i].ok ? 1 : 0;
+		i++;
+	}
+	if (budF != g_ppcTraceFrame) { budF = g_ppcTraceFrame; budLeft = 40000; }
+	if (budLeft <= 0) return -1;
+	static std::vector<UINT32> seen; static UINT32 stamp = 0; static std::vector<int> q;
+	if (seen.size() != g_fn.y.size()) { seen.assign(g_fn.y.size(), 0); stamp = 0; }
+	if (++stamp == 0) { std::fill(seen.begin(), seen.end(), 0); stamp = 1; }
+	q.clear(); q.push_back(s); seen[s] = stamp;
+	static const int ddx[8] = { 1, -1, 0, 0, 1, 1, -1, -1 }, ddz[8] = { 0, 0, 1, -1, 1, -1, 1, -1 };
+	const int sc = g_fn.ncell[s], gc = g_fn.ncell[g];
+	bool ok = false; int pops = 0;
+	for (size_t h = 0; h < q.size() && !ok && pops < 20000; h++)
+	{
+		const int u = q[h]; pops++;
+		const int cu = g_fn.ncell[u], ux = cu % g_fn.nx, uz = cu / g_fn.nx;
+		for (int k = 0; k < 8 && !ok; k++)
+		{
+			const int vx = ux + ddx[k], vz = uz + ddz[k];
+			if (vx < 0 || vz < 0 || vx >= g_fn.nx || vz >= g_fn.nz) continue;
+			const int cv = vz * g_fn.nx + vx;
+			for (int j = 0; j < g_fn.cnt[cv]; j++)
+			{
+				const int v = g_fn.first[cv] + j; int how = 0;
+				if (seen[v] == stamp) continue;
+				if (!FnMove(ram, u, v, &how, cu != sc && cv != gc)) continue;
+				if (v == g) { ok = true; break; }
+				seen[v] = stamp; q.push_back(v);
+			}
+		}
+	}
+	budLeft -= pops; g_aipFnSearch++; g_aipFnPops += (unsigned) pops;
+	cache.push_back({ s, g, g_ppcTraceFrame, ok });
+	return ok ? 1 : 0;
 }
 // Floor node feet at (x, feet, z) stand on (the highest floor at most 0.4 above the feet), -1 = no floor data.
 static int SpikeoutFloorUnder(const UINT8 *ram, float x, float z, float feet)
@@ -2818,6 +2875,13 @@ static bool SpkAllySpNear(const UINT8 *ram, UINT32 me)
 	return false;
 }
 static UINT8 SpikeoutAIInputBits(const UINT8 *ram);
+// 12/02 (owner, Ⓨ): the game reads the inputs twice a frame - the bot thinks once a frame, the 2nd read gets the same answer
+static UINT8 SpikeoutAIOnce(const UINT8 *ram)
+{
+	static UINT32 f = ~0u; static UINT8 b = 0;
+	if (f != g_ppcTraceFrame) { f = g_ppcTraceFrame; b = SpikeoutAIInputBits(ram); }
+	return b;
+}
 // 12/02 (owner, Ⓥ): outside a planned special (crowd special, appeal, grab specials), B / C / J must not all come together within
 // 4 frames (the game takes a B then C+J on the next frame as B+C+J - the special). A button newly pressed that would complete the
 // set is held back for that frame. Once per frame (later calls in the same frame give the same answer).
@@ -3215,7 +3279,8 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 					// within 25 of the boss, 8+ from the points of the bosses before it - the one furthest from the spawn points
 					// and the live small fry (the nearest of those counts); of the best 8, the first with a floor path from the
 					// boss. Ours is the one for our boss.
-					if (!lHave && FloorNavBuild(ram))
+					static UINT32 lRetryF = 0; bool lDefer = false;   // 12/02 (owner, Ⓧ): a failed pick waits 2 s before the next try
+					if (!lHave && g_ppcTraceFrame >= lRetryF && FloorNavBuild(ram))
 					{
 						float usedX[8], usedZ[8]; unsigned nUsed = 0;
 						for (int j = 0; j < ne && !lHave; j++)
@@ -3257,8 +3322,12 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 							for (size_t i = 0; i < cs.size() && i < 8 && !got; i++)
 							{
 								float tx2, tz2; bool jp;
-								if (SpikeoutFloorNav(ram, bx, bfeet + FN_BODY, bz, cs[i].x, cs[i].y, cs[i].z, &tx2, &tz2, &jp) == 1) { got = true; gx = cs[i].x; gz = cs[i].z; }
+								(void) tx2; (void) tz2; (void) jp;
+								const int rr = SpkFnReach(ram, bx, bfeet + FN_BODY, bz, cs[i].x, cs[i].y, cs[i].z);
+								if (rr < 0) { lDefer = true; break; }
+								if (rr == 1) { got = true; gx = cs[i].x; gz = cs[i].z; }
 							}
+							if (lDefer) break;
 							if (!got) continue;
 							if (nUsed < 8) { usedX[nUsed] = gx; usedZ[nUsed] = gz; nUsed++; }
 							if (bs == b)
@@ -3271,7 +3340,7 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 					}
 					if (lHave && (g_lureX - px) * (g_lureX - px) + (g_lureZ - pz) * (g_lureZ - pz) < 2.25f)
 					{ g_lureRole = 2; SpikeoutGateNote(g_ppcTraceFrame, "[LURE] node %u: at the lure point with boss E%d - its handler now\n", node, b); }
-					if (!lHave) g_lureRole = 0;          // no lure point: fight it where it is
+					if (!lHave) { g_lureRole = 0; lRetryF = g_ppcTraceFrame + (lDefer ? 1u : 115u); }          // no lure point: fight it where it is
 				}
 			}
 			if (g_lureGiveUp >= 0 && !SpkEnemyLive(ram, 0x1A0000 + (unsigned) g_lureGiveUp * 0x4000)) g_lureGiveUp = -1;
@@ -3684,7 +3753,10 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 							for (size_t i = 0; i < cs.size() && i < 8 && !gOk; i++)
 							{
 								float tx2, tz2; bool jp;
-								if (SpikeoutFloorNav(ram, px, myFeet + FN_BODY, pz, cs[i].x, cs[i].y, cs[i].z, &tx2, &tz2, &jp) == 1) { gOk = true; gX = cs[i].x; gZ = cs[i].z; }
+								(void) tx2; (void) tz2; (void) jp;
+								const int rr = SpkFnReach(ram, px, myFeet + FN_BODY, pz, cs[i].x, cs[i].y, cs[i].z);
+								if (rr < 0) break;
+								if (rr == 1) { gOk = true; gX = cs[i].x; gZ = cs[i].z; }
 							}
 						}
 					}
@@ -4695,7 +4767,10 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 				for (size_t i = 0; i < cs.size() && i < 8 && !sOk; i++)
 				{
 					float tx2, tz2; bool jp;
-					if (SpikeoutFloorNav(ram, px, py, pz, cs[i].x, cs[i].y, cs[i].z, &tx2, &tz2, &jp) == 1) { sOk = true; sX = cs[i].x; sZ = cs[i].z; }
+					(void) tx2; (void) tz2; (void) jp;
+					const int rr = SpkFnReach(ram, px, py, pz, cs[i].x, cs[i].y, cs[i].z);
+					if (rr < 0) break;
+					if (rr == 1) { sOk = true; sX = cs[i].x; sZ = cs[i].z; }
 				}
 				sx = sX; sz = sZ; return sOk; };
 			// 12/02 (owner, 25th): on the way to a safe spot - a live enemy within 3 of us: dash (not only further than 6)
@@ -7937,11 +8012,11 @@ UINT8 CModel3::ReadInputs(unsigned reg)
         if (g_spikeoutAIProfile)   // 11/23 AIProfile
         {
           auto t0 = std::chrono::steady_clock::now();
-          data &= ~SpkBcjGuard(SpikeoutAIInputBits(ram));
+          data &= ~SpkBcjGuard(SpikeoutAIOnce(ram));
           SpikeoutAIProfCall(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count());
         }
         else
-        data &= ~SpkBcjGuard(SpikeoutAIInputBits(ram));     // (active-low: clearing a bit = pressed)
+        data &= ~SpkBcjGuard(SpikeoutAIOnce(ram));     // (active-low: clearing a bit = pressed)
       }
     }
 
