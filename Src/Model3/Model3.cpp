@@ -2470,6 +2470,7 @@ static bool g_aiAfterEv = false;   // 11/25: the evade just ended - the next com
 static bool g_aiRiseHold = false;  // 11/25: C held while that target gets up (rise)
 static bool g_aiForceC6 = false;   // 12/01: the kept downed target gets up (rise) - combo 6 now
 static UINT32 g_aiBossDashUntil = 0;   // 11/25: dashing away from a boss after us that turned MUT
+static UINT32 g_aiSpecOkUntil = 0;   // 12/02 (owner, Ⓥ): B+C+J allowed until this frame (a planned special is running)
 static UINT32 g_aiSpecNext = 0;    // 11/13: next frame a special may be used again (3 s after the last); 11/25: grab specials only
 static const float AI_ENG_IN2 = 4.0f, AI_ENG_OUT2 = 4.0f, AI_FACE30 = 0.5236f;   // 2^2, 2^2, 30 deg (11/25: the range by the target 2; was 3, 4, 2)
 static bool g_aiTgtOnMe = false;  // 11/13: our target was picked because it is after us (enemy +0x32E4 = our Rob); steer.txt onme=
@@ -2816,6 +2817,39 @@ static bool SpkAllySpNear(const UINT8 *ram, UINT32 me)
 	}
 	return false;
 }
+static UINT8 SpikeoutAIInputBits(const UINT8 *ram);
+// 12/02 (owner, Ⓥ): outside a planned special (crowd special, appeal, grab specials), B / C / J must not all come together within
+// 4 frames (the game takes a B then C+J on the next frame as B+C+J - the special). A button newly pressed that would complete the
+// set is held back for that frame. Once per frame (later calls in the same frame give the same answer).
+static UINT8 SpkBcjGuard(UINT8 bits)
+{
+	static UINT32 lastF = ~0u; static UINT8 lastOut = 0, prevOut = 0; static UINT32 pressF[3] = { 0, 0, 0 };
+	if (g_ppcTraceFrame == lastF) return lastOut;
+	if (lastF != ~0u) prevOut = lastOut;
+	lastF = g_ppcTraceFrame;
+	static const UINT8 K[3] = { 0x01, 0x02, 0x08 };   // B, C, J
+	UINT8 out = bits;
+	if (g_ppcTraceFrame >= g_aiSpecOkUntil)
+	{
+		// "recent" = down now or newly pressed within the last 4 frames
+		bool recent[3]; bool fresh[3];
+		for (int k = 0; k < 3; k++)
+		{
+			fresh[k] = (bits & K[k]) && !(prevOut & K[k]);
+			recent[k] = (bits & K[k]) || (g_ppcTraceFrame - pressF[k] < 4u && pressF[k]);
+		}
+		if (recent[0] && recent[1] && recent[2])
+		{
+			for (int k = 0; k < 3; k++) if (fresh[k]) out &= (UINT8) ~K[k];
+			if (out == bits)   // nothing fresh (all three held on from before): let go of J
+				out &= (UINT8) ~0x08;
+		}
+	}
+	for (int k = 0; k < 3; k++) if ((out & K[k]) && !(prevOut & K[k])) pressF[k] = g_ppcTraceFrame ? g_ppcTraceFrame : 1;
+	lastOut = out;
+	return out;
+}
+
 static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits to press
 {
 	static unsigned fr = 0; fr++;
@@ -6635,7 +6669,7 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 			{
 				static UINT32 specUntil = 0;
 				const int hpNow = (short) *(const UINT16 *) &ram[(rob + 0x3F02) ^ 2];
-				if (grabSpecial && hpNow > 0 && g_ppcTraceFrame >= g_aiSpecNext) { specUntil = g_ppcTraceFrame + 60; g_aiSpecNext = g_ppcTraceFrame + 180; }
+				if (grabSpecial && hpNow > 0 && g_ppcTraceFrame >= g_aiSpecNext) { specUntil = g_ppcTraceFrame + 60; g_aiSpecNext = g_ppcTraceFrame + 180; g_aiSpecOkUntil = g_ppcTraceFrame + 64; }
 				if (g_ppcTraceFrame < specUntil) { bits &= ~0x0F; if (((specUntil - g_ppcTraceFrame) % 8u) >= 4u) bits |= BEAT | CHG | JUMP; }
 			}
 			// Grabs (11/10, 2nd try): dashing away did nothing - a bot holding an ally (04) kept 02 for good, both
@@ -7067,6 +7101,13 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 		const bool alive = (pflags & 1) && (short) *(const UINT16 *) &ram[(rob + 0x3F02) ^ 2] > kLowHp;   // 12/02 (owner, 18th / 22nd): not at HP 100 or less (getting away first)
 		const bool haveSp = ram[(rob + 0x3F25) ^ 3] > 0;   // 12/02 (owner, 22nd): no SP - no special (a dash kick instead)
 		const bool allySp = SpkAllySpNear(ram, rob);   // 12/02 (owner): an ally near using SP - no special of ours
+		// 12/02 (owner, Ⓤ): when our HP last went down (the special only within 30 frames of a hit)
+		static int cspHpLast = -1; static UINT32 cspHitF = 0;
+		{
+			const int hpNow = (short) *(const UINT16 *) &ram[(rob + 0x3F02) ^ 2];
+			if (cspHpLast >= 0 && hpNow < cspHpLast) cspHitF = g_ppcTraceFrame;
+			cspHpLast = hpNow;
+		}
 		if (!alive || (*(const UINT32 *) &ram[rob + 0x48] & 0x00300000u)) { cspUntil = 0; dkStart = ~0u; }
 		else
 		{
@@ -7112,11 +7153,13 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 					}
 					nc = 0;
 				}
+				// 12/02 (owner, Ⓢ / Ⓤ): the special needs 4+ enemies within 3 and a hit on us in the last 30 frames
+				if (nc >= 3 && (nc < 4 || g_ppcTraceFrame - cspHitF > 30u)) nc = 0;
 				if (nc >= 3 && allySp) nc = 0;   // 12/02 (owner): an ally near is using SP - hold ours back
 				if (nc >= 3 && !anyBoss && (rand() % 100) >= 10) { g_aiSpecNext = g_ppcTraceFrame + 180; nc = 0; }
 				if (nc >= 3)
 				{
-					cspUntil = g_ppcTraceFrame + 60; g_aiSpecNext = g_ppcTraceFrame + 180;
+					cspUntil = g_ppcTraceFrame + 60; g_aiSpecNext = g_ppcTraceFrame + 180; g_aiSpecOkUntil = g_ppcTraceFrame + 64;
 					SpikeoutGateNote(g_ppcTraceFrame, "[CROWDSP] node %u: %u enemies within 3 - special\n", node, nc);
 				}
 			}
@@ -7185,7 +7228,7 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 				}
 				if (apNear)
 				{
-					apStart = g_ppcTraceFrame; g_aiSpecNext = g_ppcTraceFrame + 180;
+					apStart = g_ppcTraceFrame; g_aiSpecNext = g_ppcTraceFrame + 180; g_aiSpecOkUntil = g_ppcTraceFrame + 20;
 					SpikeoutGateNote(g_ppcTraceFrame, "[APPEAL] node %u: HP %d, an enemy on us within 1.5 - special appeal\n", node, hpA);
 				}
 			}
@@ -7894,11 +7937,11 @@ UINT8 CModel3::ReadInputs(unsigned reg)
         if (g_spikeoutAIProfile)   // 11/23 AIProfile
         {
           auto t0 = std::chrono::steady_clock::now();
-          data &= ~SpikeoutAIInputBits(ram);
+          data &= ~SpkBcjGuard(SpikeoutAIInputBits(ram));
           SpikeoutAIProfCall(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count());
         }
         else
-        data &= ~SpikeoutAIInputBits(ram);     // (active-low: clearing a bit = pressed)
+        data &= ~SpkBcjGuard(SpikeoutAIInputBits(ram));     // (active-low: clearing a bit = pressed)
       }
     }
 
