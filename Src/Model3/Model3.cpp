@@ -492,6 +492,406 @@ static const UINT8 *SpikeoutMapPtr(UINT32 ptr, UINT32 len);
 // itemlog.txt: an object line when its flags / def / owner change or it moves more than 1.0, and an HP+/SP+
 // line when a player's HP (Rob +0x3F02) or special stock (+0x3F25) goes up.
 static bool g_spikeoutItemLog = false;
+// EnemyClone (12/05, owner; default on, EnemyClone=0 = off; MUST be the same on all cabinets - sent with the host's
+// settings): every enemy but a boss makes a copy of itself, at the place it came in - (players in the game - 4) times per
+// enemy: 4 or fewer none, 5 once, 6 twice, 7 three times, 8 four times (a copy that is beaten makes the next one, up
+// to that count). Players = the in-game mask 0x140128 (as the 5-8 player boss HP caves). Boss = enemy class (Rob
+// +0x73) >= 4, or one of the ids the area scripts wait for (SpikeoutEnemyCloneIsBoss). The copy = a spawn
+// record made from the beaten enemy: its type / class / id, the most HP it had (seen from its 20th frame on), facing
+// 0x8000, no item (+0x18 0), mask 0x0F000000 (as the ROM lists). The area's kill counts (the game's kill routine
+// 0x2299C adds 1 to 0x104048, script check 01 01 02, and fa_scenario +0x2D4, 01 01 03) count an enemy once, when the
+// last copy of its line is beaten (owner 12/05: "kills >= nn" = nn enemies + all their copies; the 1 of every enemy
+// with a copy still to come is taken back), so the next enemies wait for the copies. The thresholds stay as they are.
+// 12/05 (owner: "kills >= 26" of 01 01 05 too): 0x104069 (01 01 05; +1 when an enemy's HP reaches 0, 0x52194; reset
+// with +0x2D4 when an area starts) is held back / added the same way. 0x104044 (total, 01 01 00) / 0x104046 keep it. (First version, 12/05: only the 16 areas whose start
+// enemies come from a queued list - most areas use generators, so the owner saw none.)
+// How: fa_scenario (*0x10413C) +0x58..+0x198 is the spawn queue, 8 records of 0x28 (head +0x48, 0 = empty; tail
+// +0x198); the game pops one a frame into a free enemy slot (0x5ABB4; slots = mask +0x44, MSB = slot 0, slot s =
+// Rob 4+s at 0x1A0000 + Rob*0x4000: x / y / z +0x380.., id +0x15C, class +0x73, type +0x3F00, HP +0x3F02; with no
+// free slot the game drops the whole queue). An enemy is looked at from its slot's 20th frame (its first frames still
+// show the slot's last enemy); a copy put in is known again by its type / class / id word when it shows up, so it
+// carries the count left. A copy goes in only while the queue is empty and at least 3 slots stay free after it
+// (8 players: slots 0-3 are players 5-8, see Spikeout8Link.h 0x5ABE4), at the queue's tail (a new enemy reads its
+// record a few frames after it was popped, so the last records must stay as they are). Everything is read from the
+// game's RAM inside the game's own frame (the hook at 0x5ABB4, below), so every cabinet does the same.
+// 12/05 (owner: copies came, but the link went out of step - 01 / 02-05,07,08 / 06): what this keeps between frames
+// was in static variables - not in the save state, so a client that loaded the host's state (link start, a join)
+// started with none of it while the host still had its own (copies left over from an earlier game, ages...). It is
+// all in g_enemyClone now: written to / read from the save state (block "EnemyClone"; a state without it = reset),
+// and reset whenever no one is in the game (0x140128 = 0), so every cabinet holds the same.
+struct EnemyClonePend { UINT32 w10, w14; float x, y, z; INT32 rem, area; UINT32 rec[10]; INT32 hasRec; UINT32 pic; INT32 age; };
+struct EnemyCloneTag { UINT32 w14; INT32 rem, age, area; };
+struct EnemyCloneState
+{
+	INT32 slotRem[16], slotAge[16], slotHp[16]; UINT8 slotDead[16], slotCopy[16]; UINT32 slotWord[16];   // rem -1 not looked at yet, -2 none (boss)
+	UINT32 slotFirstWord[16]; float slotPos[16][3];   // where the enemy came in (its first frame showing its own type / class / id)
+	UINT32 slotRec[16][10]; INT32 slotHasRec[16];     // the spawn record it came from (12/05: copies come the same way)
+	UINT32 seenRec[16][10]; INT32 seenN;              // the last records seen at the queue's head
+	EnemyClonePend pend[48]; INT32 pendN;    // copies still to put in
+	EnemyCloneTag tag[32]; INT32 tagN;       // copies put in, not seen in a slot yet
+	INT32 oweA, oweB; UINT32 lastA, lastB;   // kills to take back (an enemy whose copy is still to come)
+	INT32 oweC; UINT32 lastC;               // the same for 0x104069 (script 01 01 05)
+	INT32 oweArea;                          // the area the kills above are owed in
+	INT32 give;                              // kills to add (a line whose next copy never came)
+	UINT32 sync;                             // game frames seen (calls from 0x5ABB4)
+};
+static EnemyCloneState g_enemyClone;
+static void SpikeoutEnemyCloneReset()
+{
+	memset(&g_enemyClone, 0, sizeof(g_enemyClone));
+	for (int s = 0; s < 16; s++) g_enemyClone.slotRem[s] = -1;
+}
+// 12/05 (owner: "bosses make no copies" - a boss came back several times, its "HERE COMES THE BOSS" frames ran the game
+// out of viewports: PMG ERROR TOO MANY VIEWPORT, 0xCD74, and the game stops there): a boss isn't always class 4+ - e.g.
+// area 4's SYLVESTER (id 218) is a class 1 generator entry (HP 80). Boss = class >= 4, or an id an area script waits
+// for with "01 00 id" (that enemy beaten), read from every area script (0xA1D24 + area*8): these 112 ids.
+static const UINT16 s_enemyCloneBossIds[] = {
+		88, 89, 90, 126, 127, 128, 129, 132, 135, 138, 141, 144, 147, 150, 218, 219, 222, 223, 307, 309, 311, 456, 457,
+		458, 459, 460, 461, 462, 463, 464, 465, 466, 467, 468, 469, 470, 471, 472, 964, 965, 966, 967, 968, 969, 970, 971,
+		972, 973, 1048, 1049, 1050, 1051, 1052, 1053, 1054, 1055, 1056, 1057, 1201, 1202, 1204, 1205, 1206, 1207, 1208,
+		1209, 1210, 1211, 1212, 1532, 1533, 1534, 1535, 1536, 1537, 1538, 1539, 1540, 1541, 1586, 1587, 1588, 1589, 1590,
+		1591, 1592, 1593, 1594, 1595, 1596, 1597, 1598, 1599, 1600, 1601, 1602, 1603, 1604, 1931, 1932, 1933, 1934, 1935,
+		1936, 1937, 1938, 1939, 1940, 1941, 1942, 1946, 1947
+};
+static bool SpikeoutEnemyCloneIsBoss(UINT32 id, UINT32 cls)
+{
+	if (cls >= 4) return true;
+	for (UINT16 b : s_enemyCloneBossIds) if (b == id) return true;
+	return false;
+}
+static bool g_spikeoutEnemyClone = true;
+static bool g_copyFreeKill = false;   // 12/05: the tick listed copies to beat at 0x0F80 (the hook runs the cave 0x0E5C)
+static void SpikeoutEnemyCloneTick(UINT8 *ram)
+{
+	EnemyCloneState &E = g_enemyClone;
+	auto &s_slotRem = E.slotRem; auto &s_slotAge = E.slotAge; auto &s_slotHp = E.slotHp; auto &s_slotDead = E.slotDead; auto &s_slotCopy = E.slotCopy; auto &s_slotWord = E.slotWord;
+	auto &s_pend = E.pend; auto &s_pendN = E.pendN; auto &s_tag = E.tag; auto &s_tagN = E.tagN;
+	auto &s_oweA = E.oweA; auto &s_oweB = E.oweB; auto &s_lastA = E.lastA; auto &s_lastB = E.lastB;
+	typedef EnemyClonePend Pend; typedef EnemyCloneTag Tag;
+	auto w = [ram](UINT32 a) -> UINT32 { return *(const UINT32 *) &ram[a]; };
+	auto h = [ram](UINT32 a) -> UINT32 { return *(const UINT16 *) &ram[a ^ 2]; };
+	// 12/05 (owner: still out of step; tested on 01-08): run at the screen frame's start, this saw the game at another
+	// point of its loop on each cabinet (8 players: a game loop is longer than a screen frame - 01 was half a loop away
+	// from 02-08 for the same 0x1000A8), so the copies went in at other moments. It runs from inside the game now: at
+	// the entry of the queue routine 0x5ABB4 (once per game frame, the same point on every cabinet; the "sc" put there
+	// calls SpikeoutEnemyCloneHook), and ages count those calls.
+	const UINT32 step = 1;
+	E.sync++;
+	if (w(0x140128) == 0) { if (E.pendN || E.tagN || E.oweA || E.oweB || E.oweC || E.lastA || E.lastB || E.lastC || E.slotRem[0] != -1 || E.slotAge[0]) SpikeoutEnemyCloneReset(); return; }
+	const UINT32 raw = w(0x10413C), scen = raw & 0x7FFFFF;
+	if (scen < 0x10000 || scen > 0x7FF000) return;
+	const UINT32 ring = raw + 0x58, ringEnd = raw + 0x198;
+	const UINT32 head = w(scen + 0x48), tail = w(scen + 0x198);
+	// 12/05 (owner: copies should come at the height the generator puts its enemies): the record at the queue's head is
+	// the next enemy (a generator writes its spawn point, the entry move +0, +0x10 and the rest there - see 0x5AF28-0x5B07C);
+	// kept, so an enemy's copies are made from the record the enemy itself came from
+	if (head >= ring && head < ringEnd && ((head - ring) % 0x28) == 0)
+	{
+		const UINT32 hq = scen + (head - raw);
+		UINT32 rc[10]; for (int o = 0; o < 10; o++) rc[o] = w(hq + 4 * o);
+		if (E.seenN == 0 || memcmp(E.seenRec[(E.seenN - 1) & 15], rc, sizeof(rc)) != 0) { memcpy(E.seenRec[E.seenN & 15], rc, sizeof(rc)); E.seenN++; }
+	}
+	const UINT32 used = w(scen + 0x44);
+	const unsigned players = (unsigned) __builtin_popcount(w(0x140128));
+	const int copies = players > 8 ? 4 : (players > 4 ? (int) players - 4 : 0);
+	const int areaNow = ram[0x10402D ^ 3];
+	// a copy put in that never showed up in 900 frames (the game dropped its queue): its line ends here - the kill held
+	// back for it counts now (only in the same area; after the area changed the count is another one)
+	for (int i = 0; i < s_tagN; i++) if ((s_tag[i].age += step > 1000 ? 1000 : (int) step) > 900) { if (s_tag[i].area == areaNow) E.give++; s_tag[i] = s_tag[--s_tagN]; i--; }
+	// a copy kept waiting 900 frames (no picture place for it, below): its line ends there, the same way
+	for (int i = 0; i < s_pendN; i++) if (++s_pend[i].age > 900) { if (s_pend[i].area == areaNow) E.give++; for (int j = i + 1; j < s_pendN; j++) s_pend[j - 1] = s_pend[j]; s_pendN--; i--; }
+	// 1. the enemy slots
+	for (int s = 0; s < 16; s++)
+	{
+		if (!(used >> (31 - s) & 1)) { s_slotRem[s] = -1; s_slotAge[s] = 0; s_slotDead[s] = false; continue; }
+		const UINT32 rob = 0x1A0000 + (UINT32) (4 + s) * 0x4000;
+		const int hp = (INT16) h(rob + 0x3F02);
+		if (s_slotAge[s] < 1000) s_slotAge[s] += step > 1000 ? 1000 : (int) step;
+		// 12/05 (owner: copies came where the enemy was beaten - make it the usual place): where it came in = its position
+		// in the first frame its slot showed its own type / class / id (the slot's first frames still show the last enemy)
+		if (s_slotRem[s] == -1)
+		{
+			const UINT32 word = (UINT32) ram[(rob + 0x3F00) ^ 3] << 24 | (UINT32) ram[(rob + 0x73) ^ 3] << 16 | h(rob + 0x15C);
+			if (s_slotAge[s] == 1 || word != E.slotFirstWord[s])
+			{
+				E.slotFirstWord[s] = word;
+				for (int c = 0; c < 3; c++) E.slotPos[s][c] = *(const float *) &ram[rob + 0x380 + 4 * c];
+				E.slotHasRec[s] = 0;
+				for (int k = 0; k < 16 && k < E.seenN; k++)   // newest first: the record with its type / class / id
+				{
+					const UINT32 *rc = E.seenRec[(E.seenN - 1 - k) & 15];
+					if (rc[5] == word) { memcpy(E.slotRec[s], rc, sizeof(E.slotRec[s])); E.slotHasRec[s] = 1; break; }
+				}
+			}
+		}
+		if (s_slotRem[s] == -1 && s_slotAge[s] >= 20 && hp > 0)
+		{
+			const UINT32 type = ram[(rob + 0x3F00) ^ 3], cls = ram[(rob + 0x73) ^ 3], id = h(rob + 0x15C);
+			s_slotWord[s] = type << 24 | cls << 16 | id;
+			s_slotHp[s] = hp; s_slotCopy[s] = false;
+			const bool boss = SpikeoutEnemyCloneIsBoss(id, cls);
+			s_slotRem[s] = boss ? -2 : copies;
+			if (!boss)
+				for (int i = 0; i < s_tagN; i++)
+					if (s_tag[i].w14 == s_slotWord[s]) { s_slotRem[s] = s_tag[i].rem; s_slotCopy[s] = true; s_tag[i] = s_tag[--s_tagN]; break; }
+		}
+		if (s_slotRem[s] < 0 || s_slotDead[s]) continue;
+		if (hp > s_slotHp[s]) s_slotHp[s] = hp;
+		if (hp > 0) continue;
+		s_slotDead[s] = true;
+		// 12/05 (owner: an area's "kills >= nn" = the nn enemies AND all their copies): a beaten enemy whose copy is still
+		// to come doesn't count yet (its kill is taken back); the last one of the line (no copy after it) counts - so the
+		// line counts once, when its last copy is beaten. Bosses / 4 or fewer players (no copies) count at once.
+		if (s_slotRem[s] > 0 && s_pendN < 48)
+		{
+			s_oweA++; s_oweB++; E.oweC++;
+			Pend &p = s_pend[s_pendN++];
+			p.w10 = 0x80000000u | (UINT32) (s_slotHp[s] & 0xFFFF); p.w14 = s_slotWord[s]; p.rem = s_slotRem[s] - 1; p.area = areaNow;
+			p.x = E.slotPos[s][0]; p.y = E.slotPos[s][1]; p.z = E.slotPos[s][2];   // where the beaten one came in
+			p.hasRec = E.slotHasRec[s]; memcpy(p.rec, E.slotRec[s], sizeof(p.rec)); p.age = 0;
+			{ const UINT32 fe = w(0x104118) & 0x7FFFFF; const unsigned k = ram[(rob + 0x734) ^ 3];   // its picture (place 1-5 -> id)
+			  p.pic = (k >= 1 && k <= 5 && fe >= 0x10000 && fe < 0x7FF000) ? w(fe + 0x11C + (k - 1) * 8) : 0xFFFFFFFFu; }
+			printf("[EnemyClone] id %u beaten, a copy comes (%d more after it, %u players)\n", (unsigned) (p.w14 & 0xFFFF), p.rem, players);
+		}
+	}
+	// 2. the area's kill counts: held back / added. 0x104069 goes up when the beaten enemy's slot is freed (a while after
+	// it fell), so what is owed is dropped when the area changes (the new area's counts start from 0).
+	// 12/05 (owner: a boss's textures sometimes broke): copies still to put in from the area before are dropped too - an
+	// old area's enemy kind coming into the new one takes one of the game's few enemy picture places (fa_enemy +0x11C,
+	// 5) that the new area's enemies / boss need
+	if (E.oweArea != areaNow) { E.oweA = E.oweB = E.oweC = 0; E.oweArea = areaNow; E.pendN = 0; }
+	const UINT32 curA = h(0x104048), curB = ram[(scen + 0x2D4) ^ 3];
+	if (curA > s_lastA && s_oweA > 0) { const UINT32 n = std::min<UINT32>((UINT32) s_oweA, curA - s_lastA); *(UINT16 *) &ram[0x104048 ^ 2] = (UINT16) (curA - n); s_oweA -= (int) n; }
+	if (curB > s_lastB && s_oweB > 0) { const UINT32 n = std::min<UINT32>((UINT32) s_oweB, curB - s_lastB); ram[(scen + 0x2D4) ^ 3] = (UINT8) (curB - n); s_oweB -= (int) n; }
+	const UINT32 curC = ram[0x104069 ^ 3];
+	if (curC > E.lastC && E.oweC > 0) { const UINT32 n = std::min<UINT32>((UINT32) E.oweC, curC - E.lastC); ram[0x104069 ^ 3] = (UINT8) (curC - n); E.oweC -= (int) n; }
+	if (E.give > 0)
+	{
+		*(UINT16 *) &ram[0x104048 ^ 2] = (UINT16) std::min<UINT32>(h(0x104048) + (UINT32) E.give, 0xFFFF);
+		ram[(scen + 0x2D4) ^ 3] = (UINT8) std::min<UINT32>(ram[(scen + 0x2D4) ^ 3] + (UINT32) E.give, 0xFF);
+		ram[0x104069 ^ 3] = (UINT8) std::min<UINT32>(ram[0x104069 ^ 3] + (UINT32) E.give, 0xFF);
+		E.give = 0;
+	}
+	s_lastA = h(0x104048); s_lastB = ram[(scen + 0x2D4) ^ 3]; E.lastC = ram[0x104069 ^ 3];
+	// 12/05 (owner: the red boss of area 4 still came with the wrong colours; the owner's state: all 5 picture places
+	// held - 4 by enemy kinds whose enemies left were all copies, 1 by the other boss - the boss waiting in the ring with
+	// Rob +0x734 = 0): when enemies wait for a picture place and the free places (and those whose users are all falling)
+	// are too few, the copies holding a place on their own are beaten (the kind with the fewest first; the game's damage
+	// routine 0x225B8 + the fall, as GenStop: the cave at 0x0E5C, list at 0x0F80) - the place frees once they are gone.
+	// Beaten this way they make no further copies (their kill counts at once).
+	g_copyFreeKill = false;
+	{
+		const UINT32 fe = w(0x104118) & 0x7FFFFF;
+		if (fe >= 0x10000 && fe < 0x7FF000)
+		{
+			UINT32 ids[5]; int freeP = 0;
+			for (int k = 0; k < 5; k++) { ids[k] = w(fe + 0x11C + 8 * k); if (ids[k] == 0xFFFFFFFFu) freeP++; }
+			UINT32 wid[32]; int nWait = 0;
+			for (int r = 0; r < 32; r++)
+			{
+				const UINT32 id = w(fe + 0x170 + 8 * r);
+				if (id >= 0x80000000u) continue;   // -1 none, -2 dropped
+				bool in = false; for (int k = 0; k < 5; k++) if (ids[k] == id) in = true;
+				for (int j = 0; j < nWait; j++) if (wid[j] == id) in = true;
+				if (!in) wid[nWait++] = id;
+			}
+			if (nWait > freeP)
+			{
+				int liveCopy[5] = { 0 }, liveOther[5] = { 0 };
+				for (int s2 = 0; s2 < 16; s2++)
+				{
+					if (!(used >> (31 - s2) & 1)) continue;
+					const UINT32 rb = 0x1A0000 + (UINT32) (4 + s2) * 0x4000;
+					const UINT32 w0 = w(rb);
+					const unsigned k = ram[(rb + 0x734) ^ 3];
+					if ((w0 & 3) != 3 || (w0 & 0x04000000u) || (INT16) h(rb + 0x3F02) <= 0 || k < 1 || k > 5) continue;
+					if (E.slotCopy[s2] && s_slotRem[s2] != -1) liveCopy[k - 1]++; else liveOther[k - 1]++;
+				}
+				int need = nWait - freeP;
+				for (int k = 0; k < 5; k++) if (ids[k] != 0xFFFFFFFFu && liveCopy[k] == 0 && liveOther[k] == 0) need--;   // freeing already
+				int n = 0;
+				while (need > 0)
+				{
+					int best = -1;
+					for (int k = 0; k < 5; k++) if (ids[k] != 0xFFFFFFFFu && liveOther[k] == 0 && liveCopy[k] > 0 && (best < 0 || liveCopy[k] < liveCopy[best])) best = k;
+					if (best < 0) break;
+					for (int s2 = 0; s2 < 16; s2++)
+					{
+						if (!(used >> (31 - s2) & 1) || !E.slotCopy[s2] || s_slotRem[s2] == -1) continue;
+						const UINT32 rb = 0x1A0000 + (UINT32) (4 + s2) * 0x4000;
+						const UINT32 w0 = w(rb);
+						if ((w0 & 3) != 3 || (w0 & 0x04000000u) || (INT16) h(rb + 0x3F02) <= 0 || ram[(rb + 0x734) ^ 3] != (UINT8) (best + 1)) continue;
+						*(UINT32 *) &ram[0x0F80 + 4 * n++] = rb;
+						if (s_slotRem[s2] > 0) s_slotRem[s2] = 0;
+					}
+					printf("[EnemyClone] an enemy waits for a picture place: the copies holding place %d (%d) are beaten\n", best + 1, liveCopy[best]);
+					liveCopy[best] = 0; need--;
+				}
+				*(UINT32 *) &ram[0x0F80 + 4 * n] = 0;
+				if (n > 0) g_copyFreeKill = true;
+			}
+		}
+	}
+	// 3. put a copy in
+	if (s_pendN == 0 || head != 0 || s_tagN >= 32) return;
+	const int first = (w(0x5ABE4) == 0x4BFA849Cu) ? 4 : 0;
+	int freeSlots = 0;
+	for (int s = first; s < 16; s++) if (!(used >> (31 - s) & 1)) freeSlots++;
+	if (freeSlots < 4) return;
+	// 12/05 (owner: a boss's textures broke - the copies hold the places): the game keeps an enemy's picture in one of 5
+	// places (fa_enemy = *0x104118, +0x11C: 8 bytes each, +0 picture id (-1 free), +6 users; the spawn 0x51BF0 takes the
+	// place already holding that id or a free one, Rob +0x734 = place 1-5; with none free the request (ring +0x170, 32 x
+	// {id, Rob}) waits and the enemy is drawn with a wrong place until one is freed (0x51ED0, the last user gone)).
+	// A copy goes in only while no enemy waits for a place (and see below); else it waits (900 frames at most, above).
+	{
+		const UINT32 fe = w(0x104118) & 0x7FFFFF;
+		if (fe >= 0x10000 && fe < 0x7FF000)
+		{
+			UINT32 ids[5]; int freeP = 0;
+			for (int k = 0; k < 5; k++) { ids[k] = w(fe + 0x11C + 8 * k); if (ids[k] == 0xFFFFFFFFu) freeP++; }
+			bool waiting = false;
+			if (freeP == 0)
+				for (int r = 0; r < 32 && !waiting; r++)
+				{
+					const UINT32 id = w(fe + 0x170 + 8 * r);
+					if (id >= 0x80000000u) continue;   // -1 none, -2 dropped
+					bool in = false; for (int k = 0; k < 5; k++) if (ids[k] == id) in = true;
+					if (!in) waiting = true;
+				}
+			if (waiting) return;
+			// 12/05 (owner: still broken as the boss comes, right once it is invincible): the spawn 0x51CFC sets Rob +0x734
+			// to 0 and, with no place, queues the request and leaves it 0 (drawn wrong) until a place frees. Copies kept an
+			// old kind's place held on their own. Now a copy goes in only if an enemy that is not a copy holds its picture
+			// (the kind is still part of this wave), or at least 2 places are free.
+			const UINT32 pic = s_pend[0].pic;
+			bool held = false;
+			for (int s2 = 0; s2 < 16 && !held; s2++)
+			{
+				if (!(used >> (31 - s2) & 1) || E.slotCopy[s2] || E.slotDead[s2]) continue;
+				const UINT32 rb = 0x1A0000 + (UINT32) (4 + s2) * 0x4000;
+				const unsigned k = ram[(rb + 0x734) ^ 3];
+				if (!(w(rb) & 2) || (INT16) h(rb + 0x3F02) <= 0) continue;   // players 5-8 (8-link slots 0-3) / beaten
+				if (k >= 1 && k <= 5 && pic != 0xFFFFFFFFu && ids[k - 1] == pic) held = true;
+			}
+			if (!held && freeP < 2) return;
+		}
+	}
+	const Pend p = s_pend[0];
+	for (int i = 1; i < s_pendN; i++) s_pend[i - 1] = s_pend[i];
+	s_pendN--;
+	const UINT32 at = (tail >= ring && tail < ringEnd && ((tail - ring) % 0x28) == 0) ? tail : ring;
+	const UINT32 q = scen + (at - raw);
+	for (int o = 0; o < 0x28; o += 4) *(UINT32 *) &ram[q + o] = 0;
+	*(float *) &ram[q + 4] = p.x; *(float *) &ram[q + 8] = p.y; *(float *) &ram[q + 0xC] = p.z;
+	*(UINT32 *) &ram[q + 0x10] = p.w10;
+	*(UINT32 *) &ram[q + 0x14] = p.w14;
+	*(UINT32 *) &ram[q + 0x24] = 0x0F000000u;
+	if (p.hasRec)   // the record the beaten one came from: its spawn point (height), entry move and the rest; HP / type / class / id
+	{              // as above, generator number +0x1D 0 (as the ROM lists: the generator doesn't count it as its own), mask as above
+		for (int o = 0; o < 10; o++) if (o != 4 && o != 5 && o != 9) *(UINT32 *) &ram[q + 4 * o] = p.rec[o];
+		*(UINT32 *) &ram[q + 0x10] = (p.rec[4] & 0xFFFF0000u) | (p.w10 & 0xFFFF);
+		ram[(q + 0x1D) ^ 3] = 0;
+	}
+	*(UINT32 *) &ram[scen + 0x198] = (at + 0x28 == ringEnd) ? ring : at + 0x28;
+	*(UINT32 *) &ram[scen + 0x48] = at;
+	s_tag[s_tagN++] = Tag{ p.w14, p.rem, 0, p.area };
+}
+// 12/05: the hook - 0x5ABB4 "lwz r3,0x48(r12)" (the queue's head) is replaced by "sc" (Spikeout8Link-style patch, so it
+// goes back into RAM after a state load); here: EnemyClone's frame, then that lwz.
+static UINT8 *g_enemyCloneRam = nullptr;
+// 12/05 (owner): "stop all generators" (area script 02 28 03, handler 0x5DD58) also beats every live enemy but the
+// bosses (SpikeoutEnemyCloneIsBoss). Setting HP to 0 alone left the standing ones standing (the game only checks HP
+// when a hit lands), so each one goes through the game's own damage routine 0x225B8 with its whole HP (dead bit, kill
+// counts, as a beaten enemy) and gets the action 0x06030196 (motion 406, the fall the game gives one whose HP ran out,
+// 0x2090C). The handler's "li r3,0" -> b 0x0E04 (a free spot after the FP-assist vector): there "sc" (here: the list of
+// enemies at 0x0F04.., 0 at its end), then the loop calling 0x225B8 (r14 = Rob, r4 = HP), then li r3,0 / back.
+// Rob 4..19 with the enemy bit (+0 & 2; in 8-link Rob 4-7 are players 5-8), in use (+0 & 1), not dead (+0 & 0x04000000)
+// and HP > 0. EnemyClone: these make no copy and the copies still to put in are dropped (a copy already in the game's
+// queue comes, without copies after it).
+static UINT8 *g_genStopRam = nullptr;
+static void SpikeoutGenStopList(UINT8 *ram)
+{
+	EnemyCloneState &E = g_enemyClone;
+	int n = 0;
+	for (int r = 4; r < 20; r++)
+	{
+		const UINT32 rob = 0x1A0000 + (UINT32) r * 0x4000;
+		const UINT32 w0 = *(const UINT32 *) &ram[rob];
+		if ((w0 & 3) != 3 || (w0 & 0x04000000u)) continue;
+		if ((INT16) *(const UINT16 *) &ram[(rob + 0x3F02) ^ 2] <= 0) continue;
+		if (SpikeoutEnemyCloneIsBoss(*(const UINT16 *) &ram[(rob + 0x15C) ^ 2], ram[(rob + 0x73) ^ 3])) continue;
+		*(UINT32 *) &ram[0x0F04 + 4 * n++] = rob;
+		if (E.slotRem[r - 4] > 0) E.slotRem[r - 4] = 0;
+	}
+	*(UINT32 *) &ram[0x0F04 + 4 * n] = 0;
+	E.give += E.pendN;   // the kills held back for the dropped copies count now
+	E.pendN = 0;
+	for (int i = 0; i < E.tagN; i++) if (E.tag[i].rem > 0) E.tag[i].rem = 0;
+	printf("[GenStop] all generators stopped: %d enemies beaten\n", n);
+}
+static bool SpikeoutEnemyCloneHook(UINT32 pc)
+{
+	if (pc == 0x0E04 && g_genStopRam) { SpikeoutGenStopList(g_genStopRam); return true; }
+	if (pc != 0x5ABB4 || !g_enemyCloneRam) return false;
+	g_copyFreeKill = false;
+	SpikeoutEnemyCloneTick(g_enemyCloneRam);
+	if (g_copyFreeKill) { g_copyFreeKill = false; ppc_jump(0x0E5C); return true; }   // the cave beats them, then does the lwz and goes back
+	ppc_set_gpr(3, *(const UINT32 *) &g_enemyCloneRam[(ppc_get_gpr(12) + 0x48) & 0x7FFFFC]);
+	return true;
+}
+static const Spikeout8LinkPatch s_enemyClonePatch[] =
+{
+	{ 0x5ABB4, 0x806C0048, 0x44000002 },   // lwz r3,0x48(r12) -> sc
+	// 12/05: the copies holding a picture place an enemy waits for are beaten here (list at 0x0F80, 0 at its end; the
+	// hook jumps here instead of doing the lwz). 0x5ABB4 is a routine's entry (r12 / r13 / LR in use): r2-r31 / LR kept.
+	{ 0x00E5C, 0x00000000, 0x7C0802A6 },   // mflr r0
+	{ 0x00E60, 0x00000000, 0x9421FF80 },   // stwu r1,-0x80(r1)
+	{ 0x00E64, 0x00000000, 0x90010004 },   // stw r0,4(r1)
+	{ 0x00E68, 0x00000000, 0xBC410008 },   // stmw r2,8(r1)
+	{ 0x00E6C, 0x00000000, 0x3DE00000 },   // lis r15,0
+	{ 0x00E70, 0x00000000, 0x61EF0F7C },   // ori r15,r15,0xF7C
+	{ 0x00E74, 0x00000000, 0x85CF0004 },   // loop: lwzu r14,4(r15)
+	{ 0x00E78, 0x00000000, 0x2C0E0000 },   // cmpwi r14,0
+	{ 0x00E7C, 0x00000000, 0x4182001C },   // beq 0xE98
+	{ 0x00E80, 0x00000000, 0xA08E3F02 },   // lhz r4,0x3F02(r14)   its HP
+	{ 0x00E84, 0x00000000, 0x48021735 },   // bl 0x225B8           the damage routine
+	{ 0x00E88, 0x00000000, 0x3C600603 },   // lis r3,0x603
+	{ 0x00E8C, 0x00000000, 0x60630196 },   // ori r3,r3,0x196
+	{ 0x00E90, 0x00000000, 0x906E0034 },   // stw r3,0x34(r14)     action: motion 406 (the fall)
+	{ 0x00E94, 0x00000000, 0x4BFFFFE0 },   // b loop
+	{ 0x00E98, 0x00000000, 0xB8410008 },   // lmw r2,8(r1)
+	{ 0x00E9C, 0x00000000, 0x80010004 },   // lwz r0,4(r1)
+	{ 0x00EA0, 0x00000000, 0x7C0803A6 },   // mtlr r0
+	{ 0x00EA4, 0x00000000, 0x38210080 },   // addi r1,r1,0x80
+	{ 0x00EA8, 0x00000000, 0x806C0048 },   // lwz r3,0x48(r12)     the instruction the sc took
+	{ 0x00EAC, 0x00000000, 0x48059D0C },   // b 0x5ABB8
+};
+static const Spikeout8LinkPatch s_genStopPatch[] =
+{
+	{ 0x5DD58, 0x38600000, 0x4BFA30AC },   // 02 28 03 handler: li r3,0 -> b 0xE04
+	{ 0x00E04, 0x00000000, 0x44000002 },   // sc: SpikeoutGenStopList (the enemies -> 0xF04..)
+	{ 0x00E08, 0x00000000, 0x7C0802A6 },   // mflr r0
+	{ 0x00E0C, 0x00000000, 0x9421FFA0 },   // stwu r1,-0x60(r1)
+	{ 0x00E10, 0x00000000, 0x90010004 },   // stw r0,4(r1)
+	{ 0x00E14, 0x00000000, 0xBD810008 },   // stmw r12,8(r1)
+	{ 0x00E18, 0x00000000, 0x3DE00000 },   // lis r15,0
+	{ 0x00E1C, 0x00000000, 0x61EF0F00 },   // ori r15,r15,0xF00
+	{ 0x00E20, 0x00000000, 0x85CF0004 },   // loop: lwzu r14,4(r15)
+	{ 0x00E24, 0x00000000, 0x2C0E0000 },   // cmpwi r14,0
+	{ 0x00E28, 0x00000000, 0x4182001C },   // beq 0xE44
+	{ 0x00E2C, 0x00000000, 0xA08E3F02 },   // lhz r4,0x3F02(r14)   its HP
+	{ 0x00E30, 0x00000000, 0x48021789 },   // bl 0x225B8           the damage routine
+	{ 0x00E34, 0x00000000, 0x3C600603 },   // lis r3,0x603
+	{ 0x00E38, 0x00000000, 0x60630196 },   // ori r3,r3,0x196
+	{ 0x00E3C, 0x00000000, 0x906E0034 },   // stw r3,0x34(r14)     action: motion 406 (the fall of one with no HP left)
+	{ 0x00E40, 0x00000000, 0x4BFFFFE0 },   // b loop
+	{ 0x00E44, 0x00000000, 0xB9810008 },   // lmw r12,8(r1)
+	{ 0x00E48, 0x00000000, 0x80010004 },   // lwz r0,4(r1)
+	{ 0x00E4C, 0x00000000, 0x7C0803A6 },   // mtlr r0
+	{ 0x00E50, 0x00000000, 0x38210060 },   // addi r1,r1,0x60
+	{ 0x00E54, 0x00000000, 0x38600000 },   // li r3,0              (the replaced instruction)
+	{ 0x00E58, 0x00000000, 0x4805CF04 },   // b 0x5DD5C
+};
 extern bool g_texGhost;   // Real3D.cpp: Spikeout costumes 4-7 in ghost texture pages (New3D)
 static void SpikeoutItemLog(const UINT8 *ram)
 {
@@ -11561,6 +11961,15 @@ void CModel3::SaveState(CBlockFile *SaveState)
     SaveState->Write(&ver, sizeof(ver));
     SaveState->Write(g_taskShadow, sizeof(g_taskShadow));
   }
+  // 12/05 EnemyClone: its state, so a client that loads this does the same as the host
+  if (g_spikeoutEnemyClone)
+  {
+    SaveState->NewBlock("EnemyClone", __FILE__);
+    UINT32 ver = 1, size = (UINT32) sizeof(g_enemyClone);
+    SaveState->Write(&ver, sizeof(ver));
+    SaveState->Write(&size, sizeof(size));
+    SaveState->Write(&g_enemyClone, sizeof(g_enemyClone));
+  }
 }
 
 void CModel3::LoadState(CBlockFile *SaveState)
@@ -11617,6 +12026,17 @@ void CModel3::LoadState(CBlockFile *SaveState)
       memset(g_taskShadow, 0, sizeof(g_taskShadow));
       InfoLog("Spikeout8: this save state has no 8-player data (older exe); slots 4-7 task data cleared.");
     }
+  }
+  // 12/05 EnemyClone: its state from the save (none / another layout = start empty)
+  {
+    UINT32 ver = 0, size = 0;
+    if (Result::OKAY == SaveState->FindBlock("EnemyClone"))
+    {
+      SaveState->Read(&ver, sizeof(ver));
+      SaveState->Read(&size, sizeof(size));
+    }
+    if (ver == 1 && size == (UINT32) sizeof(g_enemyClone)) SaveState->Read(&g_enemyClone, sizeof(g_enemyClone));
+    else SpikeoutEnemyCloneReset();
   }
   // ...and this exe's patches back into RAM: where RAM holds the original word (an older exe without that patch),
   // the new one goes in; where it holds neither (an older exe's other version of it, or data the game has changed
@@ -12448,7 +12868,7 @@ static void SatelliteCamUpdate(const UINT8 *ram)
 // (into the stream picture too). A player: the name in its cabinet's link record (SpikeoutP1StateTick); a bot cabinet
 // (bot mark): "<character>_BOT". Players in this game only (own link state 4), alive. The camera the picture is drawn with
 // (the game's, or the satellite's own).
-struct SpkNameTag { float pos[3]; int slot; bool bot; char name[132]; };
+struct SpkNameTag { float pos[3]; int slot; bool bot; char name[132]; int col; };   // col: costume colour 0-7 (12/05)
 struct SpkNameTags { uint32_t f; int n; int self; float cam[3], itr[3]; SpkNameTag t[8]; };
 SpkNameTags g_spkNameTags = {};
 struct SpkCloneRec { uint8_t b[0x300]; };   // 12/05: SimNetBoard.cpp - the "NAM1" records in a clone's followed node's segment
@@ -12518,6 +12938,8 @@ static void SpikeoutNameTagsUpdate(const UINT8 *ram)
 		if (!(*(const UINT32 *) &ram[r] & 1) || (INT16) *(const UINT16 *) &ram[(r + 0x3F04) ^ 2] <= 0) continue;
 		SpkNameTag &t = nt.t[nt.n];
 		t.slot = (int) node - 1;
+		{ const UINT32 fa = *(const UINT32 *) &ram[0x104114];   // 12/05 (owner: the tag in the costume's colour): fa_player +0xA0 + slot = colour 0-7
+		  t.col = (fa >= 0x100000 && fa < 0x7FFF00) ? (ram[(fa + 0xA0 + t.slot) ^ 3] & 7) : (t.slot & 7); }
 		t.bot = *(const UINT32 *) &ram[rec + 0x2FC] == SPIKEOUT_BOT_MARK;
 		// 12/05 (owner): a clone (the satellite, a netlink client) - the followed node's own name / bot mark come from its
 		// segment (SimNetBoard.cpp SpkCloneOwnName), the clone's own record does not have them
@@ -13930,6 +14352,8 @@ Result CModel3::LoadGame(const Game &game, const ROMSet &rom_set)
   if (!testInputScript.empty())
     LoadTestInputScript(testInputScript);
   m_traceEnemyCreate = game.name == "spikeofe" && m_config["TraceEnemyCreate"].ValueAsDefault<bool>(false);
+  g_spikeoutEnemyClone = game.name == "spikeofe" && m_config["GreatTyphoon"].ValueAsDefault<bool>(true);   // 12/05 (owner): ini GreatTyphoon 0 / 1 (the copies, 5+ players)
+  SpikeoutEnemyCloneReset();
   unsigned traceCall = 0;
   if (sscanf(m_config["TraceCall"].ValueAsDefault<std::string>("").c_str(), "%x", &traceCall) == 1)
     g_ppcTraceCallTarget = traceCall;
@@ -14086,6 +14510,19 @@ Result CModel3::LoadGame(const Game &game, const ROMSet &rom_set)
       return true;
     };
     bool linkApplied = applyPatches("Spikeout8Link", s_spikeout8LinkPatches, sizeof(s_spikeout8LinkPatches) / sizeof(s_spikeout8LinkPatches[0]));
+    // 12/05 EnemyClone: its hook in the queue routine (copies only come with 5+ players, so only with the 8-link patches)
+    g_ppcScHook = nullptr; g_enemyCloneRam = nullptr; g_genStopRam = nullptr;
+    if (linkApplied && g_spikeoutEnemyClone && applyPatches("EnemyClone", s_enemyClonePatch, sizeof(s_enemyClonePatch) / sizeof(s_enemyClonePatch[0])))
+    {
+      g_enemyCloneRam = ram;
+      g_ppcScHook = SpikeoutEnemyCloneHook;
+    }
+    // 12/05 (owner): "stop all generators" beats the live enemies but the bosses (SpikeoutGenStopKill)
+    if (linkApplied && applyPatches("GenStopKill", s_genStopPatch, sizeof(s_genStopPatch) / sizeof(s_genStopPatch[0])))
+    {
+      g_genStopRam = ram;
+      g_ppcScHook = SpikeoutEnemyCloneHook;
+    }
     if (linkApplied && m_config["Spikeout8Players"].ValueAsDefault<bool>(false))
       applyPatches("Spikeout8Players", s_spikeout8PlayersPatches, sizeof(s_spikeout8PlayersPatches) / sizeof(s_spikeout8PlayersPatches[0]));
     // CostumeSwap (11/14, default on with 8 players): slots 4-7 get new costume colours instead of wrapping round to the

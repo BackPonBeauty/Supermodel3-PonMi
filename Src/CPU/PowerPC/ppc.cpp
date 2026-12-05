@@ -687,6 +687,9 @@ static void (* optable[64])(UINT32);
  * the game sees exactly the same timebase/decrementer as if it had spun, the host does no work.
  * This lets PowerPCFrequency be raised (more cycles for heavy frames) without paying for idle ones.
  */
+// 12/05: "sc" at an address the emulator patched calls this first (true = handled, the game's sc goes on otherwise)
+bool (*g_ppcScHook)(UINT32 pc) = nullptr;
+
 static bool   s_idleSkipOn = false;
 static UINT64 s_idleSkipped = 0;
 
@@ -1181,6 +1184,13 @@ void ppc_break()
 	//
 }
 #endif // SUPERMODEL_DEBUGGER
+
+// 12/05: from an "sc" hook (g_ppcScHook): go on at pc instead of the instruction after the sc
+void ppc_jump(UINT32 pc)
+{
+	ppc.npc = pc;
+	ppc_change_pc(pc);
+}
 
 void ppc_set_pc(UINT32 pc)
 {

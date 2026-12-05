@@ -1139,6 +1139,7 @@ static void ppc_rlwnmx(UINT32 op)
 
 static void ppc_sc(UINT32 op)
 {
+	if (g_ppcScHook && g_ppcScHook(ppc.pc)) return;   // 12/05: an emulator hook put over a game instruction (Model3.cpp)
 	ppc603_exception(EXCEPTION_SYSTEM_CALL);
 }
 

@@ -1095,7 +1095,7 @@ using New3D::g_spkEyeVp;
 // 12/05 (owner): name tags over the players' heads (Model3.cpp SpikeoutNameTagsUpdate fills g_spkNameTags each frame).
 // Drawn with ImGui into our window (F4 here) and into the stream picture (F4 on the stream client -> META_NAMES).
 // ini NameTags = 0: off at start; NameTagSelf = 0: not over our own player.
-struct SpkNameTag { float pos[3]; int slot; bool bot; char name[132]; };
+struct SpkNameTag { float pos[3]; int slot; bool bot; char name[132]; int col; };   // col: costume colour 0-7 (12/05)
 struct SpkNameTags { uint32_t f; int n; int self; float cam[3], itr[3]; SpkNameTag t[8]; };
 extern SpkNameTags g_spkNameTags;
 extern SpkNameTags g_spkNameTagHist[4];
@@ -1167,7 +1167,10 @@ static void DrawNameTags()
     const float gap = size * 0.35f;
     const ImVec2 p0(std::floor(it.x - ts.x * 0.5f), std::floor(it.y - ts.y - pad * 0.5f - gap));
     dl->AddRectFilled(ImVec2(p0.x - pad, p0.y - pad * 0.5f), ImVec2(p0.x + ts.x + pad, p0.y + ts.y + pad * 0.5f), IM_COL32(0, 0, 0, 140), size * 0.25f);
-    dl->AddText(font, size, p0, it.t->bot ? IM_COL32(190, 210, 255, 255) : IM_COL32(255, 255, 255, 255), it.t->name);
+    // 12/05 (owner: "the name in the costume's colour, black as grey"): red blue green orange pink purple black white
+    static const ImU32 kTagCol[8] = { IM_COL32(240, 64, 64, 255), IM_COL32(80, 130, 255, 255), IM_COL32(64, 210, 90, 255), IM_COL32(255, 150, 40, 255),
+                                      IM_COL32(255, 130, 200, 255), IM_COL32(175, 100, 240, 255), IM_COL32(150, 150, 150, 255), IM_COL32(255, 255, 255, 255) };
+    dl->AddText(font, size, p0, kTagCol[it.t->col & 7], it.t->name);
   }
   dl->PopClipRect();
 }
@@ -1569,7 +1572,7 @@ static void SuperSleepUntil(const uint64_t target)
  Main Program Loop
 ******************************************************************************/
 
-// 12/05 (owner): F12 / F11 on a netlink client from the lobby (a NETLINK slot or WATCH) - the next / previous window size, up
+// 12/05 (owner): F12 / F11 in a window (netlink client, satellite, and local since 12/05 evening) - the next / previous window size, up
 // to 1920x1080, from Resolution.txt (the launcher's list, next to the exe; a built-in list without it); sizes larger than the
 // display are skipped; the window is put in the middle of the display it is on. Not stored in the ini.
 static bool NextNetlinkWindowSize(int curW, int curH, int step, int &outW, int &outH)
@@ -2579,7 +2582,7 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
         else
           puts("This game does not have an MPEG music board.");
       }
-      else if (Inputs->uiSoundVolUp->Pressed() && !((s_netlinkFromLobby || g_satView.on) && SDL_GetKeyboardState(nullptr)[SDL_SCANCODE_F12]))   // 12/05: F12 = window size there (and on the satellite)
+      else if (Inputs->uiSoundVolUp->Pressed() && !(!s_runtime_config["FullScreen"].ValueAs<bool>() && SDL_GetKeyboardState(nullptr)[SDL_SCANCODE_F12]))   // 12/05: F12 = window size (in a window, everywhere since 12/05 evening)
       {
         // Increase sound volume by 10%
         int vol = (std::min)(200, s_runtime_config["SoundVolume"].ValueAs<int>() + 10);
@@ -2590,7 +2593,7 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
         else
           printf("\n");
       }
-      else if (Inputs->uiSoundVolDown->Pressed() && !((s_netlinkFromLobby || g_satView.on) && SDL_GetKeyboardState(nullptr)[SDL_SCANCODE_F11]))   // 12/05: F11 = window size there (and on the satellite)
+      else if (Inputs->uiSoundVolDown->Pressed() && !(!s_runtime_config["FullScreen"].ValueAs<bool>() && SDL_GetKeyboardState(nullptr)[SDL_SCANCODE_F11]))   // 12/05: F11 = window size (in a window, everywhere since 12/05 evening)
       {
         // Decrease sound volume by 10%
         int vol = (std::max)(0, s_runtime_config["SoundVolume"].ValueAs<int>() - 10);
@@ -2704,7 +2707,7 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
       const bool f11_now = ks[SDL_SCANCODE_F11] != 0, f12_now = ks[SDL_SCANCODE_F12] != 0;
       const int sizeStep = f12_now && !f12_prev ? 1 : f11_now && !f11_prev ? -1 : 0;
       int newW = 0, newH = 0;
-      if (sizeStep != 0 && (s_netlinkFromLobby || g_satView.on) && !s_runtime_config["FullScreen"].ValueAs<bool>() &&
+      if (sizeStep != 0 && !s_runtime_config["FullScreen"].ValueAs<bool>() &&   // 12/05 (owner): local too (was: netlink client / satellite only)
           NextNetlinkWindowSize((int) totalXRes, (int) totalYRes, sizeStep, newW, newH))
       {
         int disp = SDL_GetWindowDisplayIndex(s_window);

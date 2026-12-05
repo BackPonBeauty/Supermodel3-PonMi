@@ -368,6 +368,7 @@ extern int ppc_get_timer_ratio(void);
 extern void ppc_set_timer_ratio(int ratio);
 extern void ppc_set_idle_skip(bool on);			// Spikeout frame-wait idle skip (ppc.cpp)
 extern UINT64 ppc_get_idle_skipped(void);		// total cycles skipped so far
+extern bool (*g_ppcScHook)(UINT32 pc);			// 12/05: an "sc" the emulator put over a game instruction (Model3.cpp)
 
 // These have been added to support the new Supermodel
 extern void ppc_attach_bus(class IBus *BusPtr);		// must be called first!
@@ -386,6 +387,7 @@ extern void ppc_detach_debugger();
 #endif  // SUPERMODEL_DEBUGGER
 extern void ppc_break();
 extern void ppc_set_pc(UINT32 pc);
+extern void ppc_jump(UINT32 pc);			// 12/05: from an sc hook, go on at pc
 extern UINT8 ppc_get_cr(unsigned num);
 extern void ppc_set_cr(unsigned num, UINT8 val);
 extern void ppc_set_gpr(unsigned num, UINT32 val);

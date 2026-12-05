@@ -1580,13 +1580,16 @@ static const Spikeout8LinkPatch s_spikeout8PlayersPatches[] =
   { 0x03F6C, 0x00000000, 0x4BFFFFEC },  // cave dmg: b 0x3f58
   { 0x03F70, 0x00000000, 0x2C030004 },  // cave dmg: cmpwi r3, 4
   { 0x03F74, 0x00000000, 0x40810020 },  // cave dmg: ble 0x3f94 (4 or fewer: the original table)
-  { 0x03F78, 0x00000000, 0x3863FFFF },  // cave dmg: addi r3, r3, -1
-  { 0x03F7C, 0x00000000, 0x7C9019D6 },  // cave dmg: mullw r4, r16, r3
-  { 0x03F80, 0x00000000, 0x5484F0BE },  // cave dmg: srwi r4, r4, 2
-  { 0x03F84, 0x00000000, 0x7C848214 },  // cave dmg: add r4, r4, r16
-  { 0x03F88, 0x00000000, 0x80610000 },  // cave dmg: lwz r3, 0(r1)
-  { 0x03F8C, 0x00000000, 0x38210010 },  // cave dmg: addi r1, r1, 0x10
-  { 0x03F90, 0x00000000, 0x4E800020 },  // cave dmg: blr
+  // 12/05 (owner): 5-8 players take the 4-player damage (boss HP and the gate heal keep their 5-8 scaling). The frame
+  // here already holds r3 at 0(r1), as 0x22834's own prologue does: finish that prologue and enter it after its count
+  // read with the count 4 (the x1.75 entry, then the game's second table as for 4 players).
+  { 0x03F78, 0x00000000, 0x90A10004 },  // cave dmg: stw r5, 4(r1)
+  { 0x03F7C, 0x00000000, 0x7C0802A6 },  // cave dmg: mflr r0
+  { 0x03F80, 0x00000000, 0x90010008 },  // cave dmg: stw r0, 8(r1)
+  { 0x03F84, 0x00000000, 0x38600004 },  // cave dmg: li r3, 4 (count 4)
+  { 0x03F88, 0x00000000, 0x4801E8C4 },  // cave dmg: b 0x2284c (0x22834 after its count read)
+  { 0x03F8C, 0x00000000, 0x60000000 },  // cave dmg: nop (unused)
+  { 0x03F90, 0x00000000, 0x60000000 },  // cave dmg: nop (unused)
   { 0x03F94, 0x00000000, 0x80610000 },  // cave dmg: lwz r3, 0(r1)
   { 0x03F98, 0x00000000, 0x38210010 },  // cave dmg: addi r1, r1, 0x10
   { 0x03F9C, 0x00000000, 0x4801E898 },  // cave dmg: b 0x22834
