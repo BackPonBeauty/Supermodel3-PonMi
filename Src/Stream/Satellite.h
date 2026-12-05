@@ -59,6 +59,7 @@ struct SatCloneState
   bool joining = false;                     // 11/21: a node's join flags (+8) are set: someone is coming in (HERE COMES A NEW PLAYER)
   bool robOn[9] = {};                       // 11/21: [1..8] Rob +0 bit 1 (on the field; off on the continue screen)
   bool mirrorOnce = false;                  // copy the block once (after a switch)
+  bool manualHold = false;                  // 12/05 (owner): a player picked with the cursor keys - no timed switch meanwhile
   // The followed node's inputs for the frame we are about to run (SatInputRecord), replayed by ReadInputs
   bool haveInputs = false;
   uint8_t inpCnt[3] = {}, inp[3][4] = {}, inpIdx[3] = {}, inpLast[3] = { 0xFF, 0xFF, 0xFF };
@@ -160,6 +161,7 @@ struct SatViewState
   std::string title = "SPIKEOUT SATELLITE";  // ini SatelliteTitle
   std::string ticker = "THIS IS PONMI SPIKEOUTFE STREAMING SYSTEM";   // ini SatelliteTicker
   float camFix[16] = {};                    // Real3D eye space -> eye space (column major), our camera / the game's
+  float camEye[3] = {}, camTgt[3] = {};     // 12/05: our camera (eye, look-at) while camValid - for the name tags
   SatHud hud;
 };
 extern SatViewState g_satView;

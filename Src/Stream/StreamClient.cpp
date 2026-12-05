@@ -1099,6 +1099,7 @@ StreamClientExit RunStreamClient(const StreamConnectRequest &req, std::string &m
         if (ks[SDL_SCANCODE_UP])   in.meta |= META_BITRATE_UP;
         if (ks[SDL_SCANCODE_DOWN]) in.meta |= META_BITRATE_DOWN;
       }
+      if (ks[SDL_SCANCODE_F4]) in.meta |= META_NAMES;   // 12/05 (owner): the name tags in the picture on / off (the host draws them)
     }
     // 11/22 (owner): our own ini's controls, sent in the host's layout
     if (ClientMap::s_active)

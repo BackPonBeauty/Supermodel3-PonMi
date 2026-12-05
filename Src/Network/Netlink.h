@@ -68,7 +68,10 @@ bool NetlinkHostStart(int port, const std::string &settings);
 // that TCP port to one spectator clone (09: ini SatelliteConnect = host:port) - this PC / the home network only, no
 // inputs, no room session. Same wire as a client: hello, settings, state, ring frames. The ring is 01..08 only, so
 // 09 can start late and close any time; it switches between the nodes from the link data, as before (no new state).
+// 12/05 (owner): + spectators from the lobby (WATCH): up to kMaxSpectators of them, besides 09. From the internet only
+// after NetlinkWatchSetPublic (Main.cpp: an online room) and with an entry ticket for a nonce of ours.
 bool NetlinkWatchStart(int port, const std::string &settings);
+void NetlinkWatchSetPublic(const std::string &publicIp);
 void NetlinkHostStop();                           // (both channels)
 // Every ready frame, after the ring loop and before the bank swap: commRAM = the net board's bank (slot j at
 // 0x100 + j * segSize, 0 = ours going out, 1..N received), node = our 1-based index.
@@ -115,4 +118,6 @@ bool NetlinkClientOn();
 void NetlinkClientSendInput(const NetlinkInputMsg &m);
 // 11/23: the client is the satellite (SatelliteConnect): it sends no inputs. Set before NetlinkClientStart.
 void NetlinkClientSetWatch(bool watch);
+// 12/05 (owner): a spectator from the lobby (WATCH): logs in with an entry ticket if the host asks, gives up after 10 s
+void NetlinkClientSetSpectator();
 bool NetlinkClientIsWatch();

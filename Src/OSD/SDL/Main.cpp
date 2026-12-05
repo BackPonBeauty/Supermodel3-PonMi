@@ -201,10 +201,10 @@ static void PushBitrateNotify(int avgBps, const char* reason)
     s_session.Notify(buf);
 }
 
-static int       s_currentAvgBitrate = 2500000;
+static int       s_currentAvgBitrate = 4000000;   // 12/05 (owner): 4 Mbps start, up to 6 (was 2.5 / 3)
 static const int s_bitrateStep       = 500000;
 static const int s_bitrateMin        = 500000;
-static const int s_bitrateMax        = 3000000;
+static const int s_bitrateMax        = 6000000;
 
 /*
  * Crosshair stuff
@@ -277,6 +277,12 @@ static Result SetGLGeometry(unsigned *xOffsetPtr, unsigned *yOffsetPtr, unsigned
   return Result::OKAY;
 }
 
+#ifdef PONMI_DEV
+// 12/05 (owner): "-ponmi" = several clients on one PC, for the owner's own tests. Only in a build made with "make PONMI=1";
+// a distribution build does not have it.
+static bool s_ponmiMulti = false;
+#endif
+
 void RelaunchHidden(int argc, char **argv)
 {
   // Check if already started in "hidden mode" (prevent infinite loop)
@@ -292,6 +298,10 @@ void RelaunchHidden(int argc, char **argv)
   {
     // (the command line's first word is the child's argv[0]: "--hidden")
     std::string cmdLine = "--hidden";
+#ifdef PONMI_DEV
+    if (s_ponmiMulti)
+      cmdLine += " -ponmi";
+#endif
     // 11/23 netlink: keep the lobby's message and our ini (-netlink-lobby=..., -ini=...); nothing else is passed on
     for (int i = 1; i < argc; i++)
     {
@@ -880,6 +890,8 @@ static uint64_t s_slotChosenTick = 0;          // 11/24: GetTickCount64() when t
 static bool s_netlinkHud = false;               // F3: the latency display (netlink client)
 static int s_netlinkBuffer = 1;                 // ini NetlinkBuffer: frames kept in hand (0..2, default 1)
 static std::string s_netlinkLeave;              // why we left (empty: the player closed the game)
+static std::thread s_watchMapThread;            // 12/05: opens the spectator port (an online room's node with NetlinkWatchPort)
+static int s_watchMapPort = 0;
 static std::string s_netlinkLobbyMessage;       // -netlink-lobby=: open the lobby with this at start-up
 static bool s_lobbyAtStart = false;             // 11/24: -lobby: open the lobby at start-up
 static std::vector<std::string> s_netlinkPassArgs;   // our own options to give the new process (-ini=...)
@@ -1075,8 +1087,90 @@ bool BeginFrameVideo()
  */
 struct SpikeoutMarker { uint32_t f; int on; float cam[3], itr[3], me[3], tg[3]; unsigned colour; };
 extern SpikeoutMarker g_spkMarker;
-namespace New3D { extern float g_spkMainVp[9]; }
+namespace New3D { extern float g_spkMainVp[9]; extern float g_spkEyeMat[17]; extern float g_spkEyeVp[9]; }
 using New3D::g_spkMainVp;
+using New3D::g_spkEyeMat;
+using New3D::g_spkEyeVp;
+
+// 12/05 (owner): name tags over the players' heads (Model3.cpp SpikeoutNameTagsUpdate fills g_spkNameTags each frame).
+// Drawn with ImGui into our window (F4 here) and into the stream picture (F4 on the stream client -> META_NAMES).
+// ini NameTags = 0: off at start; NameTagSelf = 0: not over our own player.
+struct SpkNameTag { float pos[3]; int slot; bool bot; char name[132]; };
+struct SpkNameTags { uint32_t f; int n; int self; float cam[3], itr[3]; SpkNameTag t[8]; };
+extern SpkNameTags g_spkNameTags;
+extern SpkNameTags g_spkNameTagHist[4];
+extern volatile unsigned g_spkNameTagHi;
+void SpikeoutSetPlayerName(const std::string &name);
+void SpikeoutSetNetlinkClientName(const std::string &name);
+static bool s_tagsLocal = true, s_tagsStream = true, s_tagSelf = true;
+static ImFont *s_tagFont = nullptr;
+static void DrawNameTags()
+{
+  // 12/05 (owner): the world -> eye matrix and frustum the 3D world of this picture was drawn with (New3D.cpp), not the
+  // game's camera from RAM - the tags stay on the models. The game's RAM runs a frame (or so) ahead of the picture: of the
+  // last 4 frames' Rob positions, the one whose camera is the picture's camera is used
+  if (g_spkEyeMat[16] == 0.0f || g_spkEyeVp[8] == 0.0f) return;
+  float E[16];
+  memcpy(E, g_spkEyeMat, sizeof(E));
+  float eye[3];
+  for (int c = 0; c < 3; c++)
+    eye[c] = -(E[c * 4 + 0] * E[12] + E[c * 4 + 1] * E[13] + E[c * 4 + 2] * E[14]);
+  const unsigned hiNow = g_spkNameTagHi;
+  SpkNameTags nt = g_spkNameTagHist[(hiNow - 1) & 3];
+  float best = 1e30f;
+  for (unsigned k = 1; k <= 4 && k <= hiNow; k++)
+  {
+    const SpkNameTags &h = g_spkNameTagHist[(hiNow - k) & 3];
+    const float dx = h.cam[0] - eye[0], dy = h.cam[1] - eye[1], dz = h.cam[2] - eye[2];
+    const float d = dx * dx + dy * dy + dz * dz;
+    if (d < best - 1e-6f) { best = d; nt = h; }
+  }
+  if (nt.n <= 0) return;
+  const float L = g_spkEyeVp[0], R = g_spkEyeVp[1], B = g_spkEyeVp[2], T = g_spkEyeVp[3];
+  const float a = (float) (aaValue > 0 ? aaValue : 1);
+  const float vx = g_spkEyeVp[4] / a, vy = g_spkEyeVp[5] / a, vw = g_spkEyeVp[6] / a, vh = g_spkEyeVp[7] / a;
+  if (vw <= 0 || vh <= 0 || R == L || T == B) return;
+  const ImVec2 disp = ImGui::GetIO().DisplaySize;
+  ImFont *font = s_tagFont ? s_tagFont : ImGui::GetFont();
+  const float size = std::min(34.0f, std::max(13.0f, disp.y * 0.032f));
+  struct Item { float x, y, z; const SpkNameTag *t; };
+  Item items[8];
+  int ni = 0;
+  for (int i = 0; i < nt.n && i < 8; i++)
+  {
+    const SpkNameTag &t = nt.t[i];
+    if (!s_tagSelf && t.slot == nt.self) continue;
+    const float *p = t.pos;   // eye = E (p, 1); GL eye space looks down -z
+    const float ex = E[0] * p[0] + E[4] * p[1] + E[8] * p[2] + E[12];
+    const float ey = E[1] * p[0] + E[5] * p[1] + E[9] * p[2] + E[13];
+    const float ez = -(E[2] * p[0] + E[6] * p[1] + E[10] * p[2] + E[14]);
+    if (ez < 0.2f) continue;                                    // behind us / at the lens
+    const float nx = (2.0f * (ex / ez) - (R + L)) / (R - L);
+    const float ny = (2.0f * (ey / ez) - (T + B)) / (T - B);
+    const float sx = vx + (nx + 1.0f) * 0.5f * vw;
+    const float sy = disp.y - (vy + (ny + 1.0f) * 0.5f * vh);
+    if (sx < -200.0f || sx > disp.x + 200.0f || sy < -50.0f || sy > disp.y + 50.0f) continue;
+    items[ni++] = { sx, sy, ez, &t };
+  }
+  std::sort(items, items + ni, [](const Item &p, const Item &q) { return p.z > q.z; });   // the far ones first
+  ImDrawList *dl = ImGui::GetForegroundDrawList();
+  // 12/05 (owner: name garbage along the top / bottom): only inside the 3D picture - the window's bars outside it are not
+  // drawn again every frame, so a tag reaching into them stayed there
+  dl->PushClipRect(ImVec2(std::floor(vx), std::floor(disp.y - (vy + vh))), ImVec2(std::ceil(vx + vw), std::ceil(disp.y - vy)), true);
+  for (int i = 0; i < ni; i++)
+  {
+    const Item &it = items[i];
+    const ImVec2 ts = font->CalcTextSizeA(size, FLT_MAX, 0.0f, it.t->name);
+    const float pad = size * 0.25f;
+    // 12/05 (owner: "just above the head, whatever the camera does"): it.y is the top of the head on the screen; the tag
+    // sits the same few pixels above it at any camera angle / distance
+    const float gap = size * 0.35f;
+    const ImVec2 p0(std::floor(it.x - ts.x * 0.5f), std::floor(it.y - ts.y - pad * 0.5f - gap));
+    dl->AddRectFilled(ImVec2(p0.x - pad, p0.y - pad * 0.5f), ImVec2(p0.x + ts.x + pad, p0.y + ts.y + pad * 0.5f), IM_COL32(0, 0, 0, 140), size * 0.25f);
+    dl->AddText(font, size, p0, it.t->bot ? IM_COL32(190, 210, 255, 255) : IM_COL32(255, 255, 255, 255), it.t->name);
+  }
+  dl->PopClipRect();
+}
 
 static void SpkDrawTris(const std::vector<float> &vb, int vx, int vy, int vw, int vh);
 static void SpikeoutDrawMarker()
@@ -1475,6 +1569,70 @@ static void SuperSleepUntil(const uint64_t target)
  Main Program Loop
 ******************************************************************************/
 
+// 12/05 (owner): F12 / F11 on a netlink client from the lobby (a NETLINK slot or WATCH) - the next / previous window size, up
+// to 1920x1080, from Resolution.txt (the launcher's list, next to the exe; a built-in list without it); sizes larger than the
+// display are skipped; the window is put in the middle of the display it is on. Not stored in the ini.
+static bool NextNetlinkWindowSize(int curW, int curH, int step, int &outW, int &outH)
+{
+  std::vector<std::pair<int, int>> sizes;
+  {
+    char path[MAX_PATH] = {};
+    std::string dir;
+    if (GetModuleFileNameA(nullptr, path, MAX_PATH))
+    {
+      dir = path;
+      size_t slash = dir.find_last_of("\\/");
+      dir = slash == std::string::npos ? std::string() : dir.substr(0, slash + 1);
+    }
+    std::ifstream in(dir + "Resolution.txt");
+    std::string line;
+    while (std::getline(in, line))
+    {
+      int w = 0, h = 0;
+      if (sscanf(line.c_str(), " %dx%d", &w, &h) == 2 && w > 0 && h > 0)
+        sizes.emplace_back(w, h);
+    }
+  }
+  if (sizes.empty())
+    sizes = { { 640, 360 }, { 854, 480 }, { 960, 540 }, { 1280, 720 }, { 1600, 900 }, { 1920, 1080 } };
+  SDL_Rect screen = { 0, 0, 1 << 20, 1 << 20 };   // the whole display (a size that does not fit with the frame goes borderless)
+  int disp = SDL_GetWindowDisplayIndex(s_window);
+  if (disp >= 0)
+    SDL_GetDisplayBounds(disp, &screen);
+  std::vector<std::pair<int, int>> ok;
+  for (const auto &s : sizes)
+    if (s.first <= 1920 && s.second <= 1080 && s.first <= screen.w && s.second <= screen.h)
+      ok.push_back(s);
+  if (ok.empty())
+    return false;
+  // the one after (step 1) / before (step -1) the current size in the list, round; not in it: the first one past it / the
+  // last one under it (width, then height)
+  const int n = (int) ok.size();
+  int next = step > 0 ? 0 : n - 1;
+  bool found = false;
+  for (int i = 0; i < n; i++)
+    if (ok[i].first == curW && ok[i].second == curH)
+    {
+      next = (i + (step > 0 ? 1 : n - 1)) % n;
+      found = true;
+      break;
+    }
+  if (!found)
+    for (int k = 0; k < n; k++)
+    {
+      int i = step > 0 ? k : n - 1 - k;
+      bool past = ok[i].first > curW || (ok[i].first == curW && ok[i].second > curH);
+      if (past == (step > 0))
+      {
+        next = i;
+        break;
+      }
+    }
+  outW = ok[next].first;
+  outH = ok[next].second;
+  return true;
+}
+
 #ifdef SUPERMODEL_DEBUGGER
 int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *Inputs, COutputs *Outputs, std::shared_ptr<Debugger::CDebugger> Debugger)
 {
@@ -1530,6 +1688,25 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
 
   int xpos = s_runtime_config["WindowXPosition"].ValueAsDefault<int>(SDL_WINDOWPOS_CENTERED);
   int ypos = s_runtime_config["WindowYPosition"].ValueAsDefault<int>(SDL_WINDOWPOS_CENTERED);
+  if (s_netlinkFromLobby && !s_runtime_config["FullScreen"].ValueAs<bool>())
+  {
+    // 12/05 (owner): joined from the lobby (NETLINK / WATCH) - the window in the middle of the display the lobby was on,
+    // its title bar and frame counted (the folder's ini position is the host node's, not ours)
+    int disp = SDL_GetWindowDisplayIndex(s_window);
+    SDL_Rect usable = { 0, 0, (int) totalXRes, (int) totalYRes }, screen = usable;
+    if (disp >= 0)
+    {
+      SDL_GetDisplayUsableBounds(disp, &usable);
+      SDL_GetDisplayBounds(disp, &screen);
+    }
+    int bt = 0, bl = 0, bb = 0, br = 0;
+    if (!s_runtime_config["BorderlessWindow"].ValueAs<bool>())
+      SDL_GetWindowBordersSize(s_window, &bt, &bl, &bb, &br);
+    if ((int) totalXRes + bl + br > usable.w || (int) totalYRes + bt + bb > usable.h)
+      usable = screen;   // does not fit with the frame: the middle of the whole display
+    xpos = usable.x + (usable.w - ((int) totalXRes + bl + br)) / 2 + bl;
+    ypos = usable.y + (usable.h - ((int) totalYRes + bt + bb)) / 2 + bt;
+  }
   SDL_SetWindowPosition(s_window, xpos, ypos);
 
   if (s_runtime_config["BorderlessWindow"].ValueAs<bool>())
@@ -1620,6 +1797,19 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
     ImGui::CreateContext();
   if (ImGui::GetIO().Fonts->Fonts.empty())
     PonUI::AddWindowsFont(16.0f);   // 11/24 (owner): the overlay's text in a Windows font
+  s_tagFont = PonUI::AddWindowsFont(24.0f, true);   // 12/05: the name tags (Japanese names: the glyphs load as needed)
+  s_tagsLocal = s_tagsStream = s_runtime_config["NameTags"].ValueAsDefault<bool>(true);
+  s_tagSelf = s_runtime_config["NameTagSelf"].ValueAsDefault<bool>(true);
+  // 12/05 (owner): our player's name for the others' tags - a LOCAL cabinet's ini PlayerName (or "P<slot>"); a stream /
+  // netlink slot gets its player's Discord name when one connects (below)
+  if (!streamingEnabled && !s_runtime_config["SatelliteClone"].ValueAsDefault<bool>(false))
+  {
+    std::string pn = s_runtime_config["PlayerName"].ValueAsDefault<std::string>("");
+    const int lp = (int) s_runtime_config["LinkPlay"].ValueAsDefault<int64_t>(0);
+    if (pn.empty())
+      pn = "P" + std::to_string(lp >= 1 && lp <= 8 ? lp : 1);
+    SpikeoutSetPlayerName(pn);
+  }
   ImGui_ImplSDL2_InitForOpenGL(s_window, SDL_GL_GetCurrentContext());
   ImGui_ImplOpenGL3_Init("#version 150");
 
@@ -1630,16 +1820,26 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
 
   // 11/23 netlink: the client's latency display (F3), on our own window
   superAA->SetLocalOverlayCallback([](GLuint fbo, int w, int h) {
-    if (!s_netlinkHud || !ImGui::GetCurrentContext())
+    if (!ImGui::GetCurrentContext())
       return;
     NetlinkStats st = NetlinkClientStats();
-    if (!st.on)
+    const bool hud = s_netlinkHud && st.on;
+    const bool tags = s_tagsLocal && g_spkNameTags.n > 0;   // 12/05 (owner): name tags on our window (F4)
+    if (!hud && !tags)
       return;
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo);
     glViewport(0, 0, w, h);
     ImGui_ImplOpenGL3_NewFrame();
     ImGui_ImplSDL2_NewFrame();
     ImGui::NewFrame();
+    if (tags)
+      DrawNameTags();
+    if (!hud)
+    {
+      ImGui::Render();
+      ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+      return;
+    }
     ImGui::SetNextWindowPos(ImVec2(10.0f, 10.0f), ImGuiCond_Always);
     ImGui::SetNextWindowBgAlpha(0.6f);
     ImGui::Begin("##netlink_latency", nullptr,
@@ -1664,7 +1864,7 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
   });
 
   // Pre-encode callback: render debug panel / notifications into the stream
-  superAA->SetPreEncodeCallback([decoderCodec](GLuint fboID, int w, int h) {
+  superAA->SetPreEncodeCallback([decoderCodec, superAA](GLuint fboID, int w, int h) {
     if (!ImGui::GetCurrentContext())
       return;
 
@@ -1672,7 +1872,9 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
 
     bool hasBitrate = false;   // 11/24: the bitrate notice is the client's now (PushBitrateNotify sends a NOTICE)
     (void) now;
-    bool needDraw   = s_debugPanelVisible || hasBitrate;
+    // 12/05 (owner): the name tags in the stream picture (the stream client's F4 turns them off / on)
+    const bool tags = s_tagsStream && g_spkNameTags.n > 0 && superAA->IsStreamingEnabled() && superAA->IsEncodeOn();
+    bool needDraw   = s_debugPanelVisible || hasBitrate || tags;
     if (!needDraw) return;
 
     GLint prevFBO = 0;
@@ -1684,7 +1886,16 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
 
     ImGui_ImplOpenGL3_NewFrame();
     ImGui_ImplSDL2_NewFrame();
+    {
+      // 12/05 (owner: no names on a stream client): the stream picture's own size - a host starts minimized, and a
+      // minimized window gives ImGui a 0 x 0 display (every tag was "off the screen")
+      ImGuiIO &io = ImGui::GetIO();   // (w, h = the window's size, as a shown window gives it)
+      io.DisplaySize = ImVec2((float) w, (float) h);
+      io.DisplayFramebufferScale = ImVec2(1.0f, 1.0f);
+    }
     ImGui::NewFrame();
+    if (tags)
+      DrawNameTags();
 
     // Debug panel (Alt+D)
     if (s_debugPanelVisible)
@@ -1756,6 +1967,7 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
       s_remoteSlotMgr.SetSlotPlayer(linkplay, name);
       s_remoteSlotMgr.SetSlotOccupied();
 #endif
+      SpikeoutSetPlayerName(name);   // 12/05 (owner): the name tags
     };
     cb.onDisconnected = [superAA, linkplay, netlinkHost, remoteSlot](const char *why) {
       if (!netlinkHost)
@@ -1772,12 +1984,18 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
       s_remoteSlotMgr.SetSlotPlayer(linkplay, "");
       s_remoteSlotMgr.SetSlotAvailable();
 #endif
+      SpikeoutSetPlayerName("");
     };
     cb.onKeyframeRequest = [superAA, netlinkHost]() {
       if (!netlinkHost && superAA->IsEncodeOn())
         superAA->GetEncoder().RequestKeyframe();
     };
     cb.onMetaKeys = [](uint8_t risen) {
+      if (risen & StreamProto::META_NAMES)   // 12/05 (owner): the stream client's F4
+      {
+        s_tagsStream = !s_tagsStream;
+        printf("[NameTags] In the stream picture: %s\n", s_tagsStream ? "on" : "off");
+      }
       // Bitrate ceiling up/down from the client's arrow keys (SV-15, same as the old XInput meta keys)
       if (risen & StreamProto::META_BITRATE_UP)
       {
@@ -1813,6 +2031,7 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
     }
     s_session.SetNetlink(netlinkHost);
     s_session.SetAuto(remoteSlot);   // 11/24
+    s_session.SetWatch(s_runtime_config["NetlinkWatchOnline"].ValueAsDefault<bool>(false));   // 12/05 (owner): the lobby shows WATCH
     if (!s_session.Start(linkplay, sessionPort, inputPort, netlinkHost ? 0 : superAA->GetEncoder().GetWidth(),
                          netlinkHost ? 0 : superAA->GetEncoder().GetHeight(), decoderCodec, cb))
       printf("[Session] Failed to start the session server (ports %d / %d)\n", sessionPort, inputPort);
@@ -2360,7 +2579,7 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
         else
           puts("This game does not have an MPEG music board.");
       }
-      else if (Inputs->uiSoundVolUp->Pressed())
+      else if (Inputs->uiSoundVolUp->Pressed() && !((s_netlinkFromLobby || g_satView.on) && SDL_GetKeyboardState(nullptr)[SDL_SCANCODE_F12]))   // 12/05: F12 = window size there (and on the satellite)
       {
         // Increase sound volume by 10%
         int vol = (std::min)(200, s_runtime_config["SoundVolume"].ValueAs<int>() + 10);
@@ -2371,7 +2590,7 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
         else
           printf("\n");
       }
-      else if (Inputs->uiSoundVolDown->Pressed())
+      else if (Inputs->uiSoundVolDown->Pressed() && !((s_netlinkFromLobby || g_satView.on) && SDL_GetKeyboardState(nullptr)[SDL_SCANCODE_F11]))   // 12/05: F11 = window size there (and on the satellite)
       {
         // Decrease sound volume by 10%
         int vol = (std::max)(0, s_runtime_config["SoundVolume"].ValueAs<int>() - 10);
@@ -2458,6 +2677,78 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
       if (f3_now && !f3_prev && NetlinkClientOn())
         s_netlinkHud = !s_netlinkHud;
       f3_prev = f3_now;
+      // 12/05 (owner): the satellite - cursor left / right = the target, up = lock it, down = let go (Model3.cpp)
+      if (g_satView.on)
+      {
+        extern std::atomic<int> g_satKeyStep, g_satKeyLock;
+        static bool kl = false, kr = false, ku = false, kd = false;
+        const bool l = ks[SDL_SCANCODE_LEFT] != 0, r = ks[SDL_SCANCODE_RIGHT] != 0, u = ks[SDL_SCANCODE_UP] != 0, d = ks[SDL_SCANCODE_DOWN] != 0;
+        if (l && !kl) g_satKeyStep--;
+        if (r && !kr) g_satKeyStep++;
+        if (u && !ku) g_satKeyLock = 1;
+        if (d && !kd) g_satKeyLock = 2;
+        kl = l; kr = r; ku = u; kd = d;
+      }
+      // 12/05 (owner): F4 = the name tags on our window on / off
+      static bool f4_prev = false;
+      const bool f4_now = ks[SDL_SCANCODE_F4] != 0;
+      if (f4_now && !f4_prev)
+      {
+        s_tagsLocal = !s_tagsLocal;
+        printf("[NameTags] %s\n", s_tagsLocal ? "on" : "off");
+      }
+      f4_prev = f4_now;
+      // 12/05 (owner): F12 = the next window size, F11 = the one before (see NextNetlinkWindowSize), on a netlink client from
+      // the lobby, in a window
+      static bool f11_prev = false, f12_prev = false;
+      const bool f11_now = ks[SDL_SCANCODE_F11] != 0, f12_now = ks[SDL_SCANCODE_F12] != 0;
+      const int sizeStep = f12_now && !f12_prev ? 1 : f11_now && !f11_prev ? -1 : 0;
+      int newW = 0, newH = 0;
+      if (sizeStep != 0 && (s_netlinkFromLobby || g_satView.on) && !s_runtime_config["FullScreen"].ValueAs<bool>() &&
+          NextNetlinkWindowSize((int) totalXRes, (int) totalYRes, sizeStep, newW, newH))
+      {
+        int disp = SDL_GetWindowDisplayIndex(s_window);
+        SDL_Rect usable = { 0, 0, newW, newH }, screen = usable;
+        if (disp >= 0)
+        {
+          SDL_GetDisplayUsableBounds(disp, &usable);
+          SDL_GetDisplayBounds(disp, &screen);
+        }
+        // a size that does not fit in the usable area with its title bar and frame (1920x1080 on a 1080p display) goes
+        // borderless in the middle of the whole display; the others get the frame back (unless the ini wants none)
+        static const bool iniBorderless = s_runtime_config["BorderlessWindow"].ValueAs<bool>();
+        SDL_SetWindowBordered(s_window, iniBorderless ? SDL_FALSE : SDL_TRUE);
+        int bt = 0, bl = 0, bb = 0, br = 0;
+        if (!iniBorderless)
+          SDL_GetWindowBordersSize(s_window, &bt, &bl, &bb, &br);
+        if (newW + bl + br > usable.w || newH + bt + bb > usable.h)
+        {
+          SDL_SetWindowBordered(s_window, SDL_FALSE);
+          bt = bl = bb = br = 0;
+          usable = screen;
+        }
+        s_runtime_config.Get("XResolution").SetValue(newW);
+        s_runtime_config.Get("YResolution").SetValue(newH);
+        SDL_SetWindowSize(s_window, newW, newH);
+        SDL_SetWindowPosition(s_window, usable.x + (usable.w - (newW + bl + br)) / 2 + bl,   // the frame counts in "the middle"
+                              usable.y + (usable.h - (newH + bt + bb)) / 2 + bt);
+        delete Render2D;
+        Render2D = nullptr;
+        totalXRes = xRes = (unsigned) newW;
+        totalYRes = yRes = (unsigned) newH;
+        if (Result::OKAY != ResizeGLScreen(&xOffset, &yOffset, &xRes, &yRes, &totalXRes, &totalYRes, !s_runtime_config["Stretch"].ValueAs<bool>(), false))
+          goto QuitError;
+        superAA->Init(totalXRes, totalYRes, s_runtime_config["VideoPort"].ValueAs<int>());
+        Render2D = new CRender2D(s_runtime_config);
+        if (Result::OKAY != Render2D->Init(xOffset * aaValue, yOffset * aaValue, xRes * aaValue, yRes * aaValue, totalXRes * aaValue, totalYRes * aaValue, superAA->GetTargetID(), upscaleMode))
+          goto QuitError;
+        if (Result::OKAY != Render3D->Init(xOffset * aaValue, yOffset * aaValue, xRes * aaValue, yRes * aaValue, totalXRes * aaValue, totalYRes * aaValue, superAA->GetTargetID()))
+          goto QuitError;
+        Model3->AttachRenderers(Render2D, Render3D, superAA);
+        printf("[Netlink] Window size %dx%d (%s)\n", newW, newH, sizeStep > 0 ? "F12" : "F11");
+      }
+      f11_prev = f11_now;
+      f12_prev = f12_now;
     }
 
     // Refresh rate (frame limiting)
@@ -3665,6 +3956,15 @@ int main(int argc, char **argv)
       netlinkTestJoin = argv[i] + strlen(optJoin);
       continue;
     }
+#ifdef PONMI_DEV
+    if (i > 0 && strcmp(argv[i], "-ponmi") == 0)
+    {
+      s_ponmiMulti = true;
+      s_netlinkPassArgs.emplace_back(argv[i]);   // also after a NETLINK game, back in the lobby
+      printf("[PONMI_DEV] several clients on this PC allowed\n");
+      continue;
+    }
+#endif
     if (i > 0 && strncmp(argv[i], "-ini=", 5) == 0)
       s_netlinkPassArgs.emplace_back(argv[i]);
     argvParse.push_back(argv[i]);
@@ -3689,7 +3989,12 @@ int main(int argc, char **argv)
     cmd_line.config.Set("NetlinkConnect", f[0] + ":" + std::to_string(StreamProto::SlotBasePort(slot) + StreamProto::PORT_VIDEO));
     cmd_line.config.Set("Streaming", std::string("0"));
     cmd_line.config.Set("AIPlayer", std::string("0"));
+    // 12/05: started from a folder that is also a host node (LOBBY = 01), the ini has the host role: NetlinkServe = 1 would
+    // switch our pads off, and the satellite port is the host's
+    cmd_line.config.Set("NetlinkServe", std::string("0"));
+    cmd_line.config.Set("NetlinkWatchPort", std::string("0"));
     NetlinkClientSetSession(slot, f.size() > 2 ? f[2] : std::string("tester"), f.size() > 3 ? f[3] : std::string());
+    SpikeoutSetNetlinkClientName(f.size() > 2 ? f[2] : std::string("tester"));
     printf("[Netlink] Test join: %s slot %d\n", f[0].c_str(), slot);
   }
 
@@ -3740,6 +4045,9 @@ int main(int argc, char **argv)
     // named mutex; servers started by the launcher with a ROM never get here, so they stay multi-instance.
     // Checked after the HideCMD relaunch (the first process exits there). (Distribution build: a player must not take
     // several slots.) (11/24 ini Admin = 1 lifted it; removed 11/26, owner.)
+#ifdef PONMI_DEV
+    if (!s_ponmiMulti)
+#endif
     {
       // 11/23: a client that has just closed (and started us again: back to the lobby) may still hold it for a
       // moment while it exits - look again for up to 3 s before saying another client runs
@@ -3799,10 +4107,24 @@ int main(int argc, char **argv)
         cmd_line.config.Set("SimulateNet", std::string("1"));
         cmd_line.config.Set("SatelliteClone", std::string("1"));
         cmd_line.config.Set("SatelliteNode", std::string("0"));
-        cmd_line.config.Set("NetlinkConnect", req.host + ":" + std::to_string(port));
+        // 12/05 (owner): WATCH = the satellite (09's picture and switching) on the host's spectator port, no slot taken
+        cmd_line.config.Set("NetlinkConnect", req.watch ? std::string() : req.host + ":" + std::to_string(port));
+        cmd_line.config.Set("SatelliteConnect", req.watch ? req.host + ":" + std::to_string(StreamProto::kWatchPort) : std::string());
+        if (req.watch)
+          cmd_line.config.Set("SatelliteInterval", std::string("30"));   // as 09
         cmd_line.config.Set("Streaming", std::string("0"));
         cmd_line.config.Set("AIPlayer", std::string("0"));
-        NetlinkClientSetSession(req.slot, req.name, req.password);   // the password stays in memory (not in the config / log)
+        // 12/05: started from a folder that is also a host node (LOBBY = 01), the ini has the host role: NetlinkServe = 1 would
+        // switch our pads off, and the satellite port is the host's
+        cmd_line.config.Set("NetlinkServe", std::string("0"));
+        cmd_line.config.Set("NetlinkWatchPort", std::string("0"));
+        if (req.watch)
+          NetlinkClientSetSpectator();
+        else
+        {
+          NetlinkClientSetSession(req.slot, req.name, req.password);   // the password stays in memory (not in the config / log)
+          SpikeoutSetNetlinkClientName(req.name);   // 12/05: our own name tag
+        }
         s_netlinkFromLobby = true;
         s_slotChosenTick = GetTickCount64();
         break;
@@ -4027,7 +4349,7 @@ int main(int argc, char **argv)
       std::vector<std::pair<std::string, std::string>> kv;
       std::string why;
       NetlinkClientSetWatch(satWatch);   // (the satellite may start before the links: it waits up to 10 minutes)
-      if (!NetlinkClientWaitSettings(nl.substr(0, colon), atoi(nl.c_str() + colon + 1), satWatch ? 600000 : s_netlinkFromLobby ? 30000 : 120000, kv, why))
+      if (!NetlinkClientWaitSettings(nl.substr(0, colon), atoi(nl.c_str() + colon + 1), satWatch && !s_netlinkFromLobby ? 600000 : satWatch ? 60000 : s_netlinkFromLobby ? 30000 : 120000, kv, why))
       {
         ErrorLog("Netlink: cannot join the host %s: %s", nl.c_str(), why.c_str());
         NetlinkClientStop();
@@ -4136,6 +4458,27 @@ int main(int argc, char **argv)
     }
   }
 #endif
+
+  // 12/05 (owner): an online room takes spectators - the node that serves them (NetlinkWatchPort) opens the port and may
+  // then be reached from the internet
+  {
+    const int watchPort = s_runtime_config["NetlinkWatchPort"].ValueAsDefault<int>(0);
+    if (watchPort > 0 && s_runtime_config["NetlinkWatchOnline"].ValueAsDefault<bool>(false) &&
+        s_runtime_config["StreamPassword"].ValueAsDefault<std::string>("").empty() &&
+        !s_runtime_config["SatelliteClone"].ValueAsDefault<bool>(false))
+    {
+      s_watchMapPort = watchPort;
+      s_watchMapThread = std::thread([watchPort]() {
+        if (!Ticket::Configured() || !Ticket::HostAllowed())
+          return;
+        std::string ip = FirebaseMatchingCpp::GetExternalIp();
+        if (ip.empty())
+          return;
+        NetlinkWatchSetPublic(ip);
+        UPnPHelper::MapTcp(watchPort, true);
+      });
+    }
+  }
 
   // Create Crosshair
   s_crosshair = new CCrosshair(s_runtime_config);
@@ -4292,10 +4635,16 @@ Exit:
   // Shutdown RemoteSlotManager (closes UPnP ports, stops the Firebase heartbeat)
   s_remoteSlotMgr.Shutdown();
 #endif
+  if (s_watchMapThread.joinable())        // 12/05: the spectator port
+  {
+    s_watchMapThread.join();
+    UPnPHelper::MapTcp(s_watchMapPort, false);
+  }
   delete Inputs;
   delete Outputs;
   delete s_crosshair;
-  SaveWindowPosToINI();   // 11/17: before the window is gone
+  if (!s_netlinkFromLobby)   // 12/05: a lobby join's window is placed in the middle; the folder's ini keeps the host node's place
+    SaveWindowPosToINI();   // 11/17: before the window is gone
   DestroyGLScreen();
   SDL_Quit();
 

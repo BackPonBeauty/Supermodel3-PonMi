@@ -27,6 +27,13 @@
 #include "Stream/Satellite.h"
 #include "Stream/Protocol.h"
 #include "Netlink.h"
+#include <mutex>
+struct SpkSegName1 { bool ok, bot; char name[128]; };   // 12/05: the name tags (Model3.cpp reads these under g_spkSegNamesMx)
+struct SpkSegNames { unsigned seq; SpkSegName1 n[8]; };
+extern std::mutex g_spkSegNamesMx;
+extern SpkSegNames g_spkSegNames;
+static void SpkSegName(const char *seg, size_t size, int node, SpkSegNames &out);
+static void SpkSegNamesPublish(const SpkSegNames &s);
 
  // these make 16-bit read/writes much neater
 #define RAM16 *(uint16_t*)&RAM
@@ -735,6 +742,17 @@ void CSimNetBoard::RunFrame(void)
 			if (m_spikeofe)
 				NetStateRead(recv_data);
 		}
+		if (m_spikeofe && !m_clone && m_state == State::ready)
+		{
+			// 12/05: every node's name from its segment (slot 0 = ours; slot j = node ((k - 1 - j) mod N) + 1)
+			SpkSegNames sn = {};
+			sn.seq = g_spkSegNames.seq;
+			const int N = m_numMachines, k = m_machineIndex + 1;
+			SpkSegName((const char *)CommRAM + 0x100, m_segmentSize, k, sn);
+			for (int j = 1; j < N; j++)
+				SpkSegName((const char *)CommRAM + 0x100 + j * m_segmentSize, m_segmentSize, ((k - 1 - j) % N + N) % N + 1, sn);
+			SpkSegNamesPublish(sn);
+		}
 		if ((m_netlinkServe || m_netlinkWatchServe) && m_state == State::ready)
 			NetlinkHostFrame(CommRAM, m_numMachines, m_machineIndex + 1, m_segmentSize);
 		if (m_spikeofe && !m_clone && m_state == State::ready)
@@ -1027,13 +1045,13 @@ void CSimNetBoard::CloneChoose(const std::vector<std::vector<char>>& segs, const
 		auto shown = [&](int m) { return m >= 1 && m <= n && playing(m) && g_satClone.group[m] == g_satClone.group[cur] && alive(m) && g_satClone.robOn[m]; };
 		static bool wasLoading = false;
 		int v = g_satClone.view >= 1 && g_satClone.view <= n ? g_satClone.view : cur, nv = 0;
-		if (g_satClone.loadingNow && !wasLoading)
+		if (g_satClone.loadingNow && !wasLoading && !(g_satClone.manualHold && shown(v)))   // 12/05: a picked player stays
 		{
 			for (int m = 1; m <= n && !nv; m++)
 				if (playing(m) && g_satClone.group[m] == g_satClone.group[cur] && alive(m)) nv = m;
 			if (nv && slog) { fprintf(slog, "f=%u LOADING view %d -> %d (lowest)\n", frame, v, nv); fflush(slog); }
 		}
-		else if (!g_satClone.loadingNow && (!shown(v) || (m_cloneInterval > 0 && ++m_cloneTimer >= m_cloneInterval)))
+		else if (!g_satClone.loadingNow && (!shown(v) || (m_cloneInterval > 0 && !g_satClone.manualHold && ++m_cloneTimer >= m_cloneInterval)))
 		{
 			for (int d = 1; d <= n && !nv; d++)
 			{
@@ -1088,6 +1106,73 @@ bool CSimNetBoard::CloneWait(SatLinkEvent& e)
 // received them: its slot j holds node ((k - 1 - j) mod N) + 1, slot N being its own. We also take the
 // next frame (the clone runs behind the ring anyway): the input records in it are what the nodes play
 // the coming frame with.
+// 12/05 (owner: the name tags on the satellite too): a clone runs the followed node's game, so that node's own link record
+// lacks what its cabinet writes outside the game (the name +0x23C "NAM1" / +0x240, the bot mark +0x2FC). They are in the
+// node's segment as it sent it - but a segment (0x900+) holds more than one record (copies of others' too, 12/05: the owner's
+// name came up over a bot): every record with the "NAM1" magic is kept (comm RAM byte order: PPC byte b is seg[b ^ 2]) and
+// Model3.cpp takes the one that matches the clone's own record
+struct SpkCloneRec { uint8_t b[0x300]; };
+SpkCloneRec g_spkCloneRecs[4];
+volatile int g_spkCloneRecN = 0;
+volatile unsigned g_spkCloneOwnSeq = 0;
+static void SpkCloneOwnName(const std::vector<char> &seg)
+{
+	auto at = [&](size_t b) { return (uint8_t)seg[b ^ 2]; };
+	const size_t sz = seg.size() & ~(size_t)3;
+	int n = 0;
+	for (size_t o = 0x23C; o + 4 <= sz && n < 4; o += 4)
+	{
+		if (at(o) != 'N' || at(o + 1) != 'A' || at(o + 2) != 'M' || at(o + 3) != '1')
+			continue;
+		const size_t base = o - 0x23C;
+		if (base + 0x300 > sz)
+			break;
+		for (size_t i = 0; i < 0x300; i++)
+			g_spkCloneRecs[n].b[i] = at(base + i);
+		n++;
+	}
+	g_spkCloneRecN = n;
+	g_spkCloneOwnSeq++;
+}
+
+// 12/05 (owner: on a netlink client the bot P4 showed our own name): the name / bot mark of every node straight from the
+// segment that node sent this frame (its own record: the "NAM1" record at the segment's start, else the first one), by
+// node number - the game's received records are not used for them (one of them was our own record come round)
+SpkSegNames g_spkSegNames = {};
+static void SpkSegName(const char *seg, size_t size, int node, SpkSegNames &out)
+{
+	if (node < 1 || node > 8)
+		return;
+	auto at = [&](size_t b) { return (uint8_t)seg[b ^ 2]; };
+	const size_t sz = size & ~(size_t)3;
+	size_t found = (size_t)-1;
+	for (size_t o = 0x23C; o + 4 <= sz; o += 4)
+		if (at(o) == 'N' && at(o + 1) == 'A' && at(o + 2) == 'M' && at(o + 3) == '1' && o - 0x23C + 0x300 <= sz)
+		{
+			found = o - 0x23C;
+			break;
+		}
+	SpkSegName1 &e = out.n[node - 1];
+	memset(&e, 0, sizeof(e));
+	if (found == (size_t)-1)
+		return;
+	e.ok = true;
+	e.bot = (((uint32_t)at(found + 0x2FC) << 24) | ((uint32_t)at(found + 0x2FD) << 16) | ((uint32_t)at(found + 0x2FE) << 8) | at(found + 0x2FF)) == 0x424F5421u;
+	for (size_t i = 0; i < 127 && found + 0x240 + i < sz; i++)
+	{
+		char c = (char)at(found + 0x240 + i);
+		if (!c) break;
+		e.name[i] = c;
+	}
+}
+static void SpkSegNamesPublish(const SpkSegNames &s)
+{
+	std::lock_guard<std::mutex> lk(g_spkSegNamesMx);
+	g_spkSegNames = s;
+	g_spkSegNames.seq++;
+}
+std::mutex g_spkSegNamesMx;
+
 bool CSimNetBoard::CloneReady(void)
 {
 	const int n = m_numMachines;
@@ -1136,6 +1221,14 @@ bool CSimNetBoard::CloneReady(void)
 			memcpy(CommRAM + 0x100 + j * m_segmentSize, s.data(), len);
 		}
 		const auto& own = cur.segs[n - k];
+		SpkCloneOwnName(own);
+		{
+			SpkSegNames sn = {};
+			sn.seq = g_spkSegNames.seq;
+			for (int m = 1; m <= n; m++)
+				SpkSegName(cur.segs[n - m].data(), cur.segs[n - m].size(), m, sn);
+			SpkSegNamesPublish(sn);
+		}
 		if (own.size() >= 0x900)
 		{
 			for (int o = 0; o < 0x900; o += 4)
@@ -1165,6 +1258,14 @@ bool CSimNetBoard::CloneReady(void)
 	}
 
 	const auto& own = cur.segs[n - k];
+	SpkCloneOwnName(own);
+	{
+		SpkSegNames sn = {};
+		sn.seq = g_spkSegNames.seq;
+		for (int m = 1; m <= n; m++)
+			SpkSegName(cur.segs[n - m].data(), cur.segs[n - m].size(), m, sn);
+		SpkSegNamesPublish(sn);
+	}
 	if (own.size() >= 0x900)
 	{
 		for (int o = 0; o < 0x900; o += 4)

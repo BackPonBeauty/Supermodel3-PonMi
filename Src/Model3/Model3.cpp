@@ -232,6 +232,7 @@
 #include "Network/NetBoard.h"
 #include "Network/SimNetBoard.h"
 #include "Model3/Spikeout8Link.h"
+#include "Model3/Spikeout8Credit.h"
 #include "Stream/Satellite.h"
 #include "OSD/Audio.h"
 #include "OSD/Video.h"
@@ -280,6 +281,7 @@ bool g_skipTileDraw = false;
 // generated input replaces the human bits in ReadInputs(0x08); the net board shares it like any
 // player input, so no ROM change and no desync. Robs: 0x1A0000+slot*0x4000, pos floats at +0x380
 // (x) / +0x388 (z), active = flags(+0x00) bit0; players are slots 0-7, enemies 8+.
+extern int g_atkLog, g_atkHp[8];   // 12/03 AtkLog (defined at AtkLogUpdate)
 static bool g_spikeoutP1Invincible = false; // P1Invincible=1: keep player 1 invincible, to record waypoints (must be set on every cabinet)
 static float g_spikeoutJumpMul = 1.0f;       // 11/26 PlayerJumpMul=X (1.0-6.0): players jump X times as high (must be the same on every cabinet)
 static bool g_spikeoutSpikeJr = false;      // 11/23 SpikeJr=1: players who picked Spike play Spike Jr (character 4; must be set on every cabinet)
@@ -289,6 +291,38 @@ static bool g_spikeoutTimerStop = false;    // 11/17 TimerStop=1: hold the count
 static bool g_spikeoutAI = false;
 #include <atomic>
 extern std::atomic<bool> g_streamHumanJoined;   // Stream/SessionServer.cpp (P4): a streaming client has taken this slot (SV-11)
+extern std::atomic<uint64_t> g_streamHumanLeftMs;   // 12/05: when that player left (0 = still here)
+// 12/05 (owner): a STREAM / REMOTE / NETLINK slot with a bot (launcher BOT, AIPlayer = 1): the bot plays while nobody is
+// connected, a player who connects takes over (same character, from where it is), 3 s after the player left the bot plays
+// again. (P4: the bot stopped for good at the first player.)
+static bool SpkHumanHere()
+{
+	if (!g_streamHumanJoined.load()) return false;
+	const uint64_t left = g_streamHumanLeftMs.load();
+	if (!left) return true;
+	const uint64_t now = (uint64_t) std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+	if (now - left < 3000) return true;
+	g_streamHumanJoined.store(false);
+	printf("[Bot] The player left 3 s ago: the bot plays again\n");
+	return false;
+}
+// 12/05 (owner): our player's name for the name tags - in our own link record (+0x23C "NAM1", +0x240.. 128 bytes UTF-8;
+// the game never reads +0x230..+0x2FF), so every cabinet, the satellite and the netlink clients get it. Main.cpp sets it:
+// a stream / netlink player's Discord name while connected, a LOCAL cabinet's ini PlayerName (or "P<slot>").
+static std::mutex s_linkNameMx;
+static std::string s_linkName;
+static std::atomic<bool> s_linkNameClient{ false };   // 12/05: a netlink client (lobby NETLINK slot) writes its own name too
+void SpikeoutSetPlayerName(const std::string &name)
+{
+	std::lock_guard<std::mutex> lk(s_linkNameMx);
+	s_linkName = name.substr(0, 127);
+}
+void SpikeoutSetNetlinkClientName(const std::string &name)
+{
+	SpikeoutSetPlayerName(name);
+	s_linkNameClient = !name.empty();
+}
+static float g_nameTagHeight = 0.6f;   // ini NameTagHeight (12/05 owner: "a bit higher" 0.4 -> 0.6): the top of the head, this far above the Rob's position (y up; 12/05 measured: 0.4 = the hair); the tag goes a few pixels above it on the screen (Main.cpp)
 static int g_spikeoutAIChar = -1;   // AIChar (11/14): the character a bot picks on a new session's select screen - 0 Spike,
                                     // 1 White, 2 Linda, 3 Tenshin (or the names); -1 / empty = whatever the cursor is on
 static bool g_spikeoutAIRandSel = true;   // AIrandSel (11/17): 1 = a continue's select picks a character at random (LEFT 0-3
@@ -384,10 +418,7 @@ static bool SpikeoutA75BossOnly(const UINT8 *ram)
 	UINT32 arflg = (scen >= 0x10000 && scen < 0x700000) ? *(const UINT32 *) &ram[scen + 0x284] : 0;
 	return !(arflg & 0x10u);
 }
-// 11/24 (owner): in area 75's start room the bosses-only rule holds only until this bot has once been within 1 (xz) of a
-// live boss; from then on it targets small fry too, as everywhere. Cleared when the start room is left (Door#1 passed /
-// another area), so the next start begins bosses-only again. Set in the target pick (each cabinet runs one bot).
-static bool g_a75Near = false;
+// 12/03 (owner): "until within 1 of a boss, then small fry too" (11/24, g_a75Near) is gone - PYTHON first there, see SpkA75Skip.
 static bool g_spikeoutAITargetMarker = false;
 static bool g_spikeoutSenchoOnly = false;  // 11/30 (owner): ini SenchoOnly = 1 - the same script against KEISER in areas 81 / 82
 static bool g_spikeoutRyujiOnly = false;   // 11/29 (owner): ini RyujiOnly = 1 - the RYUJI script in areas 38 / 41 / 47 (same map 0x12); 0 = the usual AI
@@ -1488,8 +1519,10 @@ static bool SpikeoutAvoidWall(const UINT8 *ram, float px, float py, float pz, fl
 // or when a wall is switched on / off (doors opening); cells the bot got stuck in front of are added on top
 // (WallNavMarkBlocked) for the rest of the stage. The goal's own surroundings are always open, so a closed
 // door or a shutter that is the target doesn't wall itself off.
-#define WN_MAXW  640
-#define WN_CELL  0.4f
+// 12/03 (owner, t): cells 0.2 (was 0.4), and a cell is blocked when its middle is within WN_PAD of the wall itself (was a 3 x 3
+// square of 0.4 cells = 0.4-0.8 from it). Players get no nearer than about 0.45 to a wall (67,658 places, stage 4).
+#define WN_MAXW  1280
+#define WN_CELL  0.2f
 #define WN_PAD   0.45f
 static struct
 {
@@ -1628,10 +1661,7 @@ static bool WallNavBuild(const UINT8 *ram, float py)
 		g_wn.stage = stage;
 	}
 	memset(g_wn.blk, 0, (size_t) g_wn.w * g_wn.h);
-	// Rounded, not rounded up (11/11): ceil gave 2 cells at cs 0.4 = walls ~1.0 thicker on each side, so 2-wide
-	// passages were shut. 1 cell (+ the half cell of the drawing) is ~0.6, close to WN_PAD.
-	int pad = (int) floorf(WN_PAD / g_wn.cs + 0.5f);
-	if (pad < 1) pad = 1;
+	const float pr = WN_PAD > g_wn.cs * 0.75f ? WN_PAD : g_wn.cs * 0.75f;   // a huge stage has bigger cells: still no gaps in a wall
 	for (int i = 0; i < n; i++)
 	{
 		UINT32 wp = *(const UINT32 *) &ram[wt + i * 4] & 0x7FFFFF;
@@ -1641,20 +1671,32 @@ static bool WallNavBuild(const UINT8 *ram, float py)
 		if (!(ax == ax) || !(az == az) || !(bx == bx) || !(bz == bz)) continue;
 		float dx = bx - ax, dz = bz - az, len = sqrtf(dx * dx + dz * dz);
 		if (len > 500.0f) continue;
-		int steps = (int) ceilf(len / (g_wn.cs * 0.5f)) + 1;
-		for (int k = 0; k <= steps; k++)
+		const float l2 = dx * dx + dz * dz;
+		int cz0 = (int) floorf((fminf(az, bz) - pr - g_wn.oz) / g_wn.cs), cz1 = (int) floorf((fmaxf(az, bz) + pr - g_wn.oz) / g_wn.cs);
+		if (cz0 < 0) cz0 = 0;
+		if (cz1 >= g_wn.h) cz1 = g_wn.h - 1;
+		for (int cz = cz0; cz <= cz1; cz++)                          // row by row, only the part of the wall near that row
 		{
-			float t = (float) k / (float) steps;
-			int c = WnCell(ax + dx * t, az + dz * t);
-			if (c < 0) continue;
-			int cx = c % g_wn.w, cz = c / g_wn.w;
-			for (int oz = -pad; oz <= pad; oz++)
-				for (int ox = -pad; ox <= pad; ox++)
-				{
-					if (ox * ox + oz * oz > pad * pad + 1) continue;
-					int nx = cx + ox, nz = cz + oz;
-					if (nx >= 0 && nz >= 0 && nx < g_wn.w && nz < g_wn.h) g_wn.blk[nz * g_wn.w + nx] = 1;
-				}
+			const float qz = g_wn.oz + ((float) cz + 0.5f) * g_wn.cs;
+			float t0 = 0.0f, t1 = 1.0f;
+			if (fabsf(dz) > 1e-4f)
+			{
+				const float a = (qz - pr - az) / dz, b = (qz + pr - az) / dz;
+				t0 = fmaxf(0.0f, fminf(a, b)); t1 = fminf(1.0f, fmaxf(a, b));
+				if (t0 > t1) continue;
+			}
+			const float xa = ax + dx * t0, xb = ax + dx * t1;
+			int cx0 = (int) floorf((fminf(xa, xb) - pr - g_wn.ox) / g_wn.cs), cx1 = (int) floorf((fmaxf(xa, xb) + pr - g_wn.ox) / g_wn.cs);
+			if (cx0 < 0) cx0 = 0;
+			if (cx1 >= g_wn.w) cx1 = g_wn.w - 1;
+			for (int cx = cx0; cx <= cx1; cx++)
+			{
+				const float qx = g_wn.ox + ((float) cx + 0.5f) * g_wn.cs;
+				float t = l2 > 1e-6f ? ((qx - ax) * dx + (qz - az) * dz) / l2 : 0.0f;
+				t = t < 0.0f ? 0.0f : (t > 1.0f ? 1.0f : t);
+				const float ox = ax + dx * t - qx, oz = az + dz * t - qz;
+				if (ox * ox + oz * oz < pr * pr) g_wn.blk[cz * g_wn.w + cx] = 1;
+			}
 		}
 	}
 	g_wn.ok = true; g_wn.wallHash = hsh; g_wn.floorY = py; g_wn.goal = -1;
@@ -1692,8 +1734,9 @@ static bool SpikeoutWallNav(const UINT8 *ram, float px, float py, float pz, floa
 	// 12/02 (owner, Ⓩ): reused 15 frames (was 10), and also when the last search went through every cell it could reach
 	// without meeting us (no path: was searched again every frame - heavy in area 3)
 	static bool wnFull = false;
+	const int near8 = (int) (0.8f / g_wn.cs + 0.5f);   // the goal moved at most 0.8 (2 cells of 0.4, as before)
 	bool reuse = g_wn.goal >= 0 && g_ppcTraceFrame - g_wn.goalF < 15 &&
-	             abs(g_wn.goal % g_wn.w - gC % g_wn.w) <= 2 && abs(g_wn.goal / g_wn.w - gC / g_wn.w) <= 2 && (g_wn.dist[sC] != 0xFFFF || wnFull);
+	             abs(g_wn.goal % g_wn.w - gC % g_wn.w) <= near8 && abs(g_wn.goal / g_wn.w - gC / g_wn.w) <= near8 && (g_wn.dist[sC] != 0xFFFF || wnFull);
 	if (!reuse)
 	{
 		int N = g_wn.w * g_wn.h;
@@ -1755,8 +1798,13 @@ static void WallNavMarkBlocked(float px, float pz, float tx, float tz)
 	int c0 = WnCell(px, pz);
 	for (float step = 0.5f; step <= 1.0f; step += 0.25f)
 	{
-		int c = WnCell(px + dx * step, pz + dz * step);
-		if (c >= 0 && c != c0) { g_wn.learn[c] = g_ppcTraceFrame + 600; g_wn.goal = -1; }   // 10s (bots bump into each other too), like FloorNav
+		const float mx = px + dx * step, mz = pz + dz * step, hc = 0.2f;   // 0.4 x 0.4 each (one cell before the 0.2 cells)
+		for (float oz = -hc + g_wn.cs * 0.5f; oz < hc; oz += g_wn.cs)
+			for (float ox = -hc + g_wn.cs * 0.5f; ox < hc; ox += g_wn.cs)
+			{
+				int c = WnCell(mx + ox, mz + oz);
+				if (c >= 0 && c != c0) { g_wn.learn[c] = g_ppcTraceFrame + 600; g_wn.goal = -1; }   // 10s (bots bump into each other too), like FloorNav
+			}
 	}
 }
 // ---------------------------------------------------------------------------------------------------------------
@@ -2133,6 +2181,37 @@ static int SpkFnReach(const UINT8 *ram, float px, float py, float pz, float gx, 
 	cache.push_back({ s, g, g_ppcTraceFrame, ok });
 	return ok ? 1 : 0;
 }
+// 12/03 (owner, s): every floor node a bot at (px, feet, pz) can walk to (the moves of SpkFnReach, 20000 cells at most), for
+// picking a spot among them. Goes through the whole reachable floor: only for one-off picks (the stuck avoidance).
+static void SpkFnReachAll(const UINT8 *ram, float px, float py, float pz, std::vector<int> &out)
+{
+	out.clear();
+	if (!FloorNavBuild(ram)) return;
+	const int s = FnNodeAt(px, pz, py - FN_BODY, false);
+	if (s < 0) return;
+	std::vector<UINT8> seen(g_fn.y.size(), 0);
+	static const int ddx[8] = { 1, -1, 0, 0, 1, 1, -1, -1 }, ddz[8] = { 0, 0, 1, -1, 1, -1, 1, -1 };
+	const int sc = g_fn.ncell[s];
+	out.push_back(s); seen[s] = 1;
+	size_t h = 0;
+	for (; h < out.size() && h < 20000; h++)
+	{
+		const int u = out[h], cu = g_fn.ncell[u], ux = cu % g_fn.nx, uz = cu / g_fn.nx;
+		for (int k = 0; k < 8; k++)
+		{
+			const int vx = ux + ddx[k], vz = uz + ddz[k];
+			if (vx < 0 || vz < 0 || vx >= g_fn.nx || vz >= g_fn.nz) continue;
+			const int cv = vz * g_fn.nx + vx;
+			for (int j = 0; j < g_fn.cnt[cv]; j++)
+			{
+				const int v = g_fn.first[cv] + j; int how = 0;
+				if (seen[v] || !FnMove(ram, u, v, &how, cu != sc)) continue;
+				seen[v] = 1; out.push_back(v);
+			}
+		}
+	}
+	g_aipFnSearch++; g_aipFnPops += (unsigned) h;
+}
 // Floor node feet at (x, feet, z) stand on (the highest floor at most 0.4 above the feet), -1 = no floor data.
 static int SpikeoutFloorUnder(const UINT8 *ram, float x, float z, float feet)
 {
@@ -2378,8 +2457,12 @@ static void SpikeoutSessionTick(const UINT8 *ram)
 // 12/02 (owner): boss lure. The boss handler that got its boss to the lure point writes (boss slot + 1) into its own link
 // record +0x2D8 (sent to every cabinet; the game never reads +0x230..+0x2FF), so the others know that boss is taken.
 static UINT32 g_lureMark = 0;
-static const int kLowHp = 100;   // 12/02 (owner, 11th): the low-HP line of the bot rules (was 150)
+static const bool kLowHpLogic = false;   // 12/03 (owner): the rules for our own low HP are stopped (true = back: 100 and 150)
+static const int kLowHp150 = kLowHpLogic ? 150 : 0;
+static const int kAllyLowHp = 100;       // an ally's low HP (helping it): not part of that
+static const int kLowHp = kLowHpLogic ? 100 : 0;   // 12/02 (owner, 11th): the low-HP line of the bot rules (was 150)
 static int g_lowTeam = -1;
+static bool g_selfInv = false;   // 12/02 (owner, a/c): getting up, or invincible after it (more than 20 frames left)
 static bool g_veryLow = false;   // 12/02 (owner, 12th): HP 50 or less and not everyone low - no fighting, only getting away
 static bool g_helpLow = false;
 static bool g_aiToAlly = false;   // 12/02 (owner, 29th): this frame, walking to the healthiest ally (a75 182)
@@ -2389,9 +2472,33 @@ static bool g_lowGather = false; static float g_lowGX = 0.0f, g_lowGZ = 0.0f;   
 static void SpikeoutP1StateTick(UINT8 *ram)   // every frame: mark (bot) or unmark (human) our own link record
 {
 	if (g_spikeofe8task && !g_satClone.on) *(UINT32 *) &ram[0x140100 + 0x2D8] = g_lureMark;
+	// 12/05 (owner: the name over our own player was missing, joined from the lobby): a netlink client runs the slot's
+	// game as a clone and skipped the name - it writes its Discord name into the slot's own record too (the host writes
+	// the same name there from the session, so both stay alike)
+	if (g_spikeofe8task && g_satClone.on && s_linkNameClient)
+	{
+		std::string nm;
+		{
+			std::lock_guard<std::mutex> lk(s_linkNameMx);
+			nm = s_linkName;
+		}
+		*(UINT32 *) &ram[0x140100 + 0x23C] = 0x4E414D31u;   // "NAM1"
+		for (unsigned i = 0; i < 128; i++)
+			ram[(0x140100 + 0x240 + i) ^ 3] = i < nm.size() ? (UINT8) nm[i] : 0;
+	}
 	if (!g_spikeofe8task || g_satClone.on) return;   // 11/20: the satellite clone keeps the followed node's mark
-	bool bot = g_spikeoutAI && !g_streamHumanJoined.load();   // a streaming client that took this slot is a human
+	bool bot = g_spikeoutAI && !SpkHumanHere();   // a streaming client that took this slot is a human
 	*(UINT32 *) &ram[0x140100 + 0x2FC] = bot ? SPIKEOUT_BOT_MARK : 0;
+	// 12/05: our player's name (a bot: none - the others show "<character>_BOT")
+	std::string nm;
+	if (!bot)
+	{
+		std::lock_guard<std::mutex> lk(s_linkNameMx);
+		nm = s_linkName;
+	}
+	*(UINT32 *) &ram[0x140100 + 0x23C] = 0x4E414D31u;   // "NAM1"
+	for (unsigned i = 0; i < 128; i++)
+		ram[(0x140100 + 0x240 + i) ^ 3] = i < nm.size() ? (UINT8) nm[i] : 0;
 }
 static bool SpikeoutP1Started(const UINT8 *ram)   // a human on another linked cabinet has started
 {
@@ -2608,6 +2715,13 @@ static std::vector<SpikeoutWpKick> g_r44(s_r44Fixed, s_r44Fixed + sizeof(s_r44Fi
 static std::vector<bool> g_wpkDone;
 static UINT32 g_wpkChkF = ~0u; static unsigned g_wpkArea = ~0u;
 static std::vector<char> g_wpkRaw;
+// 12/05 (owner): the area 27 keep-out circle (s_koPts: -40.739, -36.874, radius 3) - a recorded spot inside it is no jump-kick spot
+// (its own line is in waypoints.txt; the bots would run at it for ever).
+static bool SpkWpkKeepOut(const SpikeoutWpKick &w)
+{
+	const float dx = w.x + 40.739f, dz = w.z + 36.874f;
+	return w.area == 27 && dx * dx + dz * dz < 9.0f;
+}
 static void SpikeoutWpKickLoad()
 {
 	if (g_wpkChkF != ~0u && g_ppcTraceFrame - g_wpkChkF < 60) return;
@@ -2637,10 +2751,32 @@ static void SpikeoutWpKickLoad()
 
 // 11/26 (owner): area 40 marathon mode - see the target search in SpikeoutAIInputBits.
 static bool g_marOn = false; static float g_marX = 0.0f, g_marZ = 0.0f;
+// 12/03 (owner, test - to work on the evading): the only attack is B-B (combo 8); landed or not, then Shift + the lever away from
+// the target until 1.8 away. 2nd: and throws - the back grab, walking into a dizzy boss (no C charge), the usual hold handling.
+// No other combo, dash attack, special, charge, juggle, throw of a thing, Linda's front-hold sequence. false = the usual attacks.
+// 3rd (owner, 12/03): in to 1.2, then B-B. 4th (owner, "B-B with the lever at the target first"): the lever stays at the target, no
+// Shift, all the way in and through the B-B (near enough that grabs it by itself); no waiting for a grab, no ending the dash first.
+// After the B-B: an enemy after us within 3 - back to 1.8; nobody after us - on at the target. An attack (ATK) of one after us:
+// out of it as before (cntMode 2).
+// 5th (owner: "no ATK on it, a boss too - B-B"; "it goes round behind it instead"): evading / going round only from an attack that is out
+// (ATK; small fry: between the hits of its combo too), not from one that is only in the input queue, not from another enemy merely
+// being near, and no going round to a target's back for the grab.
+// 12/03 (owner, later: "merge this evade into the logic from before"): the test is over - the usual attacks are back (false);
+static const bool kTestBB = false;
+// and the evade of the test stays in place of the older ones: those wait, hold outside or judge (cntMode 1-4, 6, the boss back-off 162, the
+// boss dash 140 / 141, the crowd evade 127) - see SpkFleeOnly.
+static const bool kNewEv = true;
+static const bool kMarathon = true;    // 12/03 (owner): off for a while; 12/05 (owner): back, in every area (false = off)
+// 12/05 (owner): an enemy within 1 of us on the marathon: attack it (the usual attacks), the marathon goes on. The slot being attacked
+// (-1 none); meanwhile g_marOn is off for the rest of the AI and is put back at the start of the next frame.
+static int g_marHit = -1;
+static int g_aiCbPat = -1;             // the combo that is running (-1 none)
+static int g_stkPh = 0;                // 12/03 (owner): stuck avoidance - 0 off, 1 going to the spot 10 away, 2 waiting there (uses g_marOn / X / Z)
 // 11/29 (owner, area 38 anew): g_a38Mv 0 off, 1 dash to (g_a38X, g_a38Z), 4 walk there, 6 lever neutral + g_a38Btn
 static int g_a38Mv = 0; static float g_a38X = 0.0f, g_a38Z = 0.0f; static UINT8 g_a38Btn = 0;
 // 7 = the lever toward (g_a38X, g_a38Z) + g_a38Btn (the throw); g_a38NoHit: fighting RYUJI but a small fry is close - no B / C
 static bool g_a38NoHit = false;
+static bool g_a38On = false;   // 12/05: the script runs this frame (RYUJI / KEISER is out)
 static int g_aiLogA75 = 0;   // for ai.txt: 0 none, 2..5 start-room Door#2..5, 9 going to the area's exit (ROM table), 10 at it
 static int g_aiLogEhp = -1;
 static UINT32 g_aiLogArflg = 0;   // for ai.txt: area flags (0x60 = gate open)   // for ai.txt: enemy slot assigned to this bot (-1 = none: shares its nearest)
@@ -2845,6 +2981,951 @@ static inline bool SpkEnemyLive(const UINT8 *ram, UINT32 er)
 	if ((short) *(const UINT16 *) &ram[(er + 0x3F02) ^ 2] > 0) return true;
 	return (*(const UINT32 *) &ram[er + 0x44] & 0x00428000u) != 0x00428000u;
 }
+// 12/03 (owner): enemies with a flamethrower, per slot (SpkFlameTick, once a frame): 0 nothing; 1 it presses B / C (or is about
+// to) - we keep out of / step out of its area with Shift; 2 it attacks (ATK), or it pressed B / C while we were in its area and
+// Shift would not get us out in time - not a target, and out of the area at a dash.
+// g_flBack: its ATK is up and we are behind it (120+ degrees off its front, until under 110) - the only place to attack it from
+// meanwhile (it can not turn), so it stays a target and we may go near.
+static UINT8 g_flSt[20] = { 0 }; static bool g_flBack[20] = { false };
+// 12/03 (owner): after the flame it can not move for a while - the flame motion plays on 74 frames with ATK off (logs: 74 / 60+,
+// nothing between 2679 and 2680 when it fires on). g_flPun: frames of that left (0 none), g_flOffF: when ATK went off. Near enough
+// to get there in time: our target, dash at it and hit it (or the grab, walking into it).
+static int g_flPun[20] = { 0 }; static UINT32 g_flOffF[20] = { 0 };
+static bool SpkFlamePunish(const UINT8 *ram, UINT32 rob, int sl);
+static inline bool SpkFlameOn(const UINT8 *ram, UINT32 er) { (void) ram; const UINT32 e = (er - 0x1A0000) / 0x4000; return e < 20 && g_flSt[e] == 2 && !g_flBack[e]; }
+// 12/03 (owner): area 75's start room (until its Door#1 is passed) - PYTHON (names 88 / 1766) is there from the start and goes
+// first: while it lives nothing else is a target. PYTHON dead: only bosses while one lives; none: everyone, as in other areas.
+// 12/03 (owner, later): no boss first in area 75 any more - this and the stage 7 rule are off there (true = both back).
+static const bool kA75BossFirst = false;
+static bool SpkA75Skip(const UINT8 *ram, unsigned estart, int sl)
+{
+	if (!kA75BossFirst || !SpikeoutA75BossOnly(ram)) return false;
+	bool boss = false; int py = -1;
+	for (unsigned e = estart; e < 20; e++)
+	{
+		const UINT32 er = 0x1A0000 + e * 0x4000;
+		if (!SpkEnemyLive(ram, er) || SpkFlameOn(ram, er)) continue;   // PYTHON firing: the others are targets meanwhile
+		const UINT16 nm = *(const UINT16 *) &ram[(er + 0x15C) ^ 2];
+		if (nm == 88 || nm == 1766) { if (py < 0) py = (int) e; }
+		if (ram[(er + 0x73) ^ 3] >= 4) boss = true;
+	}
+	if (py >= 0) return sl != py;
+	return boss && ram[(0x1A0000 + (unsigned) sl * 0x4000 + 0x73) ^ 3] < 4;
+}
+// 12/03 (owner): foreseeing an enemy's attack. Its AI (0x65380) writes the whole input of a move at once: the buttons of each
+// step +0x227C.. (as a player's pad: B 01, C 02, S 04, J 08, lever in the high half; FF ends), the frames left of each step
+// +0x228C.., the step now +0x227A (FF done); 0x65408 feeds one step a frame to +0x2000. True: a B or C is being pressed now or
+// within kForesee frames and the enemy can act (not down / lying / getting up / reeling / dizzy, not in a hold). Logs of 7
+// runs: 74% of these became an attack (ATK); ordinary moves show ATK 1 frame later, charges / rushes 17-50 frames later.
+static const unsigned kForesee = 20;
+static bool SpkEnemyAtkSoon(const UINT8 *ram, UINT32 er)
+{
+	if (*(const UINT32 *) &ram[er + 0x44] & 0x0003C800u) return false;
+	if (*(const UINT32 *) &ram[er + 0x48] & 0x00300000u) return false;
+	if (ram[(er + 0x2000) ^ 3] & 0x03) return true;
+	unsigned wait = 0;
+	for (unsigned k = ram[(er + 0x227A) ^ 3]; k < 16; k++)
+	{
+		const UINT8 v = ram[(er + 0x227C + k) ^ 3];
+		if (v == 0xFF || wait > kForesee) return false;
+		if (v & 0x03) return true;
+		wait += ram[(er + 0x228C + k) ^ 3];
+	}
+	return false;
+}
+// 12/03 (owner, wait / step back / hit after it): measured from 13,774 enemy attacks (enemy_reach.html; all the stages to MIKHAIL 12/03). By the attack's motion
+// (Rob +0x3C while ATK): reach x 100 = how far from where the enemy stood when it began it still hits (95% of its hits; 0 not
+// known), rec = frames from its last hitting frame (ATK off) until it can act again (0 not known).
+struct SpkAtkInfo { UINT16 m, reach, rec; };
+static const SpkAtkInfo s_atkTab[] = {
+	{ 221, 0, 39 }, { 308, 177, 40 }, { 329, 135, 26 }, { 334, 191, 40 }, { 335, 147, 26 }, { 475, 261, 50 }, { 487, 209, 30 }, { 488, 172, 28 },
+	{ 490, 0, 0 }, { 492, 209, 0 }, { 493, 169, 36 }, { 506, 242, 43 }, { 507, 243, 61 }, { 509, 265, 46 }, { 594, 172, 26 }, { 614, 0, 46 },
+	{ 622, 189, 61 }, { 623, 0, 42 }, { 624, 0, 25 }, { 625, 0, 21 }, { 626, 0, 21 }, { 694, 321, 46 }, { 695, 302, 43 }, { 696, 215, 48 },
+	{ 745, 122, 40 }, { 824, 591, 46 }, { 826, 451, 38 }, { 1077, 246, 30 }, { 1078, 178, 33 }, { 1079, 171, 34 }, { 1085, 203, 35 }, { 1089, 219, 30 },
+	{ 1090, 170, 38 }, { 1112, 0, 30 }, { 1113, 0, 38 }, { 1145, 222, 40 }, { 1146, 243, 40 }, { 1156, 216, 50 }, { 1157, 129, 51 }, { 1179, 224, 43 },
+	{ 1181, 166, 34 }, { 1182, 181, 44 }, { 1183, 175, 34 }, { 1184, 168, 36 }, { 1205, 0, 20 }, { 1206, 209, 19 }, { 1207, 0, 19 }, { 1212, 177, 39 },
+	{ 1217, 128, 22 }, { 1219, 207, 40 }, { 1257, 210, 40 }, { 1258, 193, 32 }, { 1263, 231, 41 }, { 1264, 213, 33 }, { 1281, 183, 20 }, { 1282, 207, 30 },
+	{ 1285, 0, 33 }, { 1286, 0, 47 }, { 1298, 161, 33 }, { 1299, 132, 0 }, { 1300, 120, 39 }, { 1326, 219, 43 }, { 1327, 260, 48 }, { 1328, 169, 0 },
+	{ 1331, 0, 31 }, { 1333, 171, 47 }, { 1355, 173, 32 }, { 1357, 208, 34 }, { 1361, 235, 40 }, { 1362, 0, 34 }, { 1372, 157, 28 }, { 1373, 213, 0 },
+	{ 1384, 0, 66 }, { 1390, 179, 26 }, { 1391, 165, 26 }, { 1401, 221, 31 }, { 1405, 187, 38 }, { 1406, 0, 33 }, { 1407, 0, 32 }, { 1426, 204, 39 },
+	{ 1448, 0, 0 }, { 1450, 206, 0 }, { 1451, 162, 41 }, { 1452, 236, 42 }, { 1453, 193, 28 }, { 1458, 0, 34 }, { 1459, 243, 54 }, { 1460, 184, 35 },
+	{ 1461, 230, 42 }, { 1462, 182, 35 }, { 1514, 228, 25 }, { 1515, 186, 0 }, { 1516, 153, 0 }, { 1517, 147, 0 }, { 1518, 156, 0 }, { 1519, 226, 38 },
+	{ 1538, 0, 37 }, { 1539, 114, 0 }, { 1540, 153, 36 }, { 1541, 0, 41 }, { 1542, 195, 32 }, { 1543, 178, 40 }, { 1544, 121, 28 }, { 1545, 243, 40 },
+	{ 1548, 153, 52 }, { 1668, 145, 40 }, { 1703, 235, 47 }, { 1709, 273, 47 }, { 1754, 171, 30 }, { 1755, 166, 35 }, { 1757, 227, 35 }, { 1781, 154, 15 },
+	{ 1782, 130, 23 }, { 1788, 166, 0 }, { 1789, 166, 44 }, { 1814, 113, 42 }, { 1818, 239, 49 }, { 1853, 240, 30 }, { 1854, 95, 32 }, { 1879, 291, 43 },
+	{ 1935, 197, 47 }, { 1983, 303, 22 }, { 1984, 262, 22 }, { 1985, 261, 22 }, { 2121, 177, 33 }, { 2143, 585, 47 }, { 2144, 465, 36 }, { 2145, 484, 36 },
+	{ 2154, 467, 49 }, { 2155, 451, 49 }, { 2156, 575, 38 }, { 2171, 0, 0 }, { 2189, 159, 40 }, { 2190, 206, 46 }, { 2196, 209, 40 }, { 2211, 240, 35 },
+	{ 2212, 149, 41 }, { 2213, 202, 0 }, { 2214, 162, 30 }, { 2215, 0, 34 }, { 2227, 239, 0 }, { 2228, 240, 37 }, { 2230, 178, 21 }, { 2233, 167, 35 },
+	{ 2234, 169, 37 }, { 2235, 0, 44 }, { 2236, 149, 21 }, { 2249, 236, 43 }, { 2253, 112, 0 }, { 2411, 325, 35 }, { 2462, 194, 0 }, { 2463, 185, 37 },
+	{ 2464, 201, 35 }, { 2465, 195, 0 }, { 2466, 139, 0 }, { 2524, 0, 0 }, { 2527, 0, 0 }, { 2528, 232, 30 }, { 2530, 116, 0 }, { 2531, 84, 35 },
+	{ 2549, 341, 0 }, { 2553, 378, 39 }, { 2554, 214, 42 }, { 2555, 288, 0 }, { 2566, 0, 0 }, { 2567, 0, 0 }, { 2568, 123, 33 }, { 2572, 168, 31 },
+	{ 2582, 201, 0 }, { 2650, 201, 34 }, { 2652, 167, 47 }, { 2663, 195, 0 }, { 2680, 422, 0 }, { 2683, 0, 0 }, { 2684, 0, 0 }, { 2720, 220, 30 },
+	{ 2721, 175, 28 }, { 2723, 174, 0 }, { 2724, 166, 30 }, { 2733, 179, 26 }, { 2749, 177, 30 }, { 2750, 164, 36 }, { 2753, 90, 30 }, { 2754, 261, 35 },
+	{ 2760, 186, 0 }, { 2761, 198, 29 }, { 2769, 0, 66 }, { 2772, 312, 32 }, { 2777, 220, 24 }, { 2791, 0, 0 }, { 2792, 0, 0 }, { 2793, 0, 26 },
+	{ 2796, 240, 29 }, { 2797, 179, 31 }, { 2807, 173, 45 }, { 2826, 183, 37 }, { 2876, 0, 36 }, { 2981, 121, 30 }, { 2982, 0, 0 }, { 2984, 0, 0 },
+	{ 2988, 0, 36 }, { 3024, 157, 0 }, { 3025, 0, 30 }, { 3034, 0, 32 }, { 3035, 159, 0 }, { 3053, 182, 0 }, { 3065, 294, 46 }, { 3080, 0, 0 },
+	{ 3084, 188, 34 }, { 3085, 165, 37 }, { 3086, 221, 34 }, { 3094, 193, 0 }, { 3097, 0, 0 }, { 3098, 251, 42 }, { 3100, 278, 38 }, { 3101, 256, 44 },
+	{ 3107, 141, 30 }, { 3111, 271, 54 }, { 3161, 163, 0 }, { 3162, 229, 40 }, { 3163, 0, 36 }, { 3168, 0, 11 }, { 3170, 0, 0 }, { 3171, 0, 0 },
+	{ 3329, 124, 46 }, { 3345, 370, 44 }, { 3356, 0, 40 }, { 3362, 324, 30 }, { 3366, 190, 32 }, { 3377, 80, 24 }, { 3378, 0, 40 }, { 3387, 170, 23 },
+	{ 3388, 94, 1 },
+};
+static const float kCntReachDef = 2.1f; static const unsigned kCntRecDef = 35;   // not known: 75% / the middle of all the attacks
+static void SpkAtkLookup(int m, float &reach, unsigned &rec)
+{
+	reach = kCntReachDef; rec = kCntRecDef;
+	for (const SpkAtkInfo &a : s_atkTab)
+		if ((int) a.m == m) { if (a.reach) reach = (float) a.reach * 0.01f; if (a.rec >= 10) rec = a.rec; return; }
+}
+// each enemy's attack: where it stood when this attack motion began, the motion, and the frame its ATK went off
+struct SpkAtkTrack { bool on; int m; float x, z; UINT32 offF; int chain; UINT32 endF; int left; UINT32 planF; UINT8 st; UINT8 q[16]; };   // left: attacks still to come of the input it wrote   // chain: which attack in a row this is, endF: ATK off (0: cut short)
+static SpkAtkTrack g_atkTrk[20]; static UINT32 g_atkTrkF = 0;
+static UINT32 g_cntPunUntil = 0;   // going in / hitting after its attack: the boss back-off (162) waits
+static const unsigned kFryGap = 15;
+// 12/03 (owner: "foresee the input, not the ATK flag, and evade by that"): an enemy decides once and writes the whole input of it
+// (01 00 01 00 01 00 02 = B-B-B-C). The number of presses is the number of attacks to come; it is kept after the input has run
+// out and goes down with each attack that starts. Over: all done, hit / down, or none of them for kPlanGap frames.
+// 5437 hits in the logs: 92% foreseen 10 or more frames before, half of them 18 or more (ATK alone 88% / 42%).
+static const unsigned kPlanGap = 20;
+static void SpkAtkPlan(const UINT8 *ram, UINT32 er, SpkAtkTrack &t, bool atkStart)
+{
+	UINT8 q[16]; for (unsigned i = 0; i < 16; i++) q[i] = ram[(er + 0x227C + i) ^ 3];
+	const UINT8 st = ram[(er + 0x227A) ^ 3];
+	if (st < 16 && (t.st > 16 || st < t.st || memcmp(q, t.q, 16) != 0))          // a new input
+	{
+		int n = 0; UINT8 pv = 0;
+		for (unsigned i = 0; i < 16 && q[i] != 0xFF; i++) { if ((q[i] & 3) && !(pv & 3) && (i + 1 >= st || st <= 1)) n++; pv = q[i]; }
+		if (n) { t.left = t.on && t.left > n ? t.left : n; t.planF = g_ppcTraceFrame; }
+	}
+	t.st = st; memcpy(t.q, q, 16);
+	if (atkStart && t.left > 0) t.left--;
+	const UINT32 k = *(const UINT32 *) &ram[er + 0x44];
+	if (k & 0x00800000u) t.planF = g_ppcTraceFrame;
+	if ((k & 0x0003C800u) || (!(k & 0x00800000u) && t.left && g_ppcTraceFrame - t.planF > kPlanGap)) t.left = 0;
+}
+static void SpkAtkTrackTick(const UINT8 *ram, unsigned estart)
+{
+	if (g_atkTrkF == g_ppcTraceFrame) return;
+	const bool gap = g_atkTrkF + 1 != g_ppcTraceFrame;
+	g_atkTrkF = g_ppcTraceFrame;
+	for (unsigned e = 0; e < 20; e++)
+	{
+		SpkAtkTrack &t = g_atkTrk[e]; const UINT32 er = 0x1A0000 + e * 0x4000;
+		if (gap || e < estart || !SpkEnemyLive(ram, er)) { t.left = 0; t.st = 0xFF; t.on = false; t.offF = 0; t.m = 0; t.chain = 0; t.endF = 0; if (e < estart || !SpkEnemyLive(ram, er)) continue; }
+		const UINT32 k = *(const UINT32 *) &ram[er + 0x44]; const int m = (int) (short) *(const UINT16 *) &ram[(er + 0x3C) ^ 2];
+		SpkAtkPlan(ram, er, t, (k & 0x00800000u) && (!t.on || t.m != m));
+		if (k & 0x00800000u)
+		{
+			if (!t.on) t.chain = t.endF && g_ppcTraceFrame - t.endF <= kFryGap ? t.chain + 1 : 1;
+			else if (t.m != m) t.chain++;
+			if (!t.on || t.m != m) { t.m = m; t.x = *(const float *) &ram[er + 0x380]; t.z = *(const float *) &ram[er + 0x388]; }
+			t.on = true; t.offF = 0;
+		}
+		else
+		{
+			if (t.on) t.offF = t.endF = g_ppcTraceFrame;
+			if (k & 0x0003C800u) { t.endF = 0; t.chain = 0; }   // hit / down: the combo is over
+			t.on = false;
+			if (k & 0x0043C800u) t.offF = 0;   // it can act again (kamae), or was hit / is down
+		}
+	}
+}
+// 12/03 (owner): small fry (class under 4) may have a 3-hit combo - for 15 frames after their 1st and 2nd attack they count as still
+// attacking (logs: the next one of a combo comes 0-14 frames after ATK goes off, the presses are not in the input queue by
+// then); after the 3rd, or hit / down: over at once.
+static bool SpkFryCombo(const UINT8 *ram, unsigned e)
+{
+	const SpkAtkTrack &t = g_atkTrk[e];
+	(void) ram;
+	return !t.on && t.left > 0;   // 12/03 (owner, later): by the input it wrote, bosses too (was: 15 frames after the 1st / 2nd attack)
+}
+// 12/03 (owner, "enemies with a flamethrower, PYTHON and others: a wide dodge"). The flame is motion 2679 (249 frames: 60 of
+// getting ready, then the flame) and 2680 (98, the flame at once, after 2679), used by nobody else - 17 enemies in the logs:
+// PYTHON, KAKU, HAWK, WASP, WOLF, HOUND, LYNX, BOAR, BUTTERFLY, GORILLA, OWL, FLY, JACKAL. 319 hits: up to 4.55 away, within
+// about 60 degrees of its front (106 when touching it); it turns at most 54 degrees meanwhile. Whoever it is after.
+//   In the area (within 5.0, less than 60 degrees off its front (owner; first 110, then 20), height within 2.65): dash the shortest way out - 5.5 away or
+//   75 degrees off its front, whichever is nearer; 16 directions, no wall / no drop on the way (a75 = 200).
+//   Outside, and the lever would take us in: round it towards its back instead, else stand with Shift (a75 = 201).
+// Behind it we fight on as usual. Not in a hold / held.
+// The area (owner): 60 degrees each side of its front (96% of the 319 hits; 20 before), 5.0 far; out of it at 75 degrees / 5.5.
+// 12/03 (owner, later: "evade it widely, angle and distance"): 80 / 95 degrees, 6.0 / 6.5 (were 60 / 75, 5.0 / 5.5)
+static const float FLM_A_IN = 1.3963f, FLM_A_OUT = 1.6581f, FLM_R_IN = 6.0f, FLM_R_OUT = 6.5f;
+static bool g_flHas[20];   // holds a flamethrower
+static inline bool SpkFlameHolder(const UINT8 *, unsigned e) { return e < 20 && g_flHas[e]; }
+static void SpkFlameTick(const UINT8 *ram, UINT32 rob, unsigned estart, unsigned node)
+{
+	static UINT32 lf = ~0u, until[20] = { 0 }; static bool fired[20] = { false };   // fired: the flame's ATK was up in the last frame
+	if (lf == g_ppcTraceFrame) return;
+	lf = g_ppcTraceFrame;
+	// who holds one: the held object's type (+4). 0xFFF6FCB4 = PYTHON's (save states); any other type is learnt from whoever
+	// holds it while the flame motion (2679 / 2680) plays.
+	static UINT32 types[8] = { 0xFFF6FCB4u }; static int nt = 1;
+	bool has[20] = { false };
+	const UINT32 mgr = *(const UINT32 *) &ram[0x10411C] & 0x7FFFFF;
+	if (mgr >= 0x100000 && mgr < 0x7FF000)
+	{
+		int cnt = *(const UINT16 *) &ram[(mgr + 0x10) ^ 2]; if (cnt > 0x106) cnt = 0x106;
+		for (int i = 0; i < cnt; i++)
+		{
+			const UINT32 o = 0x1F4000 + (UINT32) i * 0xBC;
+			const unsigned own = ram[(o + 0x57) ^ 3];
+			if (own < estart || own >= 20 || !(*(const UINT32 *) &ram[o] & 0x00020000u)) continue;
+			const UINT32 er = 0x1A0000 + own * 0x4000, ty = *(const UINT32 *) &ram[o + 4];
+			bool known = false;
+			for (int k = 0; k < nt; k++) if (types[k] == ty) known = true;
+			const int m = (int) (short) *(const UINT16 *) &ram[(er + 0x3C) ^ 2];
+			if (!known && nt < 8 && SpkEnemyLive(ram, er) && (*(const UINT32 *) &ram[er + 0x44] & 0x00800000u) && (m == 2679 || m == 2680))
+			{
+				types[nt++] = ty; known = true;
+				SpikeoutGateNote(g_ppcTraceFrame, "[FLAME] node %u: E%u fires with an object of type %08X\n", node, own, ty);
+			}
+			if (known) has[own] = true;
+		}
+	}
+	memcpy(g_flHas, has, sizeof(g_flHas));
+	const float px = *(const float *) &ram[rob + 0x380], pz = *(const float *) &ram[rob + 0x388];
+	const UINT32 act = *(const UINT32 *) &ram[rob + 0x38]; const unsigned cat = act >> 24;
+	const bool busy = (act != 0 && cat == 0x00) || cat == 0x04 || (cat >= 0x06 && cat <= 0x0A);
+	for (unsigned e = 0; e < 20; e++)
+	{
+		const UINT32 er = 0x1A0000 + e * 0x4000;
+		const UINT8 was = g_flSt[e]; const bool wasBack = g_flBack[e]; g_flBack[e] = false;
+		const int pun = g_flPun[e]; g_flPun[e] = 0;
+		if (e < estart || !SpkEnemyLive(ram, er)) { g_flSt[e] = 0; until[e] = 0; fired[e] = false; continue; }
+		const int m = (int) (short) *(const UINT16 *) &ram[(er + 0x3C) ^ 2];
+		const bool atk = (*(const UINT32 *) &ram[er + 0x44] & 0x00800000u) != 0;
+		if (atk && (has[e] || m == 2679 || m == 2680)) 
+		{
+			g_flSt[e] = 2; until[e] = 0; fired[e] = m == 2679 || m == 2680;
+			const float y = (float) (short) *(const UINT16 *) &ram[(er + 0x2A) ^ 2] * (3.14159265f / 32768.0f);
+			const float dx = px - *(const float *) &ram[er + 0x380], dz = pz - *(const float *) &ram[er + 0x388], d = sqrtf(dx * dx + dz * dz);
+			g_flBack[e] = d > 1e-3f && (dx * -sinf(y) + dz * -cosf(y)) / d < (wasBack ? -0.342f : -0.5f);   // 110 / 120 degrees
+			if (g_flBack[e] && !wasBack) SpikeoutGateNote(g_ppcTraceFrame, "[FLAME] node %u: behind E%u (%.2f away) - attacking it\n", node, e, d);
+			continue;
+		}
+		if ((m == 2679 || m == 2680) && !(*(const UINT32 *) &ram[er + 0x44] & 0x0003C800u) && (fired[e] || pun > 0))   // the flame is over, it is stuck
+		{
+			if (fired[e]) g_flOffF[e] = g_ppcTraceFrame;
+			fired[e] = false; g_flPun[e] = 74 - (int) (g_ppcTraceFrame - g_flOffF[e]); g_flSt[e] = 0; until[e] = 0;
+			if (g_flPun[e] > 0) continue;
+			g_flPun[e] = 0;
+		}
+		fired[e] = false;
+		if (has[e] && SpkEnemyAtkSoon(ram, er))
+		{
+			until[e] = g_ppcTraceFrame + 20;                                          // from the press to ATK
+			if (was == 2) { g_flSt[e] = 2; continue; }
+			const float y = (float) (short) *(const UINT16 *) &ram[(er + 0x2A) ^ 2] * (3.14159265f / 32768.0f), fx = -sinf(y), fz = -cosf(y);
+			const float dx = px - *(const float *) &ram[er + 0x380], dz = pz - *(const float *) &ram[er + 0x388], d = sqrtf(dx * dx + dz * dz);
+			float c = d > 1e-3f ? (dx * fx + dz * fz) / d : 1.0f; c = c > 1.0f ? 1.0f : c < -1.0f ? -1.0f : c;
+			const float off = acosf(c);
+			g_flSt[e] = 1;
+			if (d < FLM_R_IN && off < FLM_A_IN)
+			{
+				const float out = FLM_R_OUT - d, side = (FLM_A_OUT - off) * (d > 0.8f ? d : 0.8f), w = out < side ? out : side;
+				if (busy || w > 20.0f * 0.085f) g_flSt[e] = 2;                         // Shift: 0.085 a frame (measured), 20 frames
+				if (g_flSt[e] == 2) SpikeoutGateNote(g_ppcTraceFrame, "[FLAME] node %u: E%u presses B / C, %.2f away, %.2f to get out - off it, dash\n", node, e, d, w);
+			}
+			continue;
+		}
+		if (g_ppcTraceFrame >= until[e]) g_flSt[e] = 0;
+	}
+}
+// In time: 9 frames for the dash, 0.1 a frame to 1.2 of it, 12 to spare; same level, nothing in between.
+static bool SpkFlamePunish(const UINT8 *ram, UINT32 rob, int sl)
+{
+	if (sl < 0 || sl >= 20 || g_flPun[sl] <= 0) return false;
+	const UINT32 er = 0x1A0000 + (unsigned) sl * 0x4000;
+	const float px = *(const float *) &ram[rob + 0x380], py = *(const float *) &ram[rob + 0x384], pz = *(const float *) &ram[rob + 0x388];
+	const float x = *(const float *) &ram[er + 0x380], z = *(const float *) &ram[er + 0x388], d = sqrtf((x - px) * (x - px) + (z - pz) * (z - pz));
+	if (fabsf(*(const float *) &ram[er + 0x384] - py) > 1.5f) return false;
+	if ((d > 1.2f ? 9 + (int) ((d - 1.2f) / 0.1f) : 0) + 12 > g_flPun[sl]) return false;
+	return !FloorNavBuild(ram) || !FnSegBlocked(ram, px, pz, x, z, py - FN_BODY, FN_PAD);
+}
+static UINT32 g_flmUntil = 0;          // dodging a flame: the combo is dropped
+// 12/03 (owner): a boss (class 4+) that presses B+C or B+C+S (B+C+S - B+C+S is its combo: invincible, then the grab) is out to
+// grab - a small jump (J pressed shortly) straight away from it; the grab misses who is in the air. Logs of 177 boss grabs: 106
+// by B+C (we are caught 1 frame after the press), 68 out of the B+C+S invincibility, 19-47 frames after it began (so this
+// one is seen in time). The grab-in itself: mot_kind 0x2000 with motion 1114 / 710 / 712 / 525 / 2773 (MIKHAIL, out to 2.8).
+// The small jump (motion 524) is off the ground from frame 9 to 32. Again while the boss stays invincible near us. a75 = 205.
+static void SpkGrabJump(const UINT8 *ram, UINT32 rob, unsigned estart, unsigned node, UINT8 &bits)
+{
+	const UINT8 UP = 0x20, DOWN = 0x10, LEFT = 0x80, RIGHT = 0x40, JUMP = 0x08;
+	const float kR = 3.0f;                  // from how near
+	const UINT32 kTap = 3, kLen = 36;       // J held, the whole jump
+	static bool latch[20] = {};             // pressed B+C+S, its invincibility goes on
+	static UINT32 start = 0, lastF = 0; static bool on = false; static float dx = 0.0f, dz = 0.0f;
+	if (lastF + 1 != g_ppcTraceFrame) { on = false; for (int i = 0; i < 20; i++) latch[i] = false; }
+	lastF = g_ppcTraceFrame;
+	const float px = *(const float *) &ram[rob + 0x380], py = *(const float *) &ram[rob + 0x384], pz = *(const float *) &ram[rob + 0x388];
+	int be = -1; float bd = kR;
+	for (unsigned e = estart; e < 20; e++)
+	{
+		const UINT32 er = 0x1A0000 + e * 0x4000;
+		if (!SpkEnemyLive(ram, er) || ram[(er + 0x73) ^ 3] < 4) { latch[e] = false; continue; }
+		const UINT32 k = *(const UINT32 *) &ram[er + 0x44];
+		UINT8 in = ram[(er + 0x2000) ^ 3];                                   // pressed now, or the step that is fed next
+		const unsigned st = ram[(er + 0x227A) ^ 3];
+		const UINT8 q = st < 16 ? ram[(er + 0x227C + st) ^ 3] : 0xFF;
+		const bool bc = (in & 0x0B) == 0x03 || (q != 0xFF && (q & 0x0B) == 0x03);   // B+C or B+C+S, not with J
+		const bool bcs = (in & 0x0F) == 0x07 || (q != 0xFF && (q & 0x0F) == 0x07);
+		if (bcs) latch[e] = true; else if (!(k & 0x00000001u)) latch[e] = false;
+		const UINT16 m = *(const UINT16 *) &ram[(er + 0x3C) ^ 2];
+		const bool grabIn = (k & 0x00002000u) && (m == 1114 || m == 710 || m == 712 || m == 525 || m == 2773);
+		if (!bc && !latch[e] && !grabIn) continue;
+		if (*(const UINT32 *) &ram[er + 0x48] & 0x00300000u) continue;       // it holds someone / is held
+		const float ex = *(const float *) &ram[er + 0x380] - px, ez = *(const float *) &ram[er + 0x388] - pz, d = sqrtf(ex * ex + ez * ez);
+		if (d >= bd || fabsf(*(const float *) &ram[er + 0x384] - py) > 1.5f) continue;
+		if ((*(const UINT32 *) &ram[er + 0x32E4] & 0x7FFFFF) != (rob & 0x7FFFFF)) continue;   // 12/03 (owner): only those after us (was: one after an ally too when right next to it)
+		bd = d; be = (int) e;
+	}
+	const UINT32 mk = *(const UINT32 *) &ram[rob + 0x44];
+	// held / holding, or down / lying / getting up / reeling / dizzy: no jump
+	if ((*(const UINT32 *) &ram[rob + 0x48] & 0x00300000u) || (mk & 0x0003C800u)) { on = false; return; }
+	const bool air = (mk & 0x08080000u) != 0;
+	if (on)
+	{
+		const UINT32 t = g_ppcTraceFrame - start;
+		if (t >= kLen || (t >= 8 && !air)) on = false;                       // over, or it did not come out (we were busy): again if still needed
+	}
+	if (!on)
+	{
+		if (be < 0 || air) return;
+		const UINT32 er = 0x1A0000 + (unsigned) be * 0x4000;
+		float ax = px - *(const float *) &ram[er + 0x380], az = pz - *(const float *) &ram[er + 0x388];
+		const float al = sqrtf(ax * ax + az * az);
+		if (al > 1e-3f) { ax /= al; az /= al; } else { ax = -g_stFx; az = -g_stFz; }
+		dx = ax; dz = az;
+		if (FloorNavBuild(ram))
+		{
+			const float feet = py - FN_BODY;
+			static const float T[7] = { 0.0f, 0.5236f, -0.5236f, 1.0472f, -1.0472f, 1.5708f, -1.5708f };   // a wall or a drop there: the nearest side that is free
+			for (int i = 0; i < 7; i++)
+			{
+				const float c = cosf(T[i]), n = sinf(T[i]), vx = ax * c - az * n, vz = ax * n + az * c;
+				if (FnSegBlocked(ram, px, pz, px + vx * 2.0f, pz + vz * 2.0f, feet, FN_PAD)) continue;
+				const int f = SpikeoutFloorUnder(ram, px + vx * 2.0f, pz + vz * 2.0f, feet);
+				if (f >= 0 && fabsf(g_fn.y[f] - feet) > FN_STEP * 2.0f) continue;
+				dx = vx; dz = vz; break;
+			}
+		}
+		on = true; start = g_ppcTraceFrame;
+		SpikeoutGateNote(g_ppcTraceFrame, "[GRABJUMP] node %u: E%d %s (%.2f away) - small jump away\n", node, be, latch[be] ? "B+C+S" : "B+C / grab", bd);
+	}
+	const float fw = dx * g_stFx + dz * g_stFz, rg = dx * (-g_stFz) + dz * g_stFx;
+	UINT8 b = 0;
+	if (fw > 0.38f) b |= UP; else if (fw < -0.38f) b |= DOWN;
+	if (rg > 0.38f) b |= RIGHT; else if (rg < -0.38f) b |= LEFT;
+	if (g_ppcTraceFrame - start < kTap) b |= JUMP;
+	bits = b;
+	g_flmUntil = g_ppcTraceFrame + 2; g_aiLogA75 = 205;
+}
+static void SpkFlameDodge(const UINT8 *ram, UINT32 rob, unsigned estart, unsigned node, UINT8 &bits)
+{
+	const UINT8 UP = 0x20, DOWN = 0x10, LEFT = 0x80, RIGHT = 0x40, SHIFT = 0x04;
+	// 12/03 (owner: still hit by it; the log of 4 hits): 3 - out to 6-7, then dashing back at it from the front and sliding in to 4.2 while
+	// the dash taps away (9 frames) played; 1 - from 2.0 in front up to its body and stuck there. Now out with Shift + the lever at once
+	// (it cancels the dash / slide in 2-3 frames, 0.085 a frame: sooner out than the taps for anything under 4), turned back
+	// from 1.0 further out when we are moving, and no way out leads closer to it.
+	static float lx = 0.0f, lz = 0.0f, spd = 0.0f, mvx = 0.0f, mvz = 0.0f, hdx = 0.0f, hdz = 0.0f;
+	static UINT32 lf = 0, dirF = 0; static bool on = false;
+	const float px = *(const float *) &ram[rob + 0x380], py = *(const float *) &ram[rob + 0x384], pz = *(const float *) &ram[rob + 0x388];
+	if (lf != g_ppcTraceFrame)
+	{
+		spd = lf + 1 == g_ppcTraceFrame ? sqrtf((px - lx) * (px - lx) + (pz - lz) * (pz - lz)) : 0.0f;
+		if (lf + 1 != g_ppcTraceFrame) on = false;
+		mvx = px - lx; mvz = pz - lz;
+		lx = px; lz = pz; lf = g_ppcTraceFrame;
+	}
+	struct Fl { float x, z, fx, fz; int e; bool atk; } fl[12]; int n = 0;
+	for (unsigned e = estart; e < 20 && n < 12; e++)
+	{
+		const UINT32 er = 0x1A0000 + e * 0x4000;
+		if (!SpkEnemyLive(ram, er) || !g_flSt[e] || (*(const UINT32 *) &ram[er + 0x32E4] & 0x7FFFFF) != (rob & 0x7FFFFF)) continue;   // 12/03 (owner): only of those after us
+		if (fabsf(*(const float *) &ram[er + 0x384] - py) > 2.65f) continue;
+		const float y = (float) (short) *(const UINT16 *) &ram[(er + 0x2A) ^ 2] * (3.14159265f / 32768.0f);
+		fl[n].x = *(const float *) &ram[er + 0x380]; fl[n].z = *(const float *) &ram[er + 0x388];
+		fl[n].fx = -sinf(y); fl[n].fz = -cosf(y); fl[n].e = (int) e; fl[n].atk = (*(const UINT32 *) &ram[er + 0x44] & 0x00800000u) != 0; n++;    // its front (from the hits: yaw + 180 degrees)
+	}
+	if (n == 0 || (*(const UINT32 *) &ram[rob + 0x48] & 0x00300000u)) { on = false; return; }
+	// how far (x,z) is from being safe from flame i: 0 = safe (R away, or more than A radians off its front)
+	auto depth = [&](const Fl &q, float x, float z, float R, float A) -> float {
+		const float dx = x - q.x, dz = z - q.z, d = sqrtf(dx * dx + dz * dz);
+		if (d >= R) return 0.0f;
+		float c = d > 1e-3f ? (dx * q.fx + dz * q.fz) / d : 1.0f;
+		c = c > 1.0f ? 1.0f : c < -1.0f ? -1.0f : c;
+		const float off = acosf(c);
+		if (off >= A) return 0.0f;
+		const float out = R - d, round = (A - off) * (d > 2.0f ? d : 2.0f);   // not less for being nearer to it
+		return out < round ? out : round; };
+	auto total = [&](float x, float z, float R, float A) -> float { float t = 0.0f; for (int i = 0; i < n; i++) t += depth(fl[i], x, z, R, A); return t; };
+	const float A_IN = FLM_A_IN, A_OUT = FLM_A_OUT;
+	const float feet = py - FN_BODY;
+	auto free_ = [&](float dx, float dz, float len) -> bool {
+		if (!FloorNavBuild(ram)) return true;
+		if (FnSegBlocked(ram, px, pz, px + dx * len, pz + dz * len, feet, FN_PAD)) return false;   // the walls on the line itself
+		const int fn = SpikeoutFloorUnder(ram, px + dx * len, pz + dz * len, feet);
+		return fn < 0 || fabsf(g_fn.y[fn] - feet) <= FN_STEP * 2.0f; };
+	auto lever = [&](float vx, float vz) -> UINT8 {
+		const float fw = vx * g_stFx + vz * g_stFz, rg = vx * (-g_stFz) + vz * g_stFx, th = 0.38f * sqrtf(vx * vx + vz * vz);
+		UINT8 b = 0;
+		if (fw > th) b |= UP; else if (fw < -th) b |= DOWN;
+		if (rg > th) b |= RIGHT; else if (rg < -th) b |= LEFT;
+		return b; };
+	const bool in = total(px, pz, on ? FLM_R_OUT : FLM_R_IN, on ? A_OUT : A_IN) > 0.0f;
+	if (in)
+	{
+		if (!on)
+		{
+			on = true; dirF = 0;
+			SpikeoutGateNote(g_ppcTraceFrame, "[FLAME] node %u: out of the flame of E%d (%.2f away)\n", node, fl[0].e, sqrtf((fl[0].x - px) * (fl[0].x - px) + (fl[0].z - pz) * (fl[0].z - pz)));
+		}
+		if (dirF == 0 || g_ppcTraceFrame - dirF >= 12u)
+		{
+			float best = 1e30f, bx = 0.0f, bz = 0.0f;
+			for (int k = 0; k < 16; k++)
+			{
+				const float a = (float) k * 0.392699f, dx = cosf(a), dz = sinf(a);
+				float sc = total(px + dx * 1.5f, pz + dz * 1.5f, FLM_R_OUT, A_OUT);
+				for (int i = 0; i < n; i++)                                           // not through its body
+				{
+					const float ox = fl[i].x - px, oz = fl[i].z - pz, al = ox * dx + oz * dz;
+					if (al > 0.0f && al < 2.0f && fabsf(ox * dz - oz * dx) < 0.7f) sc += 3.0f;
+				}
+				if (dirF) sc -= 0.6f * (dx * hdx + dz * hdz);                          // rather on the way we are going
+				if (sc >= best || !free_(dx, dz, 1.5f)) continue;
+				best = sc; bx = dx; bz = dz;
+			}
+			if (best < 1e29f) { hdx = bx; hdz = bz; }
+			else { hdx = px - fl[0].x; hdz = pz - fl[0].z; }                         // walls all round: straight away from it
+			dirF = g_ppcTraceFrame;
+		}
+		const bool runOut = ram[(rob + 0x38) ^ 3] == 0x0C && spd >= 0.09f && mvx * hdx + mvz * hdz >= 0.7f * spd;   // already dashing that way: on with it
+		bits = (UINT8) (lever(hdx, hdz) | (runOut ? 0 : SHIFT));
+		g_flmUntil = g_ppcTraceFrame + 2; g_aiLogA75 = 200;
+		return;
+	}
+	on = false;
+	if (!(bits & 0xF0)) return;
+	// outside: would the lever take us in?
+	const float f = (float) (((bits & UP) ? 1 : 0) - ((bits & DOWN) ? 1 : 0)), g = (float) (((bits & RIGHT) ? 1 : 0) - ((bits & LEFT) ? 1 : 0));
+	float mx = g_stFx * f - g_stFz * g, mz = g_stFz * f + g_stFx * g; const float ml = sqrtf(mx * mx + mz * mz);
+	if (ml < 1e-3f) return;
+	mx /= ml; mz /= ml;
+	// 12/03 (owner): the flame is out all the while ATK is up, coming near is enough to be hit, and it can not turn meanwhile - so
+	// no step nearer to it while within 5.5 of it (0.1: going past it is fine) unless we are behind it.
+	bool nearer = false;
+	for (int i = 0; i < n; i++)
+	{
+		const float vx = fl[i].x - px, vz = fl[i].z - pz, d = sqrtf(vx * vx + vz * vz);
+		if (fl[i].atk && !g_flBack[fl[i].e] && d < FLM_R_OUT + (spd >= 0.06f ? 1.0f : 0.0f) && (d < 1e-3f || (vx * mx + vz * mz) / d > 0.1f)) nearer = true;
+	}
+	bool into = false;                                                             // not for one we are behind: going at its back is fine
+	for (int i = 0; i < n; i++)
+		if (!g_flBack[fl[i].e] && (depth(fl[i], px + mx * 0.6f, pz + mz * 0.6f, FLM_R_IN, A_IN) > 0.0f || depth(fl[i], px + mx * 0.3f, pz + mz * 0.3f, FLM_R_IN, A_IN) > 0.0f)) into = true;
+	if (!into && !nearer) return;
+	int w = 0; float wd = 1e30f;                                                   // the flame nearest to us (not one we are behind)
+	for (int i = 0; i < n; i++) { if (g_flBack[fl[i].e]) continue; const float d = (fl[i].x - px) * (fl[i].x - px) + (fl[i].z - pz) * (fl[i].z - pz); if (d < wd) { wd = d; w = i; } }
+	const float ox = px - fl[w].x, oz = pz - fl[w].z, sd = fl[w].fx * oz - fl[w].fz * ox >= 0.0f ? 1.0f : -1.0f;
+	const float ol = sqrtf(ox * ox + oz * oz) + 1e-4f;
+	bits = (UINT8) (lever(ox, oz) | SHIFT);                           // 12/03 (owner: not one frame of waiting): no way round - straight away from it (was Shift alone)
+	for (int k = 0; k < 2; k++)                                       // round it, further off its front (the side we are on), or a bit outwards
+	{
+		float dx = -oz / ol * sd + (k ? ox / ol * 0.6f : 0.0f), dz = ox / ol * sd + (k ? oz / ol * 0.6f : 0.0f); const float l = sqrtf(dx * dx + dz * dz); dx /= l; dz /= l;
+		if (total(px + dx * 0.6f, pz + dz * 0.6f, FLM_R_IN, A_IN) > 0.0f || !free_(dx, dz, 1.0f)) continue;
+		bits = (UINT8) (lever(dx, dz) | SHIFT); break;               // Shift: ends the dash at once
+	}
+	g_flmUntil = g_ppcTraceFrame + 2; g_aiLogA75 = 201;
+}
+// 12/03 (owner: "every attack is evaded, first of all, the small fry's too"; "look at the enemy's input, it attacks because we are in
+// its range"; "out of their ranges: attack one that can be attacked"): the one evade for all attacks but the flame, over the
+// other moves. From 712 hits of the logs: the hit comes about 13 frames after ATK goes on, from 1.3 away and within 1.2-1.4;
+// half of a boss's hits are on someone it is not after; straight out is in time for 61-65%, round to its side for 8% / 19%.
+// A threat: any live enemy, whoever it is after, from the frame it writes a B / C into its input until the last attack of that
+// input is over (SpkAtkPlan), or an invincible boss. Its range: the attack's reach from where it began (s_atkTab; 2.1 not known), at
+// least 1.5 round it now, 65 degrees (boss 80) each side of its front.
+//   In a range: Shift + the lever the best of 16 ways, a step of 1.0 (12 frames) - least deep in all the ranges, not at another
+//   enemy, a wall or a drop (a75 = 210). Outside, and the lever would take us in: round it with Shift, else out (a75 = 211).
+struct SpkThreat { float x, z, cx, cz, fx, fz, R, A; int e; };
+// 12/03 (owner: no attacking an enemy an ally holds): held, or holding. The flags (+0x48) are off during the knees, going round and the
+// throw (log: 30 hits on such enemies, flag 0); its own action group (+0x38, top byte) stays 09 all the while it is held.
+static inline bool SpkInHold(const UINT8 *ram, UINT32 er) { return (*(const UINT32 *) &ram[er + 0x48] & 0x00300000u) || ram[(er + 0x38) ^ 3] == 0x09; }
+static int SpkThreats(const UINT8 *ram, UINT32 rob, unsigned estart, float py, SpkThreat *t, int maxN)
+{
+	int n = 0;
+	for (unsigned e = estart; e < 20 && n < maxN; e++)
+	{
+		const UINT32 er = 0x1A0000 + e * 0x4000;
+		if (!SpkEnemyLive(ram, er) || g_flSt[e]) continue;                                     // the flame: SpkFlameDodge
+		if ((*(const UINT32 *) &ram[er + 0x32E4] & 0x7FFFFF) != (rob & 0x7FFFFF)) continue;      // 12/03 (owner): no need to evade the attacks of those after someone else
+		const UINT32 k = *(const UINT32 *) &ram[er + 0x44];
+		if (SpkInHold(ram, er)) continue;                                                       // holding / held
+		if (fabsf(*(const float *) &ram[er + 0x384] - py) > 2.0f) continue;
+		const bool boss = ram[(er + 0x73) ^ 3] >= 4, on = g_atkTrk[e].on;
+		if (!on && ((k & 0x0003C800u) || !(SpkEnemyAtkSoon(ram, er) || SpkFryCombo(ram, e) || (boss && (k & 0x00000001u))))) continue;
+		float reach = kCntReachDef; unsigned rec = 0;
+		SpkAtkLookup(on ? g_atkTrk[e].m : (int) (short) *(const UINT16 *) &ram[(er + 0x3C) ^ 2], reach, rec);   // a charge shows its motion before ATK
+		const float y = (float) (short) *(const UINT16 *) &ram[(er + 0x2A) ^ 2] * (3.14159265f / 32768.0f);
+		SpkThreat &q = t[n++];
+		q.cx = *(const float *) &ram[er + 0x380]; q.cz = *(const float *) &ram[er + 0x388];
+		q.x = on ? g_atkTrk[e].x : q.cx; q.z = on ? g_atkTrk[e].z : q.cz;
+		q.fx = -sinf(y); q.fz = -cosf(y); q.R = reach + 0.2f; q.A = boss ? 1.3963f : 1.1345f; q.e = (int) e;
+	}
+	return n;
+}
+static float SpkThreatDepth(const SpkThreat &q, float x, float z, float more)   // how far (x,z) is from being safe from it, 0 = safe
+{
+	const float dx = x - q.cx, dz = z - q.cz, d = sqrtf(dx * dx + dz * dz), ox = x - q.x, oz = z - q.z;
+	float out = q.R + more - sqrtf(ox * ox + oz * oz); const float near_ = 1.5f + more - d;
+	if (near_ > out) out = near_;
+	if (out <= 0.0f) return 0.0f;
+	float c = d > 1e-3f ? (dx * q.fx + dz * q.fz) / d : 1.0f;
+	c = c > 1.0f ? 1.0f : c < -1.0f ? -1.0f : c;
+	const float off = acosf(c), A = q.A + more;
+	if (off >= A) return 0.0f;
+	const float side = (A - off) * (d > 1.2f ? d : 1.2f) * 1.5f;                                // it turns with us: going round counts less
+	return out < side ? out : side;
+}
+// 12/03 (owner, two drawings): each enemy has its attack range, a circle (2.1). 001: where two or more of them overlap - round to the
+// left or the right, the shorter way, until only one is left (a75 = 212); 002: in one only - fight that one and evade by its input.
+// Not counted: an enemy that can not attack now (down, reeling, dizzy, in a hold, stuck after its attack for 12 more frames or longer).
+static bool SpkCanAttack(const UINT8 *ram, unsigned e, float py, UINT32 rob)
+{
+	const UINT32 er = 0x1A0000 + e * 0x4000;
+	if ((*(const UINT32 *) &ram[er + 0x32E4] & 0x7FFFFF) != (rob & 0x7FFFFF)) return false;   // 12/03 (owner): only those that are after us
+	if (!SpkEnemyLive(ram, er) || g_flSt[e] || (*(const UINT32 *) &ram[er + 0x44] & 0x0003C800u) || SpkInHold(ram, er)) return false;
+	if (fabsf(*(const float *) &ram[er + 0x384] - py) > 2.0f) return false;
+	const SpkAtkTrack &t = g_atkTrk[e];
+	if (t.offF && t.left == 0)
+	{
+		float reach; unsigned rec; SpkAtkLookup(t.m, reach, rec);
+		if ((int) rec - (int) (g_ppcTraceFrame - t.offF) >= 12) return false;
+	}
+	return true;
+}
+static void SpkEvadeAll(const UINT8 *ram, UINT32 rob, unsigned estart, unsigned node, UINT8 &bits)
+{
+	const UINT8 UP = 0x20, DOWN = 0x10, LEFT = 0x80, RIGHT = 0x40, SHIFT = 0x04;
+	static bool on = false; static float hx = 0.0f, hz = 0.0f, lx = 0.0f, lz = 0.0f, mvx = 0.0f, mvz = 0.0f; static UINT32 dirF = 0, lastF = 0;
+	const float px = *(const float *) &ram[rob + 0x380], py = *(const float *) &ram[rob + 0x384], pz = *(const float *) &ram[rob + 0x388];
+	if (lastF != g_ppcTraceFrame)
+	{
+		const bool gap = lastF + 1 != g_ppcTraceFrame;
+		if (gap) on = false;
+		mvx = gap ? 0.0f : px - lx; mvz = gap ? 0.0f : pz - lz; lx = px; lz = pz; lastF = g_ppcTraceFrame;
+	}
+	SpkAtkTrackTick(ram, estart);
+	if ((*(const UINT32 *) &ram[rob + 0x48] & 0x00300000u) || (*(const UINT32 *) &ram[rob + 0x44] & 0x0803C000u) || g_selfInv) { on = false; return; }   // held / holding, hit, down, in the air, invincible
+	SpkThreat t[12]; const int n = SpkThreats(ram, rob, estart, py, t, 12);
+	if (n == 0) on = false;
+	float cx[16], cz[16]; int cs[16]; int nc = 0;                                                            // the enemies that can attack now
+	for (unsigned e = estart; e < 20 && nc < 16; e++)
+		if (SpkCanAttack(ram, e, py, rob)) { cx[nc] = *(const float *) &ram[0x1A0000 + e * 0x4000 + 0x380]; cz[nc] = *(const float *) &ram[0x1A0000 + e * 0x4000 + 0x388]; cs[nc] = (int) e; nc++; }
+	auto inRanges = [&](float x, float z, float R, int skip) -> int {
+		int v = 0;
+		for (int i = 0; i < nc; i++) if (i != skip && (cx[i] - x) * (cx[i] - x) + (cz[i] - z) * (cz[i] - z) < R * R) v++;
+		return v; };
+	auto total = [&](float x, float z, float more) -> float { float v = 0.0f; for (int i = 0; i < n; i++) v += SpkThreatDepth(t[i], x, z, more); return v; };
+	const float feet = py - FN_BODY;
+	auto free_ = [&](float dx, float dz, float len) -> bool {
+		if (!FloorNavBuild(ram)) return true;
+		if (FnSegBlocked(ram, px, pz, px + dx * len, pz + dz * len, feet, FN_PAD)) return false;
+		const int f = SpikeoutFloorUnder(ram, px + dx * len, pz + dz * len, feet);
+		return f < 0 || fabsf(g_fn.y[f] - feet) <= FN_STEP * 2.0f; };
+	auto bodies = [&](float x, float z) -> float {                                               // next to other enemies there (their range)
+		float v = 0.0f;
+		for (unsigned e = estart; e < 20; e++)
+		{
+			const UINT32 er = 0x1A0000 + e * 0x4000;
+			if (!SpkEnemyLive(ram, er) || (*(const UINT32 *) &ram[er + 0x44] & 0x00028000u)) continue;
+			const float ox = *(const float *) &ram[er + 0x380] - x, oz = *(const float *) &ram[er + 0x388] - z, d = sqrtf(ox * ox + oz * oz);
+			if (d < 1.5f && fabsf(*(const float *) &ram[er + 0x384] - py) < 2.0f) v += (1.5f - d) * 0.5f;
+		}
+		return v; };
+	auto lever = [&](float vx, float vz) -> UINT8 {
+		const float fw = vx * g_stFx + vz * g_stFz, rg = vx * (-g_stFz) + vz * g_stFx, th = 0.38f * sqrtf(vx * vx + vz * vz);
+		UINT8 b = 0;
+		if (fw > th) b |= UP; else if (fw < -th) b |= DOWN;
+		if (rg > th) b |= RIGHT; else if (rg < -th) b |= LEFT;
+		return b; };
+	auto pick = [&]() {
+		float best = 1e30f, bx = 0.0f, bz = 0.0f;
+		for (int k = 0; k < 16; k++)
+		{
+			const float a = (float) k * 0.392699f, dx = cosf(a), dz = sinf(a);
+			float sc = 2.0f * total(px + dx, pz + dz, 0.1f) + total(px + dx * 0.4f, pz + dz * 0.4f, 0.1f) + bodies(px + dx, pz + dz)
+				+ 0.3f * (float) inRanges(px + dx, pz + dz, kCntReachDef, -1);
+			if (on) sc -= 0.3f * (dx * hx + dz * hz);
+			if (sc >= best || !free_(dx, dz, 1.0f)) continue;
+			best = sc; bx = dx; bz = dz;
+		}
+		if (best < 1e29f) { hx = bx; hz = bz; }
+		else { hx = px - t[0].cx; hz = pz - t[0].cz; }
+		dirF = g_ppcTraceFrame; };
+	if (total(px, pz, on ? 0.2f : 0.0f) > 0.0f)
+	{
+		if (!on || g_ppcTraceFrame - dirF >= 6u)
+		{
+			const bool first = !on;
+			pick(); on = true;
+			if (first) SpikeoutGateNote(g_ppcTraceFrame, "[EVADE] node %u: out of the range of %d, E%d %s\n", node, n, t[0].e, g_atkTrk[t[0].e].on ? "ATK" : "input");
+		}
+		const float sp = sqrtf(mvx * mvx + mvz * mvz);
+		const bool runOut = ram[(rob + 0x38) ^ 3] == 0x0C && sp >= 0.09f && mvx * hx + mvz * hz >= 0.7f * sp;   // already dashing that way
+		bits = (UINT8) (lever(hx, hz) | (runOut ? 0 : SHIFT));
+		g_flmUntil = g_ppcTraceFrame + 2; g_aiLogA75 = 210;
+		return;
+	}
+	on = false;
+	// 001: in two or more ranges, or the lever leads into them: round the enemy the lever goes to (none: the one with the shortest way),
+	// left or right, to the place 1.3 from it that the fewest others reach. Kept to until there; no better place: fight on.
+	{
+		static int ovE = -1, ovS = 0, ovM = 0; static UINT32 ovF = 0, ov0 = 0;
+		if (g_a38Mv || ovF + 1 != g_ppcTraceFrame) ovE = -1;
+		ovF = g_ppcTraceFrame;
+		int bk = -1, bs = 0, bm = 0;
+		auto others = [&](int i, float a, float R) -> int { return inRanges(cx[i] + cosf(a) * 1.3f, cz[i] + sinf(a) * 1.3f, R, i); };
+		for (int i = 0; i < nc; i++)                                                             // on the way already
+			if (cs[i] == ovE)
+			{
+				const float ax = px - cx[i], az = pz - cz[i], a = atan2f(az, ax), d = sqrtf(ax * ax + az * az), r = d < 1.3f ? 1.3f : d;
+				const float vx = cx[i] + cosf(a + 0.5f * (float) ovS) * r - px, vz = cz[i] + sinf(a + 0.5f * (float) ovS) * r - pz, vl = sqrtf(vx * vx + vz * vz) + 1e-4f;
+				if (d < 4.0f && others(i, a, kCntReachDef + 0.1f) > ovM && g_ppcTraceFrame - ov0 < 90u && free_(vx / vl, vz / vl, 0.6f)) { bk = i; bs = ovS; bm = ovM; }
+			}
+		if (bk < 0)
+		{
+			ovE = -1;
+			bool ov = !g_a38Mv && inRanges(px, pz, kCntReachDef, -1) >= 2; int keepL = -1;      // RYUJI's script: only for an attack that reaches us
+			if (!g_a38Mv && (bits & 0xF0))
+			{
+				const float f = (float) (((bits & UP) ? 1 : 0) - ((bits & DOWN) ? 1 : 0)), g = (float) (((bits & RIGHT) ? 1 : 0) - ((bits & LEFT) ? 1 : 0));
+				float mx = g_stFx * f - g_stFz * g, mz = g_stFz * f + g_stFx * g; const float ml = sqrtf(mx * mx + mz * mz);
+				if (ml > 1e-3f)
+				{
+					mx /= ml; mz /= ml;
+					if (inRanges(px + mx * 0.4f, pz + mz * 0.4f, kCntReachDef, -1) >= 2) ov = true;
+					float bd = 1e30f;                                                    // the one the lever goes to
+					for (int i = 0; i < nc; i++)
+					{
+						const float ax = cx[i] - px, az = cz[i] - pz, al = ax * mx + az * mz, off = fabsf(ax * mz - az * mx) + 0.3f * sqrtf(ax * ax + az * az);
+						if (al > 0.0f && off < bd) { bd = off; keepL = i; }
+					}
+				}
+			}
+			float bc = 1e30f;
+			for (int pass = keepL >= 0 ? 0 : 1; pass < 2 && ov && bk < 0; pass++)
+				for (int i = 0; i < nc; i++)
+				{
+					const float ax = px - cx[i], az = pz - cz[i], d = sqrtf(ax * ax + az * az), a0 = atan2f(az, ax), r = d < 1.3f ? 1.3f : d;
+					if (d >= 4.0f || (pass == 0 && i != keepL)) continue;
+					const int base = others(i, a0, kCntReachDef);
+					for (int sg = -1; sg <= 1; sg += 2)
+					{
+						int bn = base;
+						for (int k = 1; k <= 15 && bn > 0; k++)
+						{
+							const float a = a0 + (float) sg * 0.2f * (float) k, x = cx[i] + cosf(a) * r, z = cz[i] + sinf(a) * r;
+							if (inRanges(x, z, 0.9f, i) > 0) break;                  // another one stands in the way
+							if (k == 3) { const float vx = x - px, vz = z - pz, vl = sqrtf(vx * vx + vz * vz) + 1e-4f; if (!free_(vx / vl, vz / vl, vl < 1.0f ? vl : 1.0f)) break; }
+							const int m = others(i, a, kCntReachDef + 0.1f);
+							if (m >= bn) continue;
+							bn = m;
+							const float c = r * 0.2f * (float) k + 3.0f * (float) m;
+							if (c < bc) { bc = c; bk = i; bs = sg; bm = m; }
+						}
+					}
+				}
+			if (bk >= 0)
+			{
+				ovE = cs[bk]; ovS = bs; ovM = bm; ov0 = g_ppcTraceFrame;
+				SpikeoutGateNote(g_ppcTraceFrame, "[EVADE] node %u: ranges overlap, round E%d (%d others reach there)\n", node, ovE, bm);
+			}
+		}
+		if (bk >= 0)
+		{
+			const float ax = px - cx[bk], az = pz - cz[bk], d = sqrtf(ax * ax + az * az), a = atan2f(az, ax) + 0.5f * (float) bs, r = d < 1.3f ? 1.3f : d;
+			bits = (UINT8) (lever(cx[bk] + cosf(a) * r - px, cz[bk] + sinf(a) * r - pz) | SHIFT);
+			g_flmUntil = g_ppcTraceFrame + 2; g_aiLogA75 = 212;
+		}
+	}
+	if (n == 0 || !(bits & 0xF0)) return;
+	const float f = (float) (((bits & UP) ? 1 : 0) - ((bits & DOWN) ? 1 : 0)), g = (float) (((bits & RIGHT) ? 1 : 0) - ((bits & LEFT) ? 1 : 0));
+	float mx = g_stFx * f - g_stFz * g, mz = g_stFz * f + g_stFx * g; const float ml = sqrtf(mx * mx + mz * mz);
+	if (ml < 1e-3f) return;
+	mx /= ml; mz /= ml;
+	if (total(px + mx * 0.4f, pz + mz * 0.4f, 0.0f) <= 0.0f) return;
+	int w = 0; float wd = -1.0f;
+	for (int i = 0; i < n; i++) { const float d = SpkThreatDepth(t[i], px + mx * 0.4f, pz + mz * 0.4f, 0.0f); if (d > wd) { wd = d; w = i; } }
+	const float ox = px - t[w].cx, oz = pz - t[w].cz, ol = sqrtf(ox * ox + oz * oz) + 1e-4f, sd = t[w].fx * oz - t[w].fz * ox >= 0.0f ? 1.0f : -1.0f;
+	bits = (UINT8) (lever(ox, oz) | SHIFT);
+	for (int k = 0; k < 3; k++)                                                                  // round it to its side, a bit outwards, the other side
+	{
+		const float s2 = k == 2 ? -sd : sd, o2 = k == 1 ? 0.6f : 0.0f;
+		float dx = (-oz * s2 + ox * o2) / ol, dz = (ox * s2 + oz * o2) / ol; const float l = sqrtf(dx * dx + dz * dz); dx /= l; dz /= l;
+		if (total(px + dx * 0.4f, pz + dz * 0.4f, 0.0f) > 0.0f || !free_(dx, dz, 1.0f)) continue;
+		bits = (UINT8) (lever(dx, dz) | SHIFT); break;
+	}
+	g_flmUntil = g_ppcTraceFrame + 2; g_aiLogA75 = 211;
+}
+// 12/03 (owner: "only run away now, stop every attack; only go near the enemies and run away; cornered: dash through between a and b,
+// until away; stop with Shift and turn back to the enemies; again and again"). Only enemies after us are run away from.
+//   near (a75 = 214): at the nearest one (after us first), lever only; the AI's own way while it is 6 or more away or behind a wall.
+//   away (215; 210 / 212 of SpkEvadeAll first): one within 1.8, or an attack written that reaches us, or two ranges over us: Shift + lever,
+//     facing them, until all are 3.0 away and nothing is coming.
+//   cornered (216): no way of 2.0 that keeps off them (1.5, or as near as now) and is free of walls: dash through the widest gap - lever 3,
+//     off 1, then held, no Shift - until all are 3.5 away. Then Shift until the dash has stopped (217), lever at the nearest until we
+//     face it within 30 degrees (218), near again.
+// 12/03 (owner, later: "attacks: only b-b at an enemy that came into 1.2; right after b-b away, as now"): near goes on in to 1.2 (was: away at 1.8);
+// an enemy that comes within 1.2 and can be hit, with no attack coming at us - b-b at it (219: the lever at it, B 4, off 4, B 4, off 4),
+// then away. The same one again only once it was 1.8 away. An attack coming cuts the b-b.
+// 12/03 (owner, later: "merge this evade into the logic from before"; kTestBB off): the AI's own moves and attacks go through as they are -
+// until an attack is written that reaches us (or an invincible one after us is within 1.8): away / cornered dash / stop / turn as above, then
+// back to the AI's own. Two ranges over us: round one first (212). No attack is started while one after us has an attack written or on that
+// reaches us, or at an enemy an ally holds. A C held stays held on the way. Nothing of it while we are invincible.
+static int g_fleeTgt = -1; static UINT32 g_fleeTgtF = 0;   // whom it goes for, for the target marker
+static bool g_fleeGate = false;        // going at a gate to break (BotCanOpenGate): the AI's own lever and buttons
+static UINT32 g_fleeBBF = 0;           // the frame of a b-b: B is let through
+static void SpkFleeOnly(const UINT8 *ram, UINT32 rob, unsigned estart, unsigned node, UINT8 &bits)
+{
+	const UINT8 UP = 0x20, DOWN = 0x10, LEFT = 0x80, RIGHT = 0x40, SHIFT = 0x04;
+	enum { NEAR_, AWAY, DASH, STOP, TURN, BB };
+	static bool used[20] = {}; static int bbE = -1;                                              // used: hit, and not 1.8 away since
+	static int st = NEAR_; static UINT32 stF = 0, lastF = 0, dirF = 0, slowF = 0, dsF = 0; static int lastA = 0; static float hx = 0.0f, hz = 0.0f, lx = 0.0f, lz = 0.0f; static UINT8 lastB = 0;
+	const UINT32 now = g_ppcTraceFrame;
+	if (lastF == now) { bits = lastB; if (lastA) g_aiLogA75 = lastA; return; }                                                   // called several times a frame
+	const float px = *(const float *) &ram[rob + 0x380], py = *(const float *) &ram[rob + 0x384], pz = *(const float *) &ram[rob + 0x388];
+	const bool gap = lastF + 1 != now;
+	const float spd = gap ? 0.0f : sqrtf((px - lx) * (px - lx) + (pz - lz) * (pz - lz));
+	if (gap) { st = NEAR_; for (bool &u : used) u = false; }
+	lastF = now; lx = px; lz = pz;
+	const UINT8 prevB = gap ? 0 : lastB;
+	if (*(const UINT32 *) &ram[rob + 0x48] & 0x00300000u) { st = NEAR_; lastB = bits; lastA = 0; return; }   // 12/03 (owner): holding: round to its back and the throw, as before (held: getting free)
+	const UINT8 aiB = bits; const int aiA = g_aiLogA75;
+	if (kTestBB && !g_fleeGate) bits &= (UINT8) ~0x03;                                          // no B, no C, but for a gate
+	lastB = bits; lastA = 0;
+	if (*(const UINT32 *) &ram[rob + 0x44] & 0x0003C800u) { st = NEAR_; return; }               // hit, down
+	if (!kTestBB && g_selfInv) { st = NEAR_; return; }
+	struct En { float x, z, d; bool me, hit, after, held, inv; int e; } q[20]; int n = 0; int nr = -1, nrMe = -1, nrH = -1; float dMe = 1e30f;
+	for (unsigned e = estart; e < 20; e++)
+	{
+		const UINT32 er = 0x1A0000 + e * 0x4000;
+		if (!SpkEnemyLive(ram, er)) { used[e] = false; continue; }
+		if (fabsf(*(const float *) &ram[er + 0x384] - py) > 2.0f) continue;
+		En &v = q[n]; v.x = *(const float *) &ram[er + 0x380]; v.z = *(const float *) &ram[er + 0x388]; v.e = (int) e;
+		v.d = sqrtf((v.x - px) * (v.x - px) + (v.z - pz) * (v.z - pz));
+		if (v.d >= 1.8f) used[e] = false;
+		const UINT32 k = *(const UINT32 *) &ram[er + 0x44]; const bool after = (*(const UINT32 *) &ram[er + 0x32E4] & 0x7FFFFF) == (rob & 0x7FFFFF);
+		v.after = after; v.held = SpkInHold(ram, er); v.inv = (k & 0x00000001u) || *(const UINT16 *) &ram[(er + 0x3F22) ^ 2] != 0;
+		v.hit = !(k & 0x08038001u) && *(const UINT16 *) &ram[(er + 0x3F22) ^ 2] == 0 && !v.held;   // not down / lying / rising / in the air / invincible / in a hold
+		v.me = !v.held && (used[e] || (after && !(k & 0x00028000u)));                                        // away from it: after us and up, or just hit
+		if (v.d < 4.0f && FloorNavBuild(ram) && FnSegBlocked(ram, px, pz, v.x, v.z, py - FN_BODY, 0.05f)) { v.hit = false; v.me = false; used[e] = false; }   // behind a wall or a closed gate
+		if (nr < 0 || v.d < q[nr].d) nr = n;
+		if (v.hit && (nrH < 0 || v.d < q[nrH].d)) nrH = n;
+		if (v.hit && after && (nrMe < 0 || v.d < q[nrMe].d)) nrMe = n;
+		if (v.me && v.d < dMe) dMe = v.d;
+		n++;
+	}
+	if (n == 0) { st = NEAR_; return; }                                                          // nobody here: the AI's own way
+	const En &tg = q[nrMe >= 0 && q[nrMe].d < 10.0f ? nrMe : nrH >= 0 ? nrH : nr];                // one that can be hit, after us first
+	g_fleeTgt = tg.e; g_fleeTgtF = now;
+	const float feet = py - FN_BODY;
+	auto free_ = [&](float dx, float dz, float len) -> bool {
+		if (!FloorNavBuild(ram)) return true;
+		if (FnSegBlocked(ram, px, pz, px + dx * len, pz + dz * len, feet, FN_PAD)) return false;
+		const int f = SpikeoutFloorUnder(ram, px + dx * len, pz + dz * len, feet);
+		return f < 0 || fabsf(g_fn.y[f] - feet) <= FN_STEP * 2.0f; };
+	auto lever = [&](float vx, float vz) -> UINT8 {
+		const float fw = vx * g_stFx + vz * g_stFz, rg = vx * (-g_stFz) + vz * g_stFx, th = 0.38f * sqrtf(vx * vx + vz * vz);
+		UINT8 b = 0;
+		if (fw > th) b |= UP; else if (fw < -th) b |= DOWN;
+		if (rg > th) b |= RIGHT; else if (rg < -th) b |= LEFT;
+		return b; };
+	auto minMe = [&](float x, float z) -> float { float m = 1e30f; for (int i = 0; i < n; i++) if (q[i].me) { const float d = sqrtf((q[i].x - x) * (q[i].x - x) + (q[i].z - z) * (q[i].z - z)); if (d < m) m = d; } return m; };
+	auto enter = [&](int s) { st = s; stF = now; dirF = 0; };
+	SpkThreat t[12]; const int nt = SpkThreats(ram, rob, estart, py, t, 12);
+	float dep = 0.0f; for (int i = 0; i < nt; i++) dep += SpkThreatDepth(t[i], px, pz, 0.2f);
+	int in = 0; for (int i = 0; i < n; i++) if (q[i].me && q[i].d < kCntReachDef && SpkCanAttack(ram, (unsigned) q[i].e, py, rob)) in++;
+	bool no18 = false; for (int i = 0; i < n; i++) if (q[i].me && q[i].d < 1.8f && (kTestBB ? used[q[i].e] || !q[i].hit : q[i].inv)) no18 = true;   // just hit, or can not be hit
+	const bool danger = st == NEAR_ ? dep > 0.0f || no18 : dMe < 1.8f || dep > 0.0f || in >= 2;
+	const bool clear = dMe >= 1.8f && dep <= 0.0f;                                              // 12/03 (owner): 1.8 (was 3.0)
+	if (st == AWAY && clear) enter(NEAR_);
+	if ((st == NEAR_ || st == TURN || st == STOP) && danger) enter(AWAY);
+	UINT8 evB = 0; int evA = -1;                                                                 // SpkEvadeAll once a frame (it keeps the side it goes round)
+	auto evade = [&](UINT8 b) { if (evA >= 0) return; evB = b; g_aiLogA75 = 0; SpkEvadeAll(ram, rob, estart, node, evB); evA = g_aiLogA75; };
+	bool round_ = false;                                                                         // two ranges over us and a way out of one: that before the b-b
+	if (kTestBB && in >= 2 && st != BB && st != DASH) { evade(lever(tg.x - px, tg.z - pz)); round_ = evA == 212; }
+	// b-b
+	if (st == BB && (dep > 0.0f || now - stF >= 16u)) enter(AWAY);
+	// 12/03 (owner): an enemy an ally holds is not hit - nor by a b-b at the one beside it (within 1.35, 45 degrees of that way)
+	auto heldIn = [&](float x, float z) -> bool {
+		const float vx = x - px, vz = z - pz, vl = sqrtf(vx * vx + vz * vz) + 1e-4f;
+		for (int i = 0; i < n; i++)
+			if (q[i].held && q[i].d <= 1.35f && ((q[i].x - px) * vx + (q[i].z - pz) * vz) > 0.7071f * vl * q[i].d) return true;
+		return false; };
+	if (st == BB) { const UINT32 br = 0x1A0000 + (UINT32) bbE * 0x4000; if (heldIn(*(const float *) &ram[br + 0x380], *(const float *) &ram[br + 0x388])) enter(AWAY); }
+	// 12/03 (owner): the input of those after us before we attack - one that has an attack written or on and reaches us, whichever way it
+	// faces now (it turns, we can not move until our attack is over): no attack, away from it.
+	bool risk = false;
+	for (int i = 0; i < nt; i++)
+	{
+		const float d1 = (t[i].cx - px) * (t[i].cx - px) + (t[i].cz - pz) * (t[i].cz - pz), d2 = (t[i].x - px) * (t[i].x - px) + (t[i].z - pz) * (t[i].z - pz);
+		if ((d1 < d2 ? d1 : d2) < t[i].R * t[i].R) risk = true;
+	}
+	if (!kTestBB && st == NEAR_ && !g_fleeGate && (aiB & 0x03 & ~prevB))                           // the AI starts an attack: not in the middle of our own move
+	{
+		const UINT32 act = *(const UINT32 *) &ram[rob + 0x38]; const UINT8 c = (UINT8) (act >> 24);
+		if (risk && (act == 0 || c == 0x01 || c == 0x02 || c == 0x0C || c == 0x0D || c == 0x10 || c == 0x12)) enter(AWAY);
+	}
+	bool back = false; for (int i = 0; i < n; i++) if (used[q[i].e]) back = true;                // still on the way back from the last one: no other b-b
+	if (kTestBB && st != BB && st != DASH && dep <= 0.0f && !back && !round_)
+	{
+		const UINT8 act = ram[(rob + 0x38) ^ 3];
+		// 12/03 (owner): one that is not after us in there - the target goes over to it. Running from those after us comes first: not
+		// while we are on the way away, nor with one of them (up) within its range (2.1) of us.
+		int b = -1, o = -1; bool chased = st == AWAY;
+		for (int i = 0; i < n; i++)
+		{
+			if (q[i].after && q[i].me && q[i].d < kCntReachDef) chased = true;
+			if (!q[i].hit || used[q[i].e] || q[i].d > 1.35f || heldIn(q[i].x, q[i].z)) continue;                            // 12/03 (owner): attack range 1.35 (tried 1.8, 1.5, 1.2)
+			int &w = q[i].after ? b : o;
+			if (w < 0 || q[i].d < q[w].d) w = i;
+		}
+		if (o >= 0 && !chased) b = o;
+		if (b >= 0 && (act == 0x00 || act == 0x01 || act == 0x02 || act == 0x12)) { if (risk) enter(AWAY); else { enter(BB); bbE = q[b].e; used[bbE] = true; } }
+	}
+	if (st == BB)
+	{
+		const UINT32 de = now - stF, er = 0x1A0000 + (UINT32) bbE * 0x4000;
+		bits = lever(*(const float *) &ram[er + 0x380] - px, *(const float *) &ram[er + 0x388] - pz);
+		if ((de & 7u) < 4u) bits |= 0x01;
+		g_fleeTgt = bbE; g_fleeTgtF = now; g_fleeGate = false;
+		g_fleeBBF = now; g_aiLogA75 = 219; lastB = bits; lastA = 219; g_flmUntil = now + 2;
+		return;
+	}
+	// away: the best way, and whether there is one
+	float bx = 0.0f, bz = 0.0f; bool way = false;
+	if (st == AWAY)
+	{
+		float best = 1e30f;
+		for (int k = 0; k < 24; k++)
+		{
+			const float a = (float) k * 0.261799f, dx = cosf(a), dz = sinf(a);
+			bool ok = true; float sc = 0.0f;
+			for (int i = 0; i < n && ok; i++)
+			{
+				if (!q[i].me) continue;
+				const float lim = (q[i].d < 1.5f ? q[i].d : 1.5f) - 0.15f;
+				for (int s = 1; s <= 4; s++)
+				{
+					const float x = px + dx * 0.5f * (float) s - q[i].x, z = pz + dz * 0.5f * (float) s - q[i].z, d = sqrtf(x * x + z * z);
+					if (d < lim) { ok = false; break; }
+					if (d < 3.5f) sc += (3.5f - d) * (3.5f - d);
+				}
+			}
+			if (!ok) continue;
+			for (int i = 0; i < nt; i++) sc += 3.0f * SpkThreatDepth(t[i], px + dx, pz + dz, 0.2f);
+			if (dirF) sc -= 2.0f * (dx * hx + dz * hz);
+			if (sc >= best || !free_(dx, dz, 1.0f) || !free_(dx, dz, 2.0f)) continue;
+			best = sc; bx = dx; bz = dz; way = true;
+		}
+		if (!way && dMe < 2.5f) enter(DASH);
+	}
+	if (st == AWAY)
+	{
+		evade(lever(tg.x - px, tg.z - pz));                                                      // an attack coming, two ranges: as before
+		if (evA == 210 || evA == 212) { bits = evB; g_aiLogA75 = evA; dirF = 0; }
+		else if (way)
+		{
+			if (!dirF || now - dirF >= 6u) { hx = bx; hz = bz; dirF = now; }
+			bits = (UINT8) (lever(hx, hz) | SHIFT); g_aiLogA75 = 215;
+		}
+		else { bits = (UINT8) (lever(px - tg.x, pz - tg.z) | SHIFT); g_aiLogA75 = 215; }
+	}
+	else if (st == DASH)
+	{
+		if (!dirF) dsF = now;
+		const UINT32 de = now - dsF;
+		if (spd >= 0.04f) slowF = now;
+		if (de > 10u && (dMe >= 3.5f || de >= 120u)) { enter(STOP); }
+		else
+		{
+			if (!dirF || (de > 14u && (now - slowF > 8u || !free_(hx, hz, 0.8f))))               // the gap: wide, free behind, far from them at the end
+			{
+				float best = -1e30f;
+				for (int k = 0; k < 32; k++)
+				{
+					const float a = (float) k * 0.196350f, dx = cosf(a), dz = sinf(a);
+					float len = 4.0f; while (len > 0.9f && !free_(dx, dz, len)) len -= 1.0f;
+					if (len < 0.9f) continue;
+					float c = 1.2f;                                                  // the nearest body beside the way
+					for (int i = 0; i < n; i++)
+					{
+						const float ox = q[i].x - px, oz = q[i].z - pz, al = ox * dx + oz * dz, lat = fabsf(ox * dz - oz * dx);
+						if (al > 0.0f && al < len + 0.5f && lat < c) c = lat;
+					}
+					const float end = minMe(px + dx * len, pz + dz * len);
+					float sc = 2.0f * c + (end < 4.0f ? end : 4.0f) + (c < 0.5f ? (c - 0.5f) * 10.0f : 0.0f);
+					if (sc > best) { best = sc; hx = dx; hz = dz; }
+				}
+				if (!dirF) SpikeoutGateNote(now, "[FLEE] node %u: cornered (%.2f to the nearest, %d after us in range) - dash through\n", node, dMe, in);
+				dirF = slowF = stF = now;
+			}
+			const UINT32 d2 = now - stF; const UINT8 b = lever(hx, hz);
+			const UINT32 off = (prevB & 0xF0) == b && d2 == 0 ? 1u : 0u;                     // already held that way: let go first, else no tap
+			static UINT32 sh = 0; if (d2 == 0) sh = off;
+			if (d2 < sh) bits = 0;
+			else bits = d2 - sh == 3u ? 0 : b;
+			if (d2 >= 18u && spd >= 0.04f && spd < 0.09f && ram[(rob + 0x38) ^ 3] != 0x0C) stF = now + 1;   // walking: the taps again
+			g_aiLogA75 = 216;
+		}
+	}
+	if (st == STOP)
+	{
+		const UINT8 act = ram[(rob + 0x38) ^ 3];
+		if (now - stF >= 1u && act != 0x0C && act != 0x0D && act != 0x10) enter(TURN);
+		else if (now - stF >= 8u) enter(TURN);
+		else { bits = SHIFT; g_aiLogA75 = 217; }
+	}
+	if (st == TURN)
+	{
+		const float y = (float) (short) *(const UINT16 *) &ram[(rob + 0x2A) ^ 2] * (3.14159265f / 32768.0f);
+		const float c = ((tg.x - px) * -sinf(y) + (tg.z - pz) * -cosf(y)) / (tg.d + 1e-4f);
+		if (c > 0.866f || now - stF >= 30u) enter(NEAR_);
+		else { bits = lever(tg.x - px, tg.z - pz); g_aiLogA75 = 218; }
+	}
+	if (!kTestBB)
+	{
+		if (st == NEAR_)                                                                     // the AI's own way; round two ranges / an attack
+		{
+			evade(aiB);
+			if (evA >= 210 && evA <= 212) { bits = evB; g_aiLogA75 = evA; }
+			else
+			{
+				bits = aiB; g_aiLogA75 = aiA;
+				const float y = (float) (short) *(const UINT16 *) &ram[(rob + 0x2A) ^ 2] * (3.14159265f / 32768.0f);
+				if ((bits & 0x03) && !g_fleeGate && heldIn(px - sinf(y), pz - cosf(y))) bits &= (UINT8) ~0x03;   // an ally's hold in front of us
+				lastB = bits; lastA = aiA;
+				return;
+			}
+		}
+		if (*(const UINT16 *) &ram[(rob + 0x224E) ^ 2] && (prevB & 0x02)) bits |= 0x02;          // a C held: letting go of it here is an attack
+		g_fleeGate = false; lastB = bits; lastA = g_aiLogA75; g_flmUntil = now + 2;              // the combo is dropped
+		return;
+	}
+	if (st == NEAR_ && tg.d < 6.0f && !g_fleeGate)
+	{
+		const float dx = (tg.x - px) / (tg.d + 1e-4f), dz = (tg.z - pz) / (tg.d + 1e-4f);
+		if (free_(dx, dz, tg.d > 1.0f ? tg.d - 0.5f : 0.5f))
+		{
+			bits = !tg.hit && tg.d < 1.8f ? (UINT8) (lever(-dx, -dz) | SHIFT) : (UINT8) (lever(dx, dz) | (tg.d <= 1.2f ? SHIFT : 0));   // in to 1.2 (Shift from there: no grab)
+			g_aiLogA75 = 214;
+			if (tg.hit) { evade(bits); if (evA >= 210 && evA <= 212) { bits = evB; g_aiLogA75 = evA; } else g_aiLogA75 = 214; }   // round two ranges on the way in (212), round an attack (211)
+		}
+	}
+	if (!(g_fleeGate && st == NEAR_)) bits &= (UINT8) ~0x03;
+	lastB = bits; lastA = g_aiLogA75;
+	g_fleeGate = g_fleeGate && st == NEAR_;                                                      // running away first: no kick then
+	g_flmUntil = now + 2;                                                                        // the combo is dropped
+}
 // 12/02 (owner): a nearby ally using its SP - we hold ours back. Every player's SP (Rob +0x3F25) is watched; a drop is an SP
 // used (a special, the appeal). True when another live player within 6 of us (me = our Rob) dropped SP in the last 60 frames.
 static bool SpkAllySpNear(const UINT8 *ram, UINT32 me)
@@ -2893,7 +3974,7 @@ static UINT8 SpkBcjGuard(UINT8 bits)
 	lastF = g_ppcTraceFrame;
 	static const UINT8 K[3] = { 0x01, 0x02, 0x08 };   // B, C, J
 	UINT8 out = bits;
-	if (g_ppcTraceFrame >= g_aiSpecOkUntil)
+	if (g_ppcTraceFrame >= g_aiSpecOkUntil && !g_lindaSeqOn)   // 12/02 (owner): Linda's front-hold sequence (C, then B+J with C held) is let through
 	{
 		// "recent" = down now or newly pressed within the last 4 frames
 		bool recent[3]; bool fresh[3];
@@ -2930,6 +4011,25 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 	if (ram[0x10402D ^ 3] == SPIKEOUT_AREA_GATE_PASSAGE) return 0;   // gate passage (area 36): the AI stops thinking
 	UINT32 rob = 0x1A0000 + (node - 1) * 0x4000;
 	UINT32 pflags = *(const UINT32 *) &ram[rob + 0x00];
+	// 12/02 (owner): after a down, getting up + about 100 frames is invincible. The get-up motion writes the timer Rob +0x3F22
+	// itself (motion command at 0x2215C; it ticks down at 0x1E384). g_selfInv: our mot_kind shows rise (0x00010000), or the
+	// get-up ended within 200 frames and the timer has more than 20 frames left (owner c: the last 20 frames are normal). If the
+	// timer was 0 when the get-up ended: 80 frames from then (100 - 20).
+	{
+		static UINT32 riseEndF = 0; static bool rising = false, riseSeen = false, invPrev = false; static UINT16 timerAtEnd = 0;
+		const bool aliveMe = (pflags & 1) && (short) *(const UINT16 *) &ram[(rob + 0x3F02) ^ 2] > 0;
+		const bool riseNow = aliveMe && (*(const UINT32 *) &ram[rob + 0x44] & 0x00010000u);
+		const UINT16 invT = *(const UINT16 *) &ram[(rob + 0x3F22) ^ 2];
+		if (rising && !riseNow) { riseEndF = g_ppcTraceFrame; timerAtEnd = invT; riseSeen = true; }
+		rising = riseNow;
+		bool inv = riseNow;
+		if (!inv && riseSeen && aliveMe && g_ppcTraceFrame - riseEndF < 200u)
+			inv = timerAtEnd > 0 ? invT > 20 : g_ppcTraceFrame - riseEndF < 80u;
+		if (inv != invPrev)
+			SpikeoutGateNote(g_ppcTraceFrame, inv ? "[RISEINV] node %u: getting up - invincible, no evading / getting away (timer %u)\n"
+			                                      : "[RISEINV] node %u: invincibility over (timer %u)\n", node, (unsigned) invT);
+		invPrev = inv; g_selfInv = inv;
+	}
 	float px = *(const float *) &ram[rob + 0x380];
 	float pz = *(const float *) &ram[rob + 0x388];
 	unsigned estart = (pcnt >= 1 && pcnt <= 8) ? pcnt : 4;
@@ -2944,27 +4044,14 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 		float dx = cx - px, dz = cz - pz, d = dx * dx + dz * dz;
 		if (d < bestd) { bestd = d; ex = cx; ez = cz; found = 1; tSlot = (int) e; }
 	}
+	SpkFlameTick(ram, rob, estart, node);
 	// 11/25 (owner, 3rd): the target is simply the nearest live enemy (Rob +0 bit 1, HP > 0). Left out only: one on another
 	// level we could not get to (held out 10 s while it stays there, g_aiHeightExclUntil) and, in area 75's start room,
-	// anything but a boss until we have been within 1 of a live boss (g_a75Near) - the area's own rule, kept.
+	// anything but PYTHON while it lives (SpkA75Skip) - the area's own rule.
 	{
 		const float myY = *(const float *) &ram[rob + 0x384];
 		auto hExcl = [&](int sl) { return sl >= 0 && sl < 20 && g_ppcTraceFrame < g_aiHeightExclUntil[sl] &&
 			fabsf(*(const float *) &ram[0x1A0000 + (unsigned) sl * 0x4000 + 0x384] - myY) > AI_HEIGHT_GAP; };   // 11/11: came down -> fair game again
-		if (!SpikeoutA75BossOnly(ram)) g_a75Near = false;
-		else if (!g_a75Near)
-			for (unsigned e9 = estart; e9 < 20 && !g_a75Near; e9++)
-			{
-				const UINT32 er = 0x1A0000 + e9 * 0x4000;
-				if (!SpkEnemyLive(ram, er) || ram[(er + 0x73) ^ 3] < 4) continue;
-				const float qx = *(const float *) &ram[er + 0x380] - px, qz = *(const float *) &ram[er + 0x388] - pz;
-				if (qx * qx + qz * qz < 1.0f)
-				{
-					g_a75Near = true;
-					SpikeoutGateNote(g_ppcTraceFrame, "[A75] node %u: within 1 of boss E%u - small fry are targets from now on\n", node, e9);
-				}
-			}
-		const bool a75BossOnly = SpikeoutA75BossOnly(ram) && !g_a75Near;
 		// 11/25 (owner, 4th): the pairing from before today back. Every cabinet sees the same game state, so each works out the
 		// same player <-> enemy pairs for EVERYONE: the closest free player and free enemy are paired, again and again (last
 		// frame's pairs count at a quarter of the distance, so they don't flip); players left over take the enemy nearest to
@@ -2999,6 +4086,20 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 				if (d < pNear[i]) pNear[i] = d;
 			}
 		}
+		// 12/03 (owner): area 75 - small fry (class under 4) 6 or more from a player are nothing to that player, as long as there is something else
+		// for it: a boss anywhere or fry nearer than 6 (else nobody would finish the last ones). far75[i]: player i ignores them.
+		bool far75[8] = { false };
+		const bool inA75 = ram[0x10402D ^ 3] == 75;
+		auto fry75 = [&](int sl) { return ram[(0x1A0000 + (unsigned) sl * 0x4000 + 0x73) ^ 3] < 4; };
+		if (inA75)
+			for (int i = 0; i < np; i++)
+				for (int j = 0; j < ne && !far75[i]; j++)
+				{
+					const float dx = eex[j] - ppx[i], dz = eez[j] - ppz[i];
+					if (hExcl(elist[j])) continue;
+					if (!fry75(elist[j]) || dx * dx + dz * dz < 36.0f) far75[i] = true;
+				}
+		auto skip75 = [&](int i, int j) { const float dx = eex[j] - ppx[i], dz = eez[j] - ppz[i]; return far75[i] && fry75(elist[j]) && dx * dx + dz * dz >= 36.0f; };
 		for (int k = 0; k < np && k < ne; k++)
 		{
 			float bd2 = 1e30f; int bp = -1, be = -1;
@@ -3007,7 +4108,7 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 				if (pUsed[i]) continue;
 				for (int j = 0; j < ne; j++)
 				{
-					if (eUsed[j]) continue;
+					if (eUsed[j] || skip75(i, j)) continue;
 					float dx = eex[j] - ppx[i], dz = eez[j] - ppz[i], d = dx * dx + dz * dz;
 					if (sqrtf(d) >= pNear[i] + 8.0f) continue;   // 11/25: too far beyond its nearest
 
@@ -3024,6 +4125,7 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 			float bd2 = 1e30f; int be = -1;
 			for (int j = 0; j < ne; j++)
 			{
+				if (skip75(i, j)) continue;
 				float dx = eex[j] - ppx[i], dz = eez[j] - ppz[i], d = dx * dx + dz * dz;
 				if (prevAssign[plist[i]] == elist[j]) d *= 0.25f;
 				if (d < bd2) { bd2 = d; be = j; }
@@ -3031,19 +4133,27 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 			if (be >= 0) assign[plist[i]] = elist[be];
 		}
 		for (int i = 0; i < 8; i++) prevAssign[i] = assign[i];
+		bool ign75[20] = { false };                            // area 75: the far fry we ignore - off the list for all the rules below
+		for (int i = 0; i < np; i++)
+			if (plist[i] == (int) node - 1)
+			{
+				int n2 = 0;
+				for (int j = 0; j < ne; j++) { if (skip75(i, j)) { ign75[elist[j]] = true; continue; } eex[n2] = eex[j]; eez[n2] = eez[j]; elist[n2++] = elist[j]; }
+				ne = n2; break;
+			}
 		// 11/25 (owner, 4th): the lock from before today (only this part): an enemy held by another player (its mot_kind2
 		// tsukamare 0x00100000) is left to them - unless we hold someone and it is within 2 of us (then it is ours).
 		const bool meHold = (*(const UINT32 *) &ram[rob + 0x48] & 0x00200000u) != 0;
 		auto locked = [&](int sl) {
 			const UINT32 er = 0x1A0000 + (unsigned) sl * 0x4000;
-			if (!(*(const UINT32 *) &ram[er + 0x48] & 0x00100000u)) return false;
+			if (!(*(const UINT32 *) &ram[er + 0x48] & 0x00100000u) && ram[(er + 0x38) ^ 3] != 0x09) return false;   // 12/03: 09 = held, the flag is off during the knees and the throw
 			const float qx = *(const float *) &ram[er + 0x380] - px, qz = *(const float *) &ram[er + 0x388] - pz;
 			return !(meHold && qx * qx + qz * qz < 4.0f); };
 		// ours: the paired one if we can go for it; else the nearest one we can (as before: not on another level we could not
 		// get to, area 75's bosses-only rule; now also not locked)
 		auto distOf = [&](int sl) { const UINT32 er = 0x1A0000 + (unsigned) sl * 0x4000;
 			const float qx = *(const float *) &ram[er + 0x380] - px, qz = *(const float *) &ram[er + 0x388] - pz; return qx * qx + qz * qz; };
-		auto usable = [&](int sl) { return !(a75BossOnly && ram[(0x1A0000 + (unsigned) sl * 0x4000 + 0x73) ^ 3] < 4) && !hExcl(sl) && !locked(sl); };
+		auto usable = [&](int sl) { return !SpkFlameOn(ram, 0x1A0000 + (unsigned) sl * 0x4000) && !SpkA75Skip(ram, estart, sl) && !hExcl(sl) && !locked(sl); };
 		int mine = -1; float bd = 1e30f; bool anyHigh = false;
 		const int paired = assign[node - 1];
 		if (paired >= 0 && usable(paired)) { mine = paired; bd = distOf(paired); }
@@ -3051,7 +4161,7 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 			for (int j = 0; j < ne; j++)
 			{
 				const int sl = elist[j];
-				if (a75BossOnly && ram[(0x1A0000 + (unsigned) sl * 0x4000 + 0x73) ^ 3] < 4) continue;
+				if (SpkA75Skip(ram, estart, sl)) continue;
 				if (hExcl(sl)) { anyHigh = true; continue; }
 				if (locked(sl)) continue;
 				const float d = distOf(sl);
@@ -3227,7 +4337,7 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 				SpikeoutGateNote(g_ppcTraceFrame, "[LURE] node %u: area %u - %u fry spawn points\n", node, curA, nSp);
 			}
 			auto isBoss = [&](int sl) { return sl >= (int) estart && sl < 20 && ram[(0x1A0000 + (unsigned) sl * 0x4000 + 0x73) ^ 3] >= 4; };
-			const bool lureOn = nSp > 0 && !a75BossOnly && (*(const UINT32 *) &ram[rob] & 1) && ram[0x10402C ^ 3] != 7;   // 12/02 (owner, 16th): no lure in stage 7
+			const bool lureOn = nSp > 0 && !SpikeoutA75BossOnly(ram) && (*(const UINT32 *) &ram[rob] & 1) && ram[0x10402C ^ 3] != 7;   // 12/02 (owner, 16th): no lure in stage 7
 			const bool lowMe = (short) *(const UINT16 *) &ram[(rob + 0x3F02) ^ 2] <= kLowHp;   // 12/02 (owner, 2nd): HP 150 or less - no boss handler
 			// bosses held by a handler that is there (their link records), us included
 			auto takenByOther = [&](int sl) {
@@ -3248,7 +4358,7 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 				{
 					const UINT32 pr = 0x1A0000 + p2 * 0x4000;
 					if (pr == rob || !(*(const UINT32 *) &ram[pr] & 1)) continue;
-					nOth++; if ((short) *(const UINT16 *) &ram[(pr + 0x3F02) ^ 2] <= kLowHp) nLowO++;
+					nOth++; if ((short) *(const UINT16 *) &ram[(pr + 0x3F02) ^ 2] <= kAllyLowHp) nLowO++;
 				}
 				othersLow = nOth > 0 && nLowO == nOth;
 			}
@@ -3439,7 +4549,7 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 		// further than 4 is fine): first an enemy within 10 of us that targets another live player at low HP (the nearest such).
 		g_helpLow = false;
 		g_aiToAlly = false;
-		if ((short) *(const UINT16 *) &ram[(rob + 0x3F02) ^ 2] > 150 && (pflags & 1))   // 12/02 (owner, 33rd): the helper over HP 150 (was 100)
+		if ((short) *(const UINT16 *) &ram[(rob + 0x3F02) ^ 2] > kLowHp150 && (pflags & 1))   // 12/02 (owner, 33rd): the helper over HP 150 (was 100)
 		{
 			bool free = g_lureRole == 0;
 			if (!free && g_lureRole == 1 && g_lureBoss >= 0)
@@ -3457,7 +4567,7 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 				for (unsigned p2 = 0; p2 < estart && p2 < 8 && lastUp; p2++)
 				{
 					const UINT32 pr = 0x1A0000 + p2 * 0x4000;
-					if (pr != rob && (*(const UINT32 *) &ram[pr] & 1) && (short) *(const UINT16 *) &ram[(pr + 0x3F02) ^ 2] > kLowHp) lastUp = false;
+					if (pr != rob && (*(const UINT32 *) &ram[pr] & 1) && (short) *(const UINT16 *) &ram[(pr + 0x3F02) ^ 2] > kAllyLowHp) lastUp = false;
 				}
 				auto nearBoss = [&](unsigned e) -> bool {
 					if (!lastUp) return false;
@@ -3522,7 +4632,7 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 					for (unsigned p2 = 0; p2 < estart && p2 < 8 && !onLow; p2++)
 					{
 						const UINT32 pr = 0x1A0000 + p2 * 0x4000;
-						if (pr != rob && tr == (pr & 0x7FFFFF) && (*(const UINT32 *) &ram[pr] & 1) && ((short) *(const UINT16 *) &ram[(pr + 0x3F02) ^ 2] <= kLowHp || crowd3[p2])) onLow = true;
+						if (pr != rob && tr == (pr & 0x7FFFFF) && (*(const UINT32 *) &ram[pr] & 1) && ((short) *(const UINT16 *) &ram[(pr + 0x3F02) ^ 2] <= kAllyLowHp || crowd3[p2])) onLow = true;
 					}
 					if (!onLow) continue;
 					const float qx = *(const float *) &ram[er + 0x380] - px, qz = *(const float *) &ram[er + 0x388] - pz;
@@ -3587,7 +4697,7 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 		}
 		// 12/02 (owner, 16th): stage 7 - a boss before the small fry: the nearest live boss (class 4+) we can go for is the
 		// target (not at low HP - the low-HP rules below stay as they are).
-		if (ram[0x10402C ^ 3] == 7 && (short) *(const UINT16 *) &ram[(rob + 0x3F02) ^ 2] > kLowHp && (pflags & 1))
+		if (ram[0x10402C ^ 3] == 7 && (kA75BossFirst || ram[0x10402D ^ 3] != 75) && (short) *(const UINT16 *) &ram[(rob + 0x3F02) ^ 2] > kLowHp && (pflags & 1))   // 12/03 (owner): not in area 75
 		{
 			int bs = -1; float bdd = 1e30f;
 			for (int j = 0; j < ne; j++)
@@ -3791,6 +4901,107 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 				}
 			}
 		}
+		// 12/03 (owner, test: "out of their ranges - attack one that can be attacked"; "a flamethrower whose flame is not out: first of all"): of the
+		// enemies within 8 (and our target), by distance, less for one that can not hit back (stuck after its attack for longer than
+		// the way there, reeling, dizzy: -3), one after someone else or with its side / back to us (-1), our target so far (-0.7); more
+		// for one attacking or about to with us in front of it (+3), down / lying / invincible (+8), or with the place next to it in
+		// another one's range (+3). A flamethrower's holder that is not firing and can be hit: -100.
+		if (kNewEv && mine >= 0)
+		{
+			SpkAtkTrackTick(ram, estart);
+			static int tpPrev = -1; static UINT32 tpF = 0;
+			if (tpF + 1 < g_ppcTraceFrame) tpPrev = -1;
+			tpF = g_ppcTraceFrame;
+			SpkThreat th[12]; const int nt = SpkThreats(ram, rob, estart, *(const float *) &ram[rob + 0x384], th, 12);
+			int bs = -1; float bsc = 1e30f;
+			for (int j = 0; j < ne; j++)
+			{
+				const int sl = elist[j];
+				if (!usable(sl)) continue;
+				if (!kTestBB && (!SpkFlameHolder(ram, (unsigned) sl) || (*(const UINT32 *) &ram[0x1A0000 + (unsigned) sl * 0x4000 + 0x44] & 0x00038001u))) continue;   // the usual choice, but a flamethrower not firing comes first
+				const float d = sqrtf(distOf(sl));
+				if (d >= 8.0f && sl != mine) continue;
+				const UINT32 er = 0x1A0000 + (unsigned) sl * 0x4000, k = *(const UINT32 *) &ram[er + 0x44];
+				if (fabsf(*(const float *) &ram[er + 0x384] - myY) > 2.65f && sl != mine) continue;
+				const float x = *(const float *) &ram[er + 0x380], z = *(const float *) &ram[er + 0x388];
+				const float yw = (float) (short) *(const UINT16 *) &ram[(er + 0x2A) ^ 2] * (3.14159265f / 32768.0f);
+				const bool front = ((px - x) * -sinf(yw) + (pz - z) * -cosf(yw)) > 0.0f;
+				float sc = d; const bool cant = (k & 0x00038001u) != 0;
+				float reach; unsigned rec; SpkAtkLookup(g_atkTrk[sl].m, reach, rec);
+				const int left = g_atkTrk[sl].offF ? (int) rec - (int) (g_ppcTraceFrame - g_atkTrk[sl].offF) : 0;
+				if ((k & 0x00004800u) || (left > (d > 1.2f ? (int) ((d - 1.2f) / 0.08f) : 0) + 8 && !SpkFryCombo(ram, (unsigned) sl))) sc -= 3.0f;
+				if (!front || (*(const UINT32 *) &ram[er + 0x32E4] & 0x7FFFFF) != (rob & 0x7FFFFF)) sc -= 1.0f;
+				if (sl == tpPrev) sc -= 0.7f;
+				if (cant) sc += 8.0f;
+				const float ux = d > 1e-3f ? (px - x) / d : 1.0f, uz = d > 1e-3f ? (pz - z) / d : 0.0f;
+				float own = 0.0f, other = 0.0f;
+				for (int i = 0; i < nt; i++) { const float q = SpkThreatDepth(th[i], x + ux * 1.1f, z + uz * 1.1f, 0.0f); if (th[i].e == sl) own = q; else if (q > other) other = q; }
+				if (own > 0.0f) sc += 3.0f;
+				if (other > 0.0f) sc += 3.0f;
+				for (unsigned o = estart; o < 20; o++)                                           // +3 for each other one whose range (2.1) that place is in
+				{
+					const float ox = *(const float *) &ram[0x1A0000 + o * 0x4000 + 0x380] - (x + ux * 1.1f), oz = *(const float *) &ram[0x1A0000 + o * 0x4000 + 0x388] - (z + uz * 1.1f);
+					if ((int) o != sl && ox * ox + oz * oz < kCntReachDef * kCntReachDef && SpkCanAttack(ram, o, *(const float *) &ram[rob + 0x384], rob)) sc += 3.0f;
+				}
+				if (!cant && SpkFlameHolder(ram, (unsigned) sl)) sc -= 100.0f;
+				if (sc < bsc) { bsc = sc; bs = sl; }
+			}
+			if (bs >= 0 && bs != mine) { mine = bs; bd = distOf(bs); g_aiDnKeep = false; g_aiBossDownWait = false; }
+			tpPrev = mine;
+		}
+		// 12/03 (owner): our target is firing a flamethrower - off it, the nearest other enemy we can go for instead. Over all the
+		// rules above. Nobody else: it stays the target (so we don't walk off to the exit) - SpkFlameDodge keeps us out of the flame.
+		{
+			static int ftLog = -1;
+			const bool fire = mine >= 0 && SpkFlameOn(ram, 0x1A0000 + (unsigned) mine * 0x4000);
+			if (fire)
+			{
+				int ns = -1; float nd = 1e30f;
+				for (int j = 0; j < ne; j++)
+				{
+					if (elist[j] == mine || !usable(elist[j])) continue;
+					const float d = distOf(elist[j]);
+					if (d < nd) { nd = d; ns = elist[j]; }
+				}
+				if (ns >= 0)
+				{
+					if (ftLog != mine) SpikeoutGateNote(g_ppcTraceFrame, "[FLAME] node %u: E%d is firing - on E%d instead\n", node, mine, ns);
+					ftLog = mine;
+					mine = ns; bd = nd; g_aiDnKeep = false; g_aiBossDownWait = false;
+				}
+			}
+			else if (mine >= 0) ftLog = -1;
+			// one just done firing and near enough to get at while it is stuck: that one (the nearest), not at low HP
+			if ((short) *(const UINT16 *) &ram[(rob + 0x3F02) ^ 2] > kLowHp)
+			{
+				int ps = -1; float pd = 1e30f;
+				for (int j = 0; j < ne; j++)
+				{
+					if (hExcl(elist[j]) || locked(elist[j]) || !SpkFlamePunish(ram, rob, elist[j])) continue;
+					const float d = distOf(elist[j]);
+					if (d < pd) { pd = d; ps = elist[j]; }
+				}
+				static int fpLog = -1;
+				if (ps >= 0)
+				{
+					if (fpLog != ps) SpikeoutGateNote(g_ppcTraceFrame, "[FLAME] node %u: E%d is done firing, %d frames left, %.2f away - at it\n", node, ps, g_flPun[ps], sqrtf(pd));
+					if (mine != ps) { g_aiDnKeep = false; g_aiBossDownWait = false; }
+					mine = ps; bd = pd;
+				}
+				fpLog = ps;
+			}
+		}
+		if (mine >= 0 && mine < 20 && ign75[mine])             // area 75: one of the rules above still took a far one
+		{
+			mine = -1; bd = 1e30f;
+			for (int j = 0; j < ne; j++)
+			{
+				if (hExcl(elist[j]) || locked(elist[j])) continue;
+				const float d = distOf(elist[j]);
+				if (d < bd) { bd = d; mine = elist[j]; }
+			}
+			g_aiDnKeep = false; g_aiBossDownWait = false;
+		}
 		g_aiOtherLevelOnly = mine < 0 && anyHigh;   // only enemies on another level left (the wait spots use it)
 		g_aiTgtOnMe = false;
 		found = 0;
@@ -3812,14 +5023,16 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 		// 0x00800000 within the last 30 frames). a75 = 190.
 		{
 			static UINT32 mLastF = ~0u, mStillF = 0, mAtkF = 0; static int mPrevHp = -1, mEnHp[20], mIdx = -1, mDir = 1, mArrived = 0; static bool mEnInit = false, mResume = false;
+			static UINT32 mRunF = 0, mTimedF = 0; static float mRunPx = 0.0f, mRunPz = 0.0f; static bool mRunPrev = false, mTimed = false;   // 12/02 (owner): running 5 s -> a 6 s marathon
 			if (g_ppcTraceFrame != mLastF)
 			{
 				mLastF = g_ppcTraceFrame;
+				if (g_marHit >= 0 && !g_stkPh) g_marOn = true;                          // 12/05: was attacking on the way
 				// 11/26 (owner, 2nd): areas 27 and 40 (each its own route). An area change ends a marathon and forgets the route.
 				static unsigned mArea = 0;
 				const unsigned curAm = ram[0x10402D ^ 3];
 				const bool areaChanged = curAm != mArea; mArea = curAm;
-				const bool inA40 = (curAm == 40 || curAm == 27 || curAm == 29 || curAm == 43 || curAm == 6 || curAm == 47 || curAm == 41 || curAm == 20) && (pflags & 1) && !areaChanged;
+				const bool inA40 = kMarathon && (curAm == 40 || curAm == 27 || curAm == 29 || curAm == 43 || curAm == 6 || curAm == 47 || curAm == 41 || curAm == 38 || curAm == 20) && (pflags & 1) && !areaChanged;
 				const int hpMe = (short) *(const UINT16 *) &ram[(rob + 0x3F02) ^ 2];
 				const float myYm = *(const float *) &ram[rob + 0x384];
 				static UINT32 mNoTgtF = 0;                                                // 11/28: areas 47 / 41, the last frame with a target
@@ -3839,53 +5052,84 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 				}
 				mEnInit = true;
 				const bool hurt = mPrevHp > 0 && hpMe < mPrevHp;
+				// 12/02 (owner): running = our own action is the dash run (Rob +0x38 top byte 0x0C), counted only outside a marathon
+				{ const float vx = px - mRunPx, vz = pz - mRunPz; (void) vx; (void) vz; const bool runNow = (ram[(rob + 0x38) ^ 3] == 0x0C) && !areaChanged;   // 12/02 (owner, 2nd): by our own action (Rob +0x38 top byte 0C = dash run; a wall does not stop it), not the speed
+				  if (!runNow || g_marOn || !mRunPrev) mRunF = g_ppcTraceFrame; mRunPrev = runNow; mRunPx = px; mRunPz = pz; }
 				mPrevHp = hpMe;
 				// 11/26 (owner): the route is hard-coded - the area 40 lines of bin64\PonMi\waypoints.txt (10:15), in that order
 				// (all at y -12.2..-12.5). The file is no longer read for it.
+				// 12/05 (owner): the area 40 lines of 12/05 09:45 instead (18 points, y -12.3..-12.6; were the 10 points of 11/26)
 				static const std::pair<float, float> wp40[] = {
-					{ -45.987f, -68.199f }, { -40.067f, -63.224f }, { -24.450f, -62.765f }, {  -2.331f, -63.872f }, {  -1.237f, -38.291f },
-					{ -14.530f, -43.011f }, { -12.744f, -21.818f }, { -58.968f, -24.974f }, { -53.977f, -42.138f }, { -15.597f, -42.982f },
+					{ -21.035f, -64.428f }, {  -9.577f, -61.941f }, {  -8.724f, -45.038f }, { -14.847f, -42.529f }, { -14.901f, -24.896f },
+					{ -53.043f, -24.035f }, { -53.658f, -41.371f }, { -38.770f, -42.901f }, { -27.982f, -43.106f }, { -16.332f, -43.612f },
+					{ -15.235f, -25.229f }, { -29.894f, -24.301f }, { -40.526f, -23.905f }, { -51.160f, -23.509f }, { -53.146f, -40.677f },
+					{ -43.470f, -41.954f }, { -28.816f, -43.647f }, { -13.897f, -43.051f },
 				};
-				// 11/26 (owner, 2nd): area 27 - the area 27 lines of bin64\PonMi\waypoints.txt (12:24), in that order (y -12.2..-12.5).
+				// 12/05 (owner): area 27 - its own route again: the area 27 lines of waypoints.txt (12/05 11:01), in that order
+				// (9 points, y -12.2..-12.5; for a while it had the route of area 40, the same map 0x10).
 				static const std::pair<float, float> wp27[] = {
-					{ -22.413f, -43.293f }, { -36.805f, -43.316f }, { -59.670f, -43.351f }, { -59.355f, -63.191f }, { -31.577f, -62.822f },
-					{  -2.666f, -62.789f },
+					{ -19.327f, -43.638f }, { -35.406f, -43.105f }, { -54.667f, -42.940f }, { -53.855f, -61.949f }, { -33.618f, -62.741f },
+					{ -6.541f, -61.972f }, { -7.256f, -45.441f }, { -31.347f, -43.067f }, { -54.872f, -43.734f },
 				};
-				// 11/26 (owner, 3rd): area 29 - the area 29 lines of bin64\PonMi\waypoints.txt (13:05), in that order (y -4.8..-4.9).
+				// 11/26 (owner, 3rd): area 29. 12/05 (owner): the area 29 lines of bin64\PonMi\waypoints.txt (12/05 10:27), in that order
+				// (30 points, y -4.8..-5.0; were the 6 points of 11/26).
 				static const std::pair<float, float> wp29[] = {
-					{ 103.099f, -38.508f }, { 115.604f, -37.572f }, { 115.519f,  -0.178f }, {  91.589f,   0.162f }, {  91.039f,  10.267f },
-					{ 116.420f,  10.794f },
+					{ 102.520f, -12.673f }, { 103.434f, -19.735f }, { 103.580f, -28.634f }, { 104.113f, -36.149f }, { 109.893f, -37.541f },
+					{ 114.255f, -34.716f }, { 114.510f, -26.865f }, { 115.464f, -20.020f }, { 115.039f, -11.821f }, { 114.852f, -0.661f },
+					{ 110.829f, -1.004f }, { 103.953f, -0.299f }, { 97.483f, -1.088f }, { 91.850f, -0.235f }, { 90.912f, 9.527f },
+					{ 101.633f, 10.874f }, { 109.290f, 11.081f }, { 115.456f, 11.230f }, { 115.574f, 17.481f }, { 115.852f, 26.952f },
+					{ 111.340f, 30.539f }, { 104.251f, 36.671f }, { 96.440f, 36.951f }, { 88.415f, 37.834f }, { 81.654f, 30.151f },
+					{ 82.013f, 23.763f }, { 84.415f, 28.546f }, { 81.009f, 34.464f }, { 76.399f, 29.689f }, { 84.152f, 21.995f },
 				};
 				// 11/26 (owner, 4th): area 43 - the area 43 lines of bin64\PonMi\waypoints.txt (13:18), in that order (y 9.1..9.2).
 				static const std::pair<float, float> wp43[] = { { -29.401f, -34.864f }, { -29.238f, -46.644f }, { -51.599f, -44.680f } };
 				// 11/28 (owner, 5th): area 6 - the area 6 lines of bin64\PonMi\waypoints.txt (11/28 11:22), in that order (y 0.3).
 				static const std::pair<float, float> wp6[] = { { 18.068f, 24.176f }, { 46.445f, 23.964f } };
-				// 11/28 (owner, 6th): area 47 - the area 47 lines of bin64\PonMi\waypoints.txt (11/28 11:49), in that order (y -7.5).
+				// 11/28 (owner, 6th): area 47 (and 41, 38: the same map). 12/05 (owner): the area 41 lines of bin64\PonMi\waypoints.txt
+				// (12/05 09:12), in that order (y -6.9..-5.9; were the 7 points of 11/28).
 				static const std::pair<float, float> wp47[] = {
-					{ -41.393f, -72.974f }, { -47.681f, -75.295f }, { -54.672f, -73.967f }, { -55.597f, -65.591f }, { -50.523f, -59.231f },
-					{ -42.116f, -60.104f }, { -40.933f, -71.666f },
+					{ -38.371f, -57.609f }, { -43.816f, -60.852f }, { -50.661f, -64.785f }, { -46.432f, -68.936f }, { -52.327f, -73.191f },
+					{ -57.212f, -76.923f },
 				};
 				// 11/29 (owner, 7th): area 20 - the area 20 lines of bin64\PonMi\waypoints.txt (11/29 17:26), in that order (y -6.9..-7.1).
 				static const std::pair<float, float> wp20[] = {
 					{  -9.005f,  11.107f }, {  -3.778f,   9.147f }, {  -4.163f,   3.257f }, { -11.047f,   4.579f }, {  -8.007f,   7.649f },
 				};
 				// 11/28 (owner): area 41 = the same room as 47 - the same route.
-				const bool a47 = curAm == 47 || curAm == 41;
-				const std::pair<float, float> *wp = curAm == 20 ? wp20 : curAm == 27 ? wp27 : curAm == 29 ? wp29 : curAm == 43 ? wp43 : curAm == 6 ? wp6 : a47 ? wp47 : wp40;
-				const int nWp = curAm == 20 ? (int) (sizeof(wp20) / sizeof(wp20[0])) : curAm == 27 ? (int) (sizeof(wp27) / sizeof(wp27[0])) : curAm == 29 ? (int) (sizeof(wp29) / sizeof(wp29[0])) : curAm == 43 ? 3
+				const bool a47 = curAm == 47 || curAm == 41 || curAm == 38;   // 12/05 (owner): 38 too - map 0x12 is areas 38 / 41 / 47
+				const std::pair<float, float> *wp = curAm == 20 ? wp20 : curAm == 29 ? wp29 : curAm == 43 ? wp43 : curAm == 6 ? wp6 : a47 ? wp47 : curAm == 27 ? wp27 : wp40;
+				const int nWp = curAm == 20 ? (int) (sizeof(wp20) / sizeof(wp20[0])) : curAm == 29 ? (int) (sizeof(wp29) / sizeof(wp29[0])) : curAm == 43 ? 3
 				                                                                                   : curAm == 6 ? 2 : a47 ? (int) (sizeof(wp47) / sizeof(wp47[0]))
-				                                                                                   : (int) (sizeof(wp40) / sizeof(wp40[0]));
-				if (!inA40 || hpMe <= 0 || nWp == 0)
+				                                                                                   : curAm == 27 ? (int) (sizeof(wp27) / sizeof(wp27[0])) : (int) (sizeof(wp40) / sizeof(wp40[0]));
+				// 12/05 (owner: "area 41 - it does not start, a small fry right above does not come down"): areas 47 / 41 / 38 count the time
+				// with no hit either way while a live enemy is there, target or not (mNoTgtF). Before, "15 s with a target" and "15 s without
+				// one" each started over when the other was true, and an enemy on another level is a target again for a moment every 10 s.
+				// The 15 s also end the stuck avoidance (10 s, it always came first).
+				// 12/05 (owner): areas 27 / 40 by the same rule.
+				const bool any15 = a47 || curAm == 27 || curAm == 40;
+				if (!any15 || hurt || landed || ne == 0) mNoTgtF = g_ppcTraceFrame;
+				if (g_stkPh && inA40 && any15 && hpMe > kLowHp && g_ppcTraceFrame - mNoTgtF >= 863u) { g_stkPh = 0; g_marOn = false; }
+				if (g_stkPh && inA40)
 				{
-					if (g_marOn) SpikeoutGateNote(g_ppcTraceFrame, "[MARATHON] node %u: over (%s)\n", node, !inA40 ? "left the area" : hpMe <= 0 ? "dead" : "no waypoints");
-					g_marOn = false; mStillF = g_ppcTraceFrame; mResume = false;
+					// 12/05: the stuck avoidance (12/03) has g_marOn / X / Z now - no marathon until it is over; the 15 s go on as usual
+					if (hurt || landed || mine < 0) mStillF = g_ppcTraceFrame;
+				}
+				else if (!inA40 || hpMe <= 0 || nWp == 0)
+				{
+					if (g_marOn && !g_stkPh && kMarathon) SpikeoutGateNote(g_ppcTraceFrame, "[MARATHON] node %u: over (%s)\n", node, !inA40 ? "left the area" : hpMe <= 0 ? "dead" : "no waypoints");
+					g_marOn = false; mTimed = false; mStillF = g_ppcTraceFrame; mResume = false;
 				}
 				else if (g_marOn)
 				{
-					if (hurt || ne == 0 || hpMe <= kLowHp)   // 12/02 (owner, 19th): and at HP 100 or less
+					if (mTimed && (hurt || g_ppcTraceFrame - mTimedF >= 345u))   // 12/02 (owner): the running way in - 6 s, or hit by an enemy
+					{
+						SpikeoutGateNote(g_ppcTraceFrame, "[MARATHON] node %u: over (%s) at (%.2f,%.2f)\n", node, hurt ? "hit by an enemy" : "6 s", px, pz);
+						g_marOn = false; mTimed = false; mStillF = g_ppcTraceFrame; mResume = !hurt;   // 6 s: the next run goes on from the next point
+					}
+					else if (!mTimed && (hurt || ne == 0 || hpMe <= kLowHp))   // 12/02 (owner, 19th): and at HP 100 or less
 					{
 						SpikeoutGateNote(g_ppcTraceFrame, "[MARATHON] node %u: over (%s) at (%.2f,%.2f)\n", node, hurt ? "hit by an enemy" : ne == 0 ? "no live enemy left" : "HP 100 or less", px, pz);
-						g_marOn = false; mStillF = g_ppcTraceFrame; mResume = false;
+						g_marOn = false; mTimed = false; mStillF = g_ppcTraceFrame; mResume = false;
 					}
 					else
 					{
@@ -3901,11 +5145,12 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 							mArrived++;
 							// 11/28 (owner): areas 47 / 41 kept running without a search for a while (2nd: taken back; 3rd: back in -
 							// they run on from point to point; the other areas search again after 2 points).
-							if (mArrived >= 2 && !a47)
+							// 12/05 (owner): areas 40 / 27 run on too.
+							if (mArrived >= 2 && !a47 && curAm != 40 && curAm != 27 && !mTimed)   // 12/02 (owner): the running way in does not stop at points
 							{
 								SpikeoutGateNote(g_ppcTraceFrame, "[MARATHON] node %u: at point %d (%d reached) - searching again (next point %d)\n", node, mIdx + 1, mArrived, nx + 1);
 								mIdx = nx; mResume = true;
-								g_marOn = false; mStillF = g_ppcTraceFrame;
+								g_marOn = false; mTimed = false; mStillF = g_ppcTraceFrame;
 							}
 							else
 							{
@@ -3920,13 +5165,14 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 					const bool still15 = !(hurt || landed || mine < 0) && g_ppcTraceFrame - mStillF >= 863u;   // 15 s (57.5 fps)
 					if (hurt || landed || mine < 0) mStillF = g_ppcTraceFrame;
 					// 11/28 (owner): areas 47 / 41 - a 2nd way in: no target for 15 s while a live enemy is there (the enemies of
-					// that room stay on another level, so the bots there have no target and the way above never counts).
-					if (!a47 || mine >= 0 || ne == 0) mNoTgtF = g_ppcTraceFrame;
-					const bool noTgt15 = a47 && g_ppcTraceFrame - mNoTgtF >= 863u;
-					if ((still15 || noTgt15) && hpMe > kLowHp)   // 12/02 (owner, 19th): not started at HP 100 or less
+					// that room stay on another level, so the bots there have no target and the way above never counts). 12/05: with a
+					// target too, see above.
+					const bool noTgt15 = any15 && g_ppcTraceFrame - mNoTgtF >= 863u;
+					const bool run5 = g_ppcTraceFrame - mRunF >= 288u;   // 12/02 (owner): running 5 s (57.5 fps) -> a 6 s marathon
+					if ((still15 || noTgt15 || run5) && hpMe > kLowHp)   // 12/02 (owner, 19th): not started at HP 100 or less
 					{
 						mNoTgtF = g_ppcTraceFrame;
-						if (noTgt15) SpikeoutGateNote(g_ppcTraceFrame, "[MARATHON] node %u: no target for 15 s (area %u)\n", node, curAm);
+						if (noTgt15) SpikeoutGateNote(g_ppcTraceFrame, "[MARATHON] node %u: 15 s with no hit either way, target or not (area %u)\n", node, curAm);
 						float bd2 = 1e30f;
 						if (!mResume || mIdx < 0 || mIdx >= nWp) { mResume = false; mIdx = 0; mDir = 1; }
 						for (int k = 0; k < nWp && !mResume; k++)
@@ -3936,12 +5182,152 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 						}
 						mResume = false; mArrived = 0;
 						g_marOn = true;
+						mTimed = run5 && !still15 && !noTgt15; mTimedF = g_ppcTraceFrame; mRunF = g_ppcTraceFrame;
 						SpikeoutGateNote(g_ppcTraceFrame, "[MARATHON] node %u: %s - running, point %d of %d first (me (%.2f,%.2f))\n", node,
-						                 noTgt15 ? "15 s with no target" : "15 s with no hit either way", mIdx + 1, nWp, px, pz);
+						                 mTimed ? "running for 5 s (6 s marathon)" : noTgt15 ? "15 s with nothing" : "15 s with no hit either way", mIdx + 1, nWp, px, pz);
 					}
 				}
-				if (g_marOn || !inA40) mNoTgtF = g_ppcTraceFrame;   // the no-target count starts over after a marathon / outside
-				if (g_marOn) { g_marX = wp[mIdx].first; g_marZ = wp[mIdx].second; }
+				if ((g_marOn && !g_stkPh && !mTimed) || !inA40) mNoTgtF = g_ppcTraceFrame;   // the no-target count starts over after a marathon / outside
+				if (g_marOn && !g_stkPh) { g_marX = wp[mIdx].first; g_marZ = wp[mIdx].second; }
+				// 12/05 (owner): an enemy within 1 (same level, not down / invincible): attack it. The one we are at first, else the
+				// nearest. A combo, an attack or a hold once begun is finished, also when it is further than 1 by then.
+				{
+					int hs = -1;
+					if (g_marOn && !g_stkPh)
+					{
+						const bool busy = g_aiCbPat >= 0 || (*(const UINT32 *) &ram[rob + 0x44] & 0x00800000u) || (*(const UINT32 *) &ram[rob + 0x48] & 0x00200000u);
+						float hd = 1.0f;
+						for (unsigned e = estart; e < 20; e++)
+						{
+							const UINT32 er = 0x1A0000 + e * 0x4000;
+							if (!SpkEnemyLive(ram, er)) continue;
+							if ((int) e == g_marHit && busy) { hs = (int) e; break; }
+							if (fabsf(*(const float *) &ram[er + 0x384] - myYm) > 2.0f || (*(const UINT32 *) &ram[er + 0x44] & 0x00038001u)) continue;
+							const float qx = *(const float *) &ram[er + 0x380] - px, qz = *(const float *) &ram[er + 0x388] - pz, d2 = qx * qx + qz * qz;
+							if (d2 > 1.0f) continue;
+							if ((int) e == g_marHit) { hs = (int) e; hd = -1.0f; }
+							else if (d2 <= hd) { hs = (int) e; hd = d2; }
+						}
+						if (hs >= 0 && hs != g_marHit) SpikeoutGateNote(g_ppcTraceFrame, "[MARATHON] node %u: E%d within 1 - attacking it\n", node, hs);
+					}
+					g_marHit = hs;
+				}
+			}
+			// 12/03 (owner): stuck avoidance (every area) - 10 s (575 frames) with an enemy within 6 (our target, else the nearest live
+			// one) and in that time: it did not get 0.5 nearer than before, we did not hurt any enemy, we were not hurt, and no
+			// hold either way -> go to a random spot about 10 from here (a75 = 197), wait there 10 s (a75 = 198). Over: hurt (also on
+			// the way), that enemy within 4 of us while waiting, it is gone, 10 s of waiting, out of the area, dead.
+			{
+				static UINT32 sLastF = ~0u, sStill = 0, sPhF = 0, sRng = 0x1234567u; static unsigned sArea = 999; static int sSlot = -1, sPrevHp = -1, sRefSl = -1, sEnHp[20];
+				static float sRef = 1e9f; static bool sInit = false;
+				if (g_ppcTraceFrame != sLastF)
+				{
+					const bool gap = sLastF + 1 != g_ppcTraceFrame; sLastF = g_ppcTraceFrame;
+					const unsigned area = ram[0x10402D ^ 3];
+					const int hp = (short) *(const UINT16 *) &ram[(rob + 0x3F02) ^ 2];
+					const UINT8 myObj = ram[(rob + 0x72) ^ 3];
+					const float py0 = *(const float *) &ram[rob + 0x384];
+					bool hitIt = false;
+					for (unsigned e = 0; e < 20; e++)
+					{
+						const UINT32 er = 0x1A0000 + e * 0x4000;
+						const int h = (e >= estart && (*(const UINT32 *) &ram[er] & 1)) ? (int) (short) *(const UINT16 *) &ram[(er + 0x3F02) ^ 2] : -1;
+						if (sInit && h >= 0 && h < sEnHp[e] && ram[(er + 0x1BD0) ^ 3] == myObj) hitIt = true;
+						sEnHp[e] = h;
+					}
+					sInit = true;
+					const bool hurt = sPrevHp > 0 && hp < sPrevHp; sPrevHp = hp;
+					const bool held = (*(const UINT32 *) &ram[rob + 0x48] & 0x00300000u) != 0;
+					int sub = mine; float sd2 = 1e30f;
+					if (sub < 0)
+						for (unsigned e = estart; e < 20; e++)
+						{
+							const UINT32 er = 0x1A0000 + e * 0x4000;
+							if (!SpkEnemyLive(ram, er)) continue;
+							const float qx = *(const float *) &ram[er + 0x380] - px, qz = *(const float *) &ram[er + 0x388] - pz;
+							if (qx * qx + qz * qz < sd2) { sd2 = qx * qx + qz * qz; sub = (int) e; }
+						}
+					float sd = 1e9f;
+					if (sub >= 0)
+					{
+						const UINT32 er = 0x1A0000 + (unsigned) sub * 0x4000;
+						const float qx = *(const float *) &ram[er + 0x380] - px, qz = *(const float *) &ram[er + 0x388] - pz;
+						sd = sqrtf(qx * qx + qz * qz);
+					}
+					const char *end = NULL;
+					if (gap || area != sArea || !(pflags & 1) || hp <= 0)
+					{
+						if (g_stkPh) end = "left the area / dead";
+						sArea = area; sStill = g_ppcTraceFrame; sRef = 1e9f;
+					}
+					else if (g_stkPh == 0)
+					{
+						if (sub != sRefSl) { sRefSl = sub; sRef = sd; }          // another enemy: its distance is the new mark, the 10 s go on
+						if (g_marOn || hurt || hitIt || held || sub < 0 || sd > 6.0f || sd < sRef - 0.5f) { sStill = g_ppcTraceFrame; sRef = sd; }
+						if (g_ppcTraceFrame - sStill >= 575u && FloorNavBuild(ram))
+						{
+							sSlot = sub; bool ok = false; float gx = 0.0f, gz = 0.0f;
+							std::vector<int> c, rch;
+							SpkFnReachAll(ram, px, py0, pz, rch);                   // only floor we can walk to (was 8 tries among all the floor 10 away, other floors and rooms too)
+							for (const int n : rch)
+							{
+								const float x = FnCx(g_fn.ncell[n]), z = FnCz(g_fn.ncell[n]), d = sqrtf((x - px) * (x - px) + (z - pz) * (z - pz));
+								if (d < 9.5f || d > 10.5f) continue;
+								bool open = true;                                   // floor 1 to every side
+								static const float sdx[4] = { 1, -1, 0, 0 }, sdz[4] = { 0, 0, 1, -1 };
+								for (int k = 0; k < 4 && open; k++)
+								{
+									const int q = FnNodeAt(x + sdx[k], z + sdz[k], g_fn.y[n] + 0.4f - FN_STEP, false);
+									if (q < 0 || fabsf(g_fn.y[q] - g_fn.y[n]) > 0.3f) open = false;
+								}
+								if (open) c.push_back((int) n);
+							}
+							sRng ^= g_ppcTraceFrame * 2654435761u + rob;
+							sRng = sRng * 1103515245u + 12345u;
+							if (!c.empty()) { const int n = c[(sRng >> 16) % c.size()]; ok = true; gx = FnCx(g_fn.ncell[n]); gz = FnCz(g_fn.ncell[n]); }
+							if (ok)
+							{
+								g_stkPh = 1; sPhF = g_ppcTraceFrame; g_marX = gx; g_marZ = gz;
+								SpikeoutGateNote(g_ppcTraceFrame, "[STUCK] node %u area %u: 10 s by E%d (%.2f away) with nothing - from (%.2f,%.2f) to (%.2f,%.2f)\n", node, area, sub, sd, px, pz, gx, gz);
+							}
+							else
+							{
+								SpikeoutGateNote(g_ppcTraceFrame, "[STUCK] node %u area %u: 10 s by E%d, no spot 10 away from (%.2f,%.2f)\n", node, area, sub, px, pz);
+								sStill = g_ppcTraceFrame; sRef = sd;
+							}
+						}
+					}
+					else
+					{
+						const UINT32 er = 0x1A0000 + (unsigned) (sSlot < 0 ? 0 : sSlot) * 0x4000;
+						const float qx = *(const float *) &ram[er + 0x380] - px, qz = *(const float *) &ram[er + 0x388] - pz;
+						if (hurt) end = "hit by an enemy";
+						else if (sSlot < 0 || !SpkEnemyLive(ram, er)) end = "that enemy is gone";
+						else if (g_stkPh == 1)
+						{
+							const float dx = g_marX - px, dz = g_marZ - pz;
+							if (dx * dx + dz * dz < 2.25f || g_ppcTraceFrame - sPhF >= 575u) { g_stkPh = 2; sPhF = g_ppcTraceFrame; }   // there (or 10 s on the way): wait here
+						}
+						else if (qx * qx + qz * qz < 16.0f) end = "it came near";
+						else if (g_ppcTraceFrame - sPhF >= 575u) end = "waited 10 s";
+					}
+					if (end)
+					{
+						SpikeoutGateNote(g_ppcTraceFrame, "[STUCK] node %u: over (%s) at (%.2f,%.2f)\n", node, end, px, pz);
+						g_stkPh = 0; g_marOn = false; sStill = g_ppcTraceFrame; sRef = 1e9f; sRefSl = -1;
+					}
+				}
+				if (g_stkPh) g_marOn = true;
+			}
+			if (g_marHit >= 0 && !g_stkPh)                           // 12/05 (owner): the enemy within 1 is our target for now
+			{
+				const UINT32 er = 0x1A0000 + (unsigned) g_marHit * 0x4000;
+				ex = *(const float *) &ram[er + 0x380]; ez = *(const float *) &ram[er + 0x388];
+				bestd = (ex - px) * (ex - px) + (ez - pz) * (ez - pz); found = 1;
+				if (tSlot != g_marHit) { g_aiDnKeep = false; g_aiBossDownWait = false; }
+				tSlot = g_marHit; g_aiLogTarget = g_marHit;
+				g_aiTgtOnMe = (*(const UINT32 *) &ram[er + 0x32E4] & 0x7FFFFF) == (rob & 0x7FFFFF);
+				g_marOn = false;
 			}
 			if (g_marOn)
 			{
@@ -3957,18 +5343,27 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 		//     no B / C that frame (only RYUJI may be hit).
 		//   - RYUJI held (2nd): B mashed with the lever away from the small fry (the throw goes that way; none: lever neutral).
 		//   - An ally held (3rd): let go at once. A small fry held: C mashed until we hold it from behind, then jump only.
+		// 12/05 (owner: "attack only RYUJI / SENCHO; run from the others; one of them held: let go by the jump"; the log: 70% of the hits were
+		// on small fry, and we ran from RYUJI itself):
+		//   - run from a small fry after us only (in at 3, out at 4; not one that is down or in a hold), never from RYUJI - its attacks are
+		//     evaded by SpkFleeOnly. The way: the one of 24 furthest from those after us, free of walls, kept 6 frames.
+		//   - no B / C at all (also the dash attack, the crowd special, at the very end) with another enemy within 1.8 or between us and RYUJI.
+		//   - a hold lasts as long as our action group is 08: the hold flag drops while going round and in the jump, and the dash cut in.
+		//   - no luring of a boss while the script runs.
 		// a75 = 191. The script's input is put back at the end (a38Bits). Log: [A38] (gatelog, AIPlayerLog = 1).
 		{
 			static UINT32 sLastF = ~0u; static int sWhat = -1; static int sBoss = -1; static UINT32 sJumpF = 0;
+			static int sHeld = -1; static bool sRun = false; static float sRx = 0.0f, sRz = 0.0f; static UINT32 sRunF = 0;
 			if (g_ppcTraceFrame != sLastF)
 			{
 				sLastF = g_ppcTraceFrame;
-				g_a38Mv = 0; g_a38Btn = 0; g_a38NoHit = false; sBoss = -1;
+				g_a38Mv = 0; g_a38Btn = 0; g_a38NoHit = false; g_a38On = false; sBoss = -1;
 				int what = -1;
 				const float myY = *(const float *) &ram[rob + 0x384];
 				const UINT32 me = rob & 0x7FFFFF;
 				int boss = -1; float bx = 0.0f, bz = 0.0f, by = 0.0f, bD2 = 1e30f; bool dizzy = false;
 				float ax = 0.0f, az = 0.0f; bool threat = false;
+				float ox_[20], oz_[20]; bool oMe[20]; int no = 0;   // the others on our level within 10 (from us), and whether after us and up
 				float fax = 0.0f, faz = 0.0f; bool fryClose = false;   // away from all the small fry (within 10); one within 1.8
 				const unsigned curA38 = ram[0x10402D ^ 3];   // 11/29: areas 38 / 41 / 47 (the same map), ini RyujiOnly = 1 only
 				const bool a38Ryu = g_spikeoutRyujiOnly && (curA38 == 38 || curA38 == 41 || curA38 == 47);
@@ -4005,9 +5400,15 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 						{
 							const float w2 = 1.0f / (d2 > 0.01f ? d2 : 0.01f);
 							fax -= ox * w2; faz -= oz * w2;
-							if (d2 < 3.24f) fryClose = true;
+							const UINT32 k2 = *(const UINT32 *) &ram[er + 0x44];
+							const bool lying = (k2 & 0x00008000u) && !(k2 & 0x08000000u);
+							if (d2 < 3.24f && !lying) fryClose = true;
+							ox_[no] = ox; oz_[no] = oz;
+							oMe[no] = (*(const UINT32 *) &ram[er + 0x32E4] & 0x7FFFFF) == me && !(k2 & 0x00028000u) && !SpkInHold(ram, er);
+							if (!lying) no++;
 						}
-						if ((*(const UINT32 *) &ram[er + 0x32E4] & 0x7FFFFF) == me && d2 < 9.0f && fabsf(ey2 - myY) < 2.65f)
+						if (!ryuji && (*(const UINT32 *) &ram[er + 0x32E4] & 0x7FFFFF) == me && d2 < (sRun ? 16.0f : 9.0f) && fabsf(ey2 - myY) < 2.65f &&
+						    !(*(const UINT32 *) &ram[er + 0x44] & 0x00028000u) && !SpkInHold(ram, er))
 						{
 							threat = true;
 							const float w = 1.0f / (d2 > 0.01f ? d2 : 0.01f);
@@ -4015,8 +5416,21 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 						}
 					}
 				}
-				if (boss >= 0)
+				const bool in08 = ram[(rob + 0x38) ^ 3] == 0x08;                    // our own hold, from the grab-in to the landing of the jump
+				sRun = false;
+				if (boss < 0) { sHeld = -1; sJumpF = 0; }
+				else
 				{
+					g_a38On = true;
+					{                                                               // another one between us and RYUJI
+						const float vx = bx - px, vz = bz - pz, vl = sqrtf(bD2) + 1e-4f;
+						if (vl < 10.0f)
+							for (int i = 0; i < no; i++)
+							{
+								const float al = (ox_[i] * vx + oz_[i] * vz) / vl;
+								if (al > 0.0f && al < vl && fabsf(ox_[i] * vz - oz_[i] * vx) / vl < 0.8f) fryClose = true;
+							}
+					}
 					// whom we hold: the nearest other Rob within 2 that is held (mot_kind2 0x00100000)
 					int held = -1;
 					if (*(const UINT32 *) &ram[rob + 0x48] & 0x00200000u)
@@ -4031,8 +5445,12 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 						}
 					}
 					sBoss = boss;
-					if (held < 0 && sJumpF && g_ppcTraceFrame - sJumpF >= 30u) sJumpF = 0;
-					if (held >= 0 && held == boss)
+					const bool flagHeld = held >= 0;
+					if (flagHeld) sHeld = held;
+					else if (!in08) { sHeld = -1; sJumpF = 0; }
+					held = sHeld;
+					if (held < 0 && in08) { g_a38X = px; g_a38Z = pz; g_a38Mv = 6; g_a38Btn = 0; what = 7; }   // the grab-in: hands off
+					else if (held >= 0 && held == boss)
 					{
 						const UINT8 b = (g_ppcTraceFrame & 7u) < 4u ? 0x01 : 0;
 						const float fl = sqrtf(fax * fax + faz * faz);
@@ -4046,22 +5464,49 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 						const unsigned st = (g_ppcTraceFrame >> 2) & 3u;
 						g_a38X = px; g_a38Z = pz; g_a38Mv = 6; g_a38Btn = (UINT8) (kRot[st] | (st == 3 ? 0x01 : 0)); what = 5;
 					}
-					else if (held >= 0 || sJumpF)                       // 3rd: a small fry held - C mashed until from behind; from behind: jump only
+					else if (held >= 0)                                 // 3rd: a small fry held - C mashed until from behind; from behind: jump only
 					{
 						const int myMot = (short) *(const UINT16 *) &ram[(rob + 0x3C) ^ 2];
 						const bool back = myMot == 749 || (*(const UINT32 *) &ram[rob + 0x48] & 0x00002000u) != 0;
 						if (back && !sJumpF) sJumpF = g_ppcTraceFrame ? g_ppcTraceFrame : 1;
 						g_a38X = px; g_a38Z = pz; g_a38Mv = 6; what = 6;
 						if (sJumpF) g_a38Btn = g_ppcTraceFrame - sJumpF < 20u ? 0x08 : 0;   // J 20 frames, then nothing (lever neutral, no B / C)
-						else g_a38Btn = (g_ppcTraceFrame & 7u) < 4u ? 0x02 : 0;           // C 4 on / 4 off
+						else g_a38Btn = flagHeld && (g_ppcTraceFrame & 7u) < 4u ? 0x02 : 0;   // C 4 on / 4 off; nothing while going round
 						if (sJumpF && g_ppcTraceFrame - sJumpF > 120u) sJumpF = 0;
 					}
 					else if (dizzy && bD2 < 9.0f && fabsf(by - myY) < 2.65f) { g_a38X = bx; g_a38Z = bz; g_a38Mv = 4; what = 2; }
 					else if (threat)
 					{
-						float l = sqrtf(ax * ax + az * az);
-						if (l < 1e-4f) { ax = 1.0f; az = 0.0f; l = 1.0f; }
-						g_a38X = px + ax / l * 5.0f; g_a38Z = pz + az / l * 5.0f; g_a38Mv = 1; what = 3;
+						sRun = true;
+						const bool first = sWhat != 3;
+						if (first || g_ppcTraceFrame - sRunF >= 6u)
+						{
+							float l = sqrtf(ax * ax + az * az);
+							if (l < 1e-4f) { ax = 1.0f; az = 0.0f; l = 1.0f; }
+							float best = 1e30f, wx = ax / l, wz = az / l;
+							const bool fn = FloorNavBuild(ram); const float feet = myY - FN_BODY;
+							auto open = [&](float dx, float dz, float len) -> bool {
+								if (!fn) return true;
+								if (FnSegBlocked(ram, px, pz, px + dx * len, pz + dz * len, feet, FN_PAD)) return false;
+								const int f = SpikeoutFloorUnder(ram, px + dx * len, pz + dz * len, feet);
+								return f < 0 || fabsf(g_fn.y[f] - feet) <= FN_STEP * 2.0f; };
+							for (int k = 0; k < 24; k++)
+							{
+								const float a = (float) k * 0.261799f, dx = cosf(a), dz = sinf(a);
+								float sc = 0.0f;
+								for (int i = 0; i < no; i++)
+									for (int s2 = 1; s2 <= 3; s2++)
+									{
+										const float qx = ox_[i] - dx * (float) s2, qz = oz_[i] - dz * (float) s2, q = sqrtf(qx * qx + qz * qz);
+										if (q < 4.0f) sc += (oMe[i] ? 1.0f : 0.3f) * (4.0f - q) * (4.0f - q);
+									}
+								if (!first) sc -= 2.0f * (dx * sRx + dz * sRz);
+								if (sc >= best || !open(dx, dz, 1.0f) || !open(dx, dz, 2.5f)) continue;
+								best = sc; wx = dx; wz = dz;
+							}
+							sRx = wx; sRz = wz; sRunF = g_ppcTraceFrame;
+						}
+						g_a38X = px + sRx * 5.0f; g_a38Z = pz + sRz * 5.0f; g_a38Mv = 1; what = 3;
 					}
 					else { g_a38NoHit = fryClose; what = 4; }   // 2nd: fight RYUJI (target set below)
 				}
@@ -4072,7 +5517,7 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 					else if (what == 5) SpikeoutGateNote(g_ppcTraceFrame, "[A38] node %u: holding an ally - letting go\n", node);
 					else if (what == 6) SpikeoutGateNote(g_ppcTraceFrame, "[A38] node %u: holding a small fry - C to its back, then jump\n", node);
 					else if (what == 4) SpikeoutGateNote(g_ppcTraceFrame, "[A38] node %u: fighting RYUJI\n", node);
-					else if (what == 3) SpikeoutGateNote(g_ppcTraceFrame, "[A38] node %u: after us within 3 - dashing away\n", node);
+					else if (what == 3) SpikeoutGateNote(g_ppcTraceFrame, "[A38] node %u: a small fry after us - dashing away\n", node);
 					sWhat = what;
 				}
 			}
@@ -4080,16 +5525,17 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 			{
 				found = 0; tSlot = -1; g_aiLogTarget = -1;
 				g_aiTgtOnMe = false; g_aiDnKeep = false; g_aiBossDownWait = false;
-				g_marOn = false;
+				g_marOn = false; g_marHit = -1;
 			}
 			else if (sBoss >= 0)                                 // 2nd: RYUJI is our only target
 			{
 				const UINT32 br = 0x1A0000 + (unsigned) sBoss * 0x4000;
 				ex = *(const float *) &ram[br + 0x380]; ez = *(const float *) &ram[br + 0x388];
 				bestd = (ex - px) * (ex - px) + (ez - pz) * (ez - pz); found = 1;
+				if (tSlot != sBoss) { g_aiDnKeep = false; g_aiBossDownWait = false; }   // 12/05: those were for the usual choice
 				tSlot = sBoss; g_aiLogTarget = sBoss;
 				g_aiTgtOnMe = (*(const UINT32 *) &ram[br + 0x32E4] & 0x7FFFFF) == (rob & 0x7FFFFF);
-				g_marOn = false;
+				g_marOn = false; g_marHit = -1;
 			}
 		}
 	}
@@ -4209,7 +5655,7 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 				if (!grabHasPartner && nIdx >= 0) { grabOx = nOx; grabOz = nOz; grabAlly = (unsigned) nIdx < pcnt; grabHasPartner = true; grabIdx = nIdx; }
 				// Special attack (11/13) only: low on life while holding an ENEMY, or held by a boss (class Rob +0x73 >= 4), and
 				// at least 3s after the last one. Not ready yet: the normal hold / escape handling, so the bot never just stands.
-				bool specReady = g_ppcTraceFrame >= g_aiSpecNext && ram[(rob + 0x3F25) ^ 3] > 0 && !SpkAllySpNear(ram, rob);   // 12/02 (owner): not while an ally near uses SP   // 12/02 (owner, 22nd): and SP left
+				bool specReady = !kTestBB && g_ppcTraceFrame >= g_aiSpecNext && ram[(rob + 0x3F25) ^ 3] > 0 && !SpkAllySpNear(ram, rob);   // 12/02 (owner): not while an ally near uses SP   // 12/02 (owner, 22nd): and SP left
 				bool bossHold = grabbed && grabIdx >= 0 && (unsigned) grabIdx >= (unsigned) pcnt && ram[(0x1A0000 + (unsigned) grabIdx * 0x4000 + 0x73) ^ 3] >= 4;
 				// 11/15 (user): not Linda (Rob +0x3F00 = 2) - B+C+J while she holds one gives no special (her hold has its own
 				// recorded combo instead, gkPh 6).
@@ -4288,6 +5734,7 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 				for (size_t k = 0; k < g_wpk.size(); k++)
 				{
 					if (g_wpk[k].area != (navKey >> 8) || g_wpkDone[k] || fabsf(g_wpk[k].y - myY) > 4.0f) continue;
+					if (SpkWpkKeepOut(g_wpk[k])) continue;
 					float d = (g_wpk[k].x - px) * (g_wpk[k].x - px) + (g_wpk[k].z - pz) * (g_wpk[k].z - pz);
 					if (d < bd) { bd = d; wpkIdx = (int) k; }
 				}
@@ -4657,7 +6104,7 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 				const bool onMe = (*(const UINT32 *) &ram[tr + 0x32E4] & 0x7FFFFF) == (rob & 0x7FFFFF);
 				const UINT16 itYang = *(const UINT16 *) &ram[(tr + 0x2A) ^ 2], itToMe = *(const UINT16 *) &ram[(tr + 0x3260 + 2 * myObj) ^ 2];
 				const INT16 itErr = (INT16) (UINT16) (itYang - itToMe);   // 0 = it faces us, +-0x8000 = its back to us
-				if (!onMe && abs((int) itErr) > 0x4000 && bestd < 16.0f) // not after us, and we are outside its front +-90 degrees; 11/25 (owner): within 4 only (log: rounded from 22 away)
+				if (!kTestBB && !onMe && abs((int) itErr) > 0x4000 && bestd < 16.0f) // not after us, and we are outside its front +-90 degrees; 11/25 (owner): within 4 only (log: rounded from 22 away)
 				{
 					bhGrab = true;
 					bhIn = abs((int) itErr) >= 0x8000 - 0x0AAB;             // within 15 degrees of its back
@@ -4679,6 +6126,9 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 			// within 2 -> move away from every enemy after us within 4 (the sum of the directions away from them, nearer ones
 			// counting more), Shift held, no dash, until none of them is within 4. Enemies not after us are ignored. a75 = 127.
 			static bool evOn = false;
+			// 12/03 (owner, "the decision is slow: dash in ourselves, no dash attack = a combo; hit after them only when surrounded"):
+			// surOn = 2 or more live enemies after us within 3 (off: fewer than 2 within 3.5), same level, not down / lying.
+			static bool surOn = false;
 			bool evMove = false, evAtkWalk = false, bossBackWalk = false, lowHpWalk = false; int lowBossSl = -1, lowFollowSl = -1;
 			// 12/02 (owner, 11th): an ally with an enemy within 3 of it is busy - not one to go behind at low HP.
 			auto allyBusy = [&](UINT32 pr) {
@@ -4806,8 +6256,10 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 			bool lowSafe = false;                                     // 11/25: the evade is what we do this frame (the chain below)
 			bool piyoGo = false;                                     // 11/25: walking into a dizzy boss (the grab) this frame
 			float evX = 0.0f, evZ = 0.0f;
+			SpkAtkTrackTick(ram, estart);
 			bool evAtk = false; float evAX = 0.0f, evAZ = 0.0f;           // 12/01 (owner): evading and an enemy after us within 3 is attacking (ATK)
 			{
+				int nSur = 0; const float surR2 = surOn ? 12.25f : 9.0f;
 				int n4 = 0, nOther = 0; float nd = 1e30f, nx = 0.0f, nz = 0.0f;   // 11/25 (owner): n4 = enemies after us within 5 (same level)
 				for (unsigned e = estart; e < 20; e++)
 				{
@@ -4819,17 +6271,20 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 					const float ox = *(const float *) &ram[er + 0x380] - px, oz = *(const float *) &ram[er + 0x388] - pz, d2 = ox * ox + oz * oz;
 					if (d2 >= 25.0f) continue;   // 11/25 (owner): within 5 (was 4)
 					n4++;
+					if (d2 < surR2 && !(*(const UINT32 *) &ram[er + 0x44] & 0x00028000u)) nSur++;
 					if ((int) e != tSlot && d2 < 4.0f) nOther++;   // 12/02 (owner): within 2 (was 3)        // 11/25: one after us other than our target; 12/01 (owner): within 3 (was 2)
 					if (d2 > 1e-6f && d2 < 4.0f && !(*(const UINT32 *) &ram[er + 0x44] & 0x00020800u)) { evX -= ox / d2; evZ -= oz / d2; }   // 12/02 (owner): within 2 (was 3), not from a dizzy (PIYO 0x800) or DOWN (0x20000) one   // away from it, 1/d weight (unit vector / d); 12/01 (owner): those within 3 (was 2)
 					if (d2 < nd) { nd = d2; nx = ox; nz = oz; }
-					if (d2 < 9.0f && (*(const UINT32 *) &ram[er + 0x44] & 0x00800000u)) { evAtk = true; if (d2 > 1e-6f) { evAX -= ox / d2; evAZ -= oz / d2; } else { evAX -= 1.0f; } }   // 12/01: attacking (ATK) within 3: away from it
+					if (d2 < 9.0f && !g_flBack[e] && ((*(const UINT32 *) &ram[er + 0x44] & 0x00800000u) || (!kTestBB && SpkEnemyAtkSoon(ram, er)) || SpkFryCombo(ram, e))) { evAtk = true;   /* 12/03: or about to */ if (d2 > 1e-6f) { evAX -= ox / d2; evAZ -= oz / d2; } else { evAX -= 1.0f; } }   // 12/01: attacking (ATK) within 3: away from it
 				}
+				surOn = nSur >= 2;
 				// 11/25 (owner, 2nd): also by our target (within 2) with another one after us within 2: evade, no b-b
 				{ const bool tgtNear = found && bestd < 4.0f && !heightChase;   // 12/02 (owner): our target within 2 (was 3)   // 12/01 (owner): our target within 3 (was 2) - another one after us within 3 makes us evade
 				  const bool tgtIn3 = found && bestd < 4.0f && !heightChase;   // 12/02 (owner): stays while the target is within 2 (was 3)   // 11/25 (owner): out once the target is further than 3
 				  evOn = evOn ? tgtIn3 : (tgtNear && nOther >= 1); (void) n4; }   // in: target within 2 + another after us within 2
 				//   // 11/25 (owner): two or more after us within 5 - in; none / only one left - out
-				if (grabbing || grabbed) evOn = false;
+				if (kNewEv) evOn = false;                        // SpkFleeOnly instead
+				if (grabbing || grabbed || g_selfInv) evOn = false;   // 12/02 (owner, a): no evading while invincible after getting up
 				// 11/25 (owner): the evade forces a combo (12/02: any of them, was B+C - B = combo 2; g_aiForceC2) when (a) it has run 180 frames without ending (the
 				// evade is ended then), or (b) it has ended 3 times within 180 frames. Ending (b) counts only the evade's own ends.
 				{
@@ -4865,6 +6320,8 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 				tx = g_marX; tz = g_marZ; followMode = 1;
 				dashMode = (g_marX - px) * (g_marX - px) + (g_marZ - pz) * (g_marZ - pz) > 16.0f;
 				g_aiLogA75 = 190;
+				if (g_stkPh == 1) g_aiLogA75 = 197;                  // 12/03 (owner): stuck avoidance
+				else if (g_stkPh == 2) { mode = 0; dashMode = 0; g_aiLogA75 = 198; }   // waiting there
 			}
 			else if (evOn && evAtk)                                  // 12/01 (owner): evading and an enemy after us within 3 attacks (ATK): first of
 			{                                                        // all, a dash away from the attackers (Shift let go, 5 out)
@@ -4876,7 +6333,7 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 				g_aiLogA75 = 153;
 				// 12/02 (owner, 23rd): HP 150 or less and 2+ live enemies after us within 3 (same level within 2.65) - a dash 5 out
 				// instead (Shift let go).
-				if ((short) *(const UINT16 *) &ram[(rob + 0x3F02) ^ 2] <= 150)
+				if ((short) *(const UINT16 *) &ram[(rob + 0x3F02) ^ 2] <= kLowHp150)
 				{
 					const float my = *(const float *) &ram[rob + 0x384];
 					int nOn = 0;
@@ -4932,7 +6389,7 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 				{
 					static UINT32 pgRng = 0x6B43A9B5u;
 					pgRng = pgRng * 1103515245u + 12345u + node + g_ppcTraceFrame;
-					g_pgMode = ((pgRng >> 16) & 1u) ? 2 : 1; g_pgSlot = tSlot;
+					g_pgMode = (!kTestBB && ((pgRng >> 16) & 1u)) ? 2 : 1; g_pgSlot = tSlot;
 					SpikeoutGateNote(g_ppcTraceFrame, "[PIYO] node %u: dizzy boss E%d - %s\n", node, tSlot, g_pgMode == 1 ? "grab" : "C charge");
 				}
 				const UINT32 pbr = 0x1A0000 + (unsigned) (g_pgSlot >= 0 ? g_pgSlot : 0) * 0x4000;
@@ -4960,7 +6417,7 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 				else { tx = ex; tz = ez; followMode = 1; dashMode = bestd > 16.0f; enemyWalk = !dashMode; g_aiLogA75 = 145; }
 				piyoGo = true; piyoGoAny = true;
 			}
-			else if (g_lowGather && !grabbing && !grabbed)         // 12/02 (owner, 13th): everyone low, only grouped enemies -
+			else if (g_lowGather && !grabbing && !grabbed && !g_selfInv)   // 12/02 (owner, a): not while invincible after getting up         // 12/02 (owner, 13th): everyone low, only grouped enemies -
 			{                                                        // all to one safe spot and wait (a75 = 169)
 				mode = 2; if (prevMode != 2) fstate = 0;
 				tx = g_lowGX; tz = g_lowGZ;
@@ -4971,7 +6428,7 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 			}
 			else if ([&]() {                                         // 12/02 (owner): our HP 150 or less and a live boss (class 4+,
 				lowBossSl = -1;                                      // not down / getting up / dizzy) within 3 of us: away from the
-				if (g_lowTeam >= 0) return false;                    // 12/02 (owner, 9th): teamed up on one fry
+				if (g_lowTeam >= 0 || g_selfInv) return false;       // 12/02 (owner, 9th): teamed up on one fry (owner, a: nor while invincible after getting up)
 				if (grabbing || grabbed || (short) *(const UINT16 *) &ram[(rob + 0x3F02) ^ 2] > kLowHp) return false;   // nearest one, Shift
 				float bd3 = 9.0f;                                    // held, to 3 from it (a75 = 163)
 				for (unsigned e = estart; e < 20; e++)
@@ -5061,7 +6518,7 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 			}
 			else if ([&]() {                                         // 12/02 (owner): HP 150 or less - no going for an enemy: behind
 				lowFollowSl = -1;                                    // the nearest ally with HP over 150 (1.5 past it, seen from our
-				if (g_lowTeam >= 0) return false;                    // 12/02 (owner, 9th): teamed up on one fry
+				if (g_lowTeam >= 0 || g_selfInv) return false;       // 12/02 (owner, 9th): teamed up on one fry (owner, a: nor while invincible after getting up)
 				if (grabbing || grabbed || (short) *(const UINT16 *) &ram[(rob + 0x3F02) ^ 2] > kLowHp) return false;   // target / nearest
 				if (found && bestd < 6.25f && !heightChase && !g_veryLow) return false;   // enemy); an enemy within 2.5 is fought as usual (not at HP 50 or less)
 				float ald = 1e30f; bool anyHealthy = false;
@@ -5100,7 +6557,7 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 				lowEsc = true; g_aiLogA75 = 165;
 				}
 			}
-			else if (g_lureRole == 1 && g_lureBoss >= 0 && !grabbing && !grabbed && !g_helpLow)   // 12/02 (owner): taking our boss to the lure point -
+			else if (!g_a38On && g_lureRole == 1 && g_lureBoss >= 0 && !grabbing && !grabbed && !g_helpLow)   // 12/02 (owner): taking our boss to the lure point -
 			{                                                        // walk there (no buttons); the boss further than 4: wait for it
 				mode = 2; if (prevMode != 2) fstate = 0;
 				const UINT32 br = 0x1A0000 + (unsigned) g_lureBoss * 0x4000;
@@ -5111,7 +6568,8 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 			}
 			else if ([&]() {                                         // 12/02 (owner, from the logs): a boss target nearer than 1 -
 				static bool bkOn = false;                            // back off to 1.5, Shift held (a75 = 162). Not in a hold / held,
-				bool ok = found && tSlot >= (int) estart && tSlot < 20 && !heightChase && !grabbing && !grabbed && !g_aiBossDownWait;
+				bool ok = !kNewEv &&   /* 12/03 (owner, test): a grab needs the lever at it, no Shift, down to ~0.95 - this took us back out right before it */
+				          found && tSlot >= (int) estart && tSlot < 20 && !heightChase && !grabbing && !grabbed && !g_aiBossDownWait && g_ppcTraceFrame >= g_cntPunUntil;   // 12/03: not while hitting after its attack
 				if (ok)                                              // not with it down / getting up / dizzy
 				{
 					const UINT32 br = 0x1A0000 + (unsigned) tSlot * 0x4000;
@@ -5206,7 +6664,7 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 			// enemy anyway, the floor grid finding the way up / down (its feet height is the goal). a75=105.
 			{
 				static UINT32 idleSince = 0; static bool idleWas = false;
-				if (mode != 0) idleWas = false;
+				if (mode != 0 || g_stkPh == 2) idleWas = false;   // 12/03: not while waiting out a stuck enemy
 				else
 				{
 					if (!idleWas) { idleWas = true; idleSince = g_ppcTraceFrame; }
@@ -5217,7 +6675,7 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 						{
 							UINT32 er = 0x1A0000 + e2 * 0x4000;
 							if (!SpkEnemyLive(ram, er)) continue;
-							if (SpikeoutA75BossOnly(ram) && !g_a75Near && ram[(er + 0x73) ^ 3] < 4) continue;   // 11/15: area 75 start room - bosses only (11/24: until within 1 of a boss)
+							if (SpkA75Skip(ram, estart, (int) e2)) continue;   // 11/15: area 75 start room (12/03: PYTHON first)
 							float ox = *(const float *) &ram[er + 0x380] - px, oz = *(const float *) &ram[er + 0x388] - pz;
 							if (ox * ox + oz * oz < bd) { bd = ox * ox + oz * oz; be = (int) e2; }
 						}
@@ -5252,6 +6710,7 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 				static const float s_koPts[][4] = {
 					{ 27, -24.25f, -53.75f }, { 27, -46.25f, -52.25f }, { 27, -29.75f, -52.25f }, { 27, -19.75f, -52.25f }, { 27, -29.75f, -53.75f },
 					{ 27, -18.75f, -34.25f }, { 27, -27.75f, -34.25f }, { 27, -38.25f, -34.25f }, { 27, -43.75f, -34.25f },
+					{ 27, -40.739f, -36.874f, 3.0f },   // 12/05 (owner): the last waypoint (waypoints.txt 12/05 11:05), radius 3
 					{ 47, -38.973f, -76.923f },
 					{ 41, -38.973f, -76.923f },   // 11/15: area 41 = the same room as 47 (same scripts)
 					// 11/15 (user): area 40 = the same room as 27 (other scripts; its generator table 0xBCB98 holds all 9 of 27's
@@ -5394,7 +6853,7 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 				// and no target within 2.5; within 0.8: B+C (4 on / 8 off, below via g_aiWeaponPress). 4 s without
 				// getting it: leave it for 10 s. a75 = 92.
 				g_aiWeaponPress = false;
-				if (AI_ITEM_SEEK && !foe2 && seekIdx < 0 && !teOn && !g_marOn && !g_a38Mv && !(evOn && evAtk) && hpMe > kLowHp && mgr >= 0x100000 && mgr < 0x7FF000)   // 11/18: not on the way to the gate; 11/23: nor while guarding
+				if (!kTestBB && /* 12/03: B+C never comes out in the B-B only test - it went round the weapons for ever instead of to the enemies */ AI_ITEM_SEEK && !foe2 && seekIdx < 0 && !teOn && !g_marOn && !g_a38Mv && !(evOn && evAtk) && hpMe > kLowHp && mgr >= 0x100000 && mgr < 0x7FF000)   // 11/18: not on the way to the gate; 11/23: nor while guarding
 				{
 					static const UINT32 s_holdDefs[] = { 0xFFF6F3EC, 0xFFF6F574, 0xFFF6F880, 0xFFF6F904, 0xFFF6FB24,
 					                                     0xFFF701C8, 0xFFF7026C, 0xFFF7068C, 0xFFF6FCB4 };
@@ -5600,7 +7059,7 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 					int sp = -1; float bd = 36.0f;
 					for (size_t k = 0; k < g_wpk.size(); k++)
 					{
-						if (g_wpk[k].area != (navKey >> 8) || g_wpkDone[k]) continue;
+						if (g_wpk[k].area != (navKey >> 8) || g_wpkDone[k] || SpkWpkKeepOut(g_wpk[k])) continue;
 						float d = (g_wpk[k].x - jkGx) * (g_wpk[k].x - jkGx) + (g_wpk[k].z - jkGz) * (g_wpk[k].z - jkGz);
 						if (d < bd) { bd = d; sp = (int) k; }
 					}
@@ -5689,7 +7148,10 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 					// from frame to frame, and each method sent the bot a different way (back and forth).
 					float wnvx = tx, wnvz = tz;
 					bool okF = (fn == 1);
-					bool okW = SpikeoutWallNav(ram, px, py, pz, tx, tz, &wnvx, &wnvz);
+					// 12/03 (owner, t): searched only when it can be used (no floor path, or we are on it and its 0.5 s is not over);
+					// was every frame, also under a good floor path
+					static int held = 0; static UINT32 heldUntil = 0;
+					bool okW = (!okF || (held == 6 && g_ppcTraceFrame < heldUntil)) && SpikeoutWallNav(ram, px, py, pz, tx, tz, &wnvx, &wnvz);
 					bool doorP = !okF && !okW && fn == 2 && [&]() -> bool {
 						// No way round on the floor grid and a door within 4: it's that door in the way (closed) -
 						// go to its doorway and through it along its normal; walking into most doors opens them,
@@ -5709,7 +7171,6 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 						return true; }();
 					if (!doorP)
 					{
-						static int held = 0; static UINT32 heldUntil = 0;
 						static UINT32 awCommitUntil = 0; static float awCgx = 1e9f, awCgz = 1e9f;
 						// Wall-slide commitment: kept up to 3s for the same goal; dropped when stuck (the side didn't work).
 						if (g_ppcTraceFrame >= awCommitUntil || (awCgx - tx) * (awCgx - tx) + (awCgz - tz) * (awCgz - tz) > 4.0f || stucks >= 2)
@@ -5844,6 +7305,7 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 			float fwd = dx * fx + dz * fz;                   // component along camera forward
 			float rgt = dx * (-fz) + dz * fx;                // along camera right (= UP x90; calib: RIGHT=-x)
 			g_stValid = true; g_stFx = fx; g_stFz = fz; g_stDx = dx; g_stDz = dz; g_stTx = tx; g_stTz = tz;
+			g_fleeGate = g_spikeoutBotCanOpenGate && !attack && (jkWant || gateMash || r44Beat);   // 12/03 (owner): gates as the ini says
 			g_stFstate = fstate; g_stStucks = stucks; g_stMode = mode; g_stGate = gatePush | (gateMash << 1); g_stDash = dashMode;
 			const UINT8 CHG = 0x02, SHIFT = 0x04, JUMP = 0x08;
 			const float TWO_PI = 6.2831853f;
@@ -5884,9 +7346,9 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 			// or when the target is 60+ degrees off our facing (not 5-7's first 10 frames). Within 1.5 of the target no Shift (not
 			// 16-18). It starts only when we face the target (30 deg), can act, the target is not down / invincible, and not in a hold,
 			// the grab-in, a grab special or the evade.
-			static int cbPat = -1; static UINT32 cbStart = 0, cbRng = 0x2545F491u;
+			int &cbPat = g_aiCbPat; static UINT32 cbStart = 0, cbRng = 0x2545F491u;
 			static UINT32 cbForcedUntil = 0;   // 11/25: the forced B+C - B (evade) is not dropped for facing
-			bool cbMove = false; UINT8 cbButtons = 0;
+			bool cbMove = false, cbShift = false; UINT8 cbButtons = 0;
 			const bool specRun = g_ppcTraceFrame + 120u < g_aiSpecNext;            // a grab special running (its 60 frames)
 			bool tgtInvul = false;
 			if (found && tSlot >= 0 && tSlot < 20)
@@ -5897,13 +7359,13 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 				// 11/25 (owner): a downed target (down / down_pose) no longer counts - only MUT stops the attacks
 				tgtInvul = (tk & 0x00000001u) != 0;
 			}
-			if (grabbing || grabbed || specRun) cbPat = -1;
+			if (grabbing || grabbed || specRun || g_ppcTraceFrame < g_flmUntil) cbPat = -1;   // 12/03: nor while dodging a flame
 			// state 1: out after 2.6 / 60 frames (at least 8), an item walk, or no target
 			if (g_aiBotSt == 1 && g_aiItemSeek) { g_aiBotSt = 0; g_aiBotStF = g_ppcTraceFrame; }
 			if (g_aiBotSt == 1)
 			{
 				const unsigned be = g_ppcTraceFrame - g_aiBotStF;
-				if (!found || (be >= 8 && bestd >= 6.76f) || be >= 60) { g_aiBotSt = 0; g_aiBotStF = g_ppcTraceFrame; }
+				if (!found || (be >= 8 && bestd >= (kNewEv ? 3.24f : 6.76f)) || be >= 60) { g_aiBotSt = 0; g_aiBotStF = g_ppcTraceFrame; }
 			}
 			// the target came round us (60+ degrees off) - drop the combo (not 5-7 in their first 10 frames)
 			if (cbPat >= 0 && cbPat <= 8 && g_ppcTraceFrame >= cbForcedUntil && fcKnown && found && faceErr > 1.05f && !(cbPat >= 5 && cbPat <= 7 && g_ppcTraceFrame - cbStart < 10u)) cbPat = -1;
@@ -5919,8 +7381,8 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 				if (attack && !dsPrevAtk && dsV >= 0.095f)
 				{
 					dsRng = dsRng * 1103515245u + 12345u + node;
-					if (!tgtInvul && !SpikeoutHolding(ram, rob) && ((dsRng >> 16) % 100u) < 20u) dsAtkUntil = g_ppcTraceFrame + 4;   // 12/01 (owner): 20% again (11/30 made it always); else the Shift stop
-					else dsStopUntil = g_ppcTraceFrame + 4;
+					if (!kTestBB && !tgtInvul && !SpikeoutHolding(ram, rob) && ((dsRng >> 16) % 100u) < 20u) dsAtkUntil = g_ppcTraceFrame + 4;   // 12/01 (owner): 20% again (11/30 made it always); else the Shift stop
+					else if (surOn && !kNewEv) dsStopUntil = g_ppcTraceFrame + 4;   // 12/03 (owner): not surrounded - no stop, on to 1.5 and a combo (B at dash speed is the usual first B)
 					cbPat = -1;
 				}
 				dsPrevAtk = attack != 0;
@@ -5931,7 +7393,7 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 				if (in3 && !ds3Prev && !attack && dsV >= 0.095f)
 				{
 					dsRng = dsRng * 1103515245u + 12345u + node;
-					ds3Mode = (((dsRng >> 16) % 100u) < 20u) ? 1 : 2; ds3F = g_ppcTraceFrame;
+					ds3Mode = (kNewEv || !surOn || ((dsRng >> 16) % 100u) < 20u) ? 1 : 2;   /* 12/03 (owner): not surrounded - always on at it */ ds3F = g_ppcTraceFrame;
 				}
 				if (ds3Mode == 1 && (attack || !in3 || g_ppcTraceFrame - ds3F >= 40)) ds3Mode = 0;
 				if (ds3Mode == 2 && (dsV < 0.03f || g_ppcTraceFrame - ds3F >= 15)) ds3Mode = 0;
@@ -5942,6 +7404,7 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 			// 12/02 (owner, 21st): which list now - a boss target: the boss list; 2+ live enemies within 3 of us: the grouped list;
 			// else the fry list (for our character).
 			auto SpkComboPickNow = [&](UINT32 rnd) -> int {
+				if (kTestBB) return 8;
 				const int chr = (int) ram[(rob + 0x3F00) ^ 3];
 				const bool tBoss = found && tSlot >= (int) estart && tSlot < 20 && ram[(0x1A0000 + (unsigned) tSlot * 0x4000 + 0x73) ^ 3] >= 4;
 				if (tBoss) return SpkComboPick(chr, 1, rnd);
@@ -5954,6 +7417,152 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 					if (qx * qx + qz * qz < 9.0f) nNear++;
 				}
 				return SpkComboPick(chr, nNear >= 2 ? 2 : 0, rnd); };
+			// 12/03 (owner, "evade by a hair, then hit"): cntMode -
+			// 2 back: an enemy after us attacks or is about to (SpkEnemyAtkSoon) and we are inside that attack's reach (from where it
+			//   began, s_atkTab, + 0.1) - Shift + the lever away from it, only until outside (a75 = 193). 4 hold: outside our target's reach by
+			//   less than 1, no combo running - Shift, no lever, no closing in (a75 = 194).
+			// 3 in: our target's last attack is over (ATK off, no B / C left in its input) and the rest of its recovery is enough for the
+			//   way in + 8 frames - straight at it (a75 = 195); within 1.2 and facing it: a combo (recovery 40+: one that starts with B+C /
+			//   B+J / C+J, else BBBCC).
+			// 1 judge (owner, 2nd: "stood still a lot"; was waiting at 1.75 for up to 115 frames): within 1.5 of a target after us -
+			//   Shift held, facing it (a75 = 192) until 15 frames in attack range have passed with no attack input from it, then we
+			//   attack. The 15 run while closing in too (5). A target not after us: attacked at once.
+			// 6 leave: another enemy (not our target; whoever it is after) comes at us near the target - away from it and from the
+			//   target (a75 = 199), see below.
+			// Not with two after us (the evade), in holds, specials, the marathon, RYUJI ONLY, a dizzy boss, holding a thing, invincible
+			// after getting up, or while our own move plays.
+			// 12/03 (owner): 1-4 and 6 only when surrounded (surOn); else the combo at once, from 1.5.
+			// 12/03 (owner, from the owner's own play): out of an attack sideways, not straight back - with Shift round the attacker
+			// (cntSl), 2-2.5 away, until 90 degrees off its front (then it is no danger until back under 70, and we go in). Hits of
+			// all the runs per 1000 frames within 2.2 of an attacker: 0-30 degrees 15.9, 30-60 7.4, 60-90 5.0, 90+ 3.9 (a75 = 204).
+			int cntMode = 0, cntSl = -1; float cntX = 0.0f, cntZ = 0.0f;
+			static bool cntOff[20] = { false };
+			const bool cntAllowed = !grabbing && !grabbed && !specRun && !evOn && !g_selfInv && !g_a38Mv && !g_marOn && !piyoGo && !SpikeoutHolding(ram, rob);
+			{
+				static int cwSlot = -1; static UINT32 cwStart = 0, cwLast = 0;
+				const bool tOk = found && tSlot >= (int) estart && tSlot < 20 && !heightChase;
+				const UINT32 tr3 = tOk ? 0x1A0000 + (unsigned) tSlot * 0x4000 : 0;
+				const UINT32 tk3 = tOk ? *(const UINT32 *) &ram[tr3 + 0x44] : 0;
+				const bool tOnMe = tOk && (*(const UINT32 *) &ram[tr3 + 0x32E4] & 0x7FFFFF) == (rob & 0x7FFFFF);
+				const float td = sqrtf(bestd);
+				if (cbPat >= 0) cwSlot = -1;
+				if (cntAllowed && surOn && !kNewEv && !myBusy)   // 12/03 (owner, test): stepping back (2) and holding outside (4) with one enemy too
+				{
+					float worst = -1e9f, tIn = -1e9f; int wSl = -1;   // tIn: our target's
+					for (unsigned e = estart; e < 20; e++)
+					{
+						const UINT32 er = 0x1A0000 + e * 0x4000;
+						if (!SpkEnemyLive(ram, er) || (*(const UINT32 *) &ram[er + 0x32E4] & 0x7FFFFF) != (rob & 0x7FFFFF)) continue;
+						if (fabsf(*(const float *) &ram[er + 0x384] - py) > 2.0f || (*(const UINT32 *) &ram[er + 0x48] & 0x00300000u)) continue;
+						if (g_flBack[e]) continue;   // 12/03 (owner): its flame, and we are behind it
+						const bool on = g_atkTrk[e].on;
+						const bool cmb = SpkFryCombo(ram, e);   // 12/03 (owner): between two hits of a small fry's combo
+						if (!on && !cmb && (kTestBB || !SpkEnemyAtkSoon(ram, er))) { cntOff[e] = false; continue; }
+						{
+							const float yw = (float) (short) *(const UINT16 *) &ram[(er + 0x2A) ^ 2] * (3.14159265f / 32768.0f);
+							const float ox = px - *(const float *) &ram[er + 0x380], oz = pz - *(const float *) &ram[er + 0x388], od = sqrtf(ox * ox + oz * oz);
+							const float c = od > 1e-3f ? (ox * -sinf(yw) + oz * -cosf(yw)) / od : 1.0f;
+							cntOff[e] = c < (cntOff[e] ? 0.342f : 0.0f);              // 70 / 90 degrees off its front
+							if (cntOff[e]) continue;
+						}
+						float reach = kCntReachDef; unsigned rec = 0;
+						if (on) SpkAtkLookup(g_atkTrk[e].m, reach, rec);
+						const float ax = (on ? g_atkTrk[e].x : *(const float *) &ram[er + 0x380]) - px, az = (on ? g_atkTrk[e].z : *(const float *) &ram[er + 0x388]) - pz;
+						const float in = reach + 0.1f - sqrtf(ax * ax + az * az);
+						if (in > worst) { worst = in; wSl = (int) e; }
+						if ((int) e == tSlot) tIn = in;
+					}
+					if (wSl >= 0 && (worst > 0.0f || (tOk && tIn > -1.0f && cbPat < 0)))
+					{
+						const UINT32 er = 0x1A0000 + (unsigned) wSl * 0x4000;
+						cntMode = worst > 0.0f ? 2 : 4; cntSl = wSl;
+						cntX = px - *(const float *) &ram[er + 0x380]; cntZ = pz - *(const float *) &ram[er + 0x388];
+						cwSlot = -1;                                  // it did come: the 15 frames start again
+					}
+					if (surOn && cntMode != 2 && tOnMe && cbPat < 0 && td < 3.0f && g_atkTrk[tSlot].offF && !(tk3 & 0x00800001u) && !SpkEnemyAtkSoon(ram, tr3) && !SpkFryCombo(ram, (unsigned) tSlot))
+					{
+						float reach; unsigned rec; SpkAtkLookup(g_atkTrk[tSlot].m, reach, rec);
+						const int left = (int) rec - (int) (g_ppcTraceFrame - g_atkTrk[tSlot].offF);
+						const int way = td <= 1.2f ? 0 : 4 + (int) ((td - 1.15f) / 0.08f);
+						if (way + 8 <= left)
+						{
+							cntMode = 3; cwSlot = -1; g_cntPunUntil = g_ppcTraceFrame + 2;
+							if (g_aiBotSt != 0) { g_aiBotSt = 0; g_aiBotStF = g_ppcTraceFrame; }
+							if (td <= 1.2f && fcKnown && faceErr < AI_FACE30)
+							{
+								static const int strong[5] = { 21, 5, 15, 10, 21 }, quick[5] = { 20, 6, 16, 11, 20 };   // s_cbTab: Spike, White, Linda, Tenshin, Spike II
+								int chr = (int) ram[(rob + 0x3F00) ^ 3]; if (chr > 4) chr = 0;
+								const bool big = rec >= 40 && left >= 16;
+								cbPat = kTestBB ? 8 : kCbBase + (big ? strong[chr] : quick[chr]); cbStart = g_ppcTraceFrame;
+								cbForcedUntil = g_ppcTraceFrame + SpkComboLen(cbPat); g_cntPunUntil = cbForcedUntil;
+								cntMode = 0;
+								SpikeoutGateNote(g_ppcTraceFrame, "[COUNTER] node %u: E%d motion %d recovery %u (%d left) at %.2f - %s\n", node, tSlot, g_atkTrk[tSlot].m, rec, left, td, cbPat >= kCbBase ? s_cbTab[cbPat - kCbBase].name : "BB");
+							}
+						}
+					}
+					if (!kNewEv && surOn && cntMode == 0 && attack && tOnMe && cbPat < 0 && g_aiBotSt == 0 && !dashStop && !dashAtk && ds3Mode == 0 && !g_aiForceC2 && !g_aiForceC6 &&
+					    !(tk3 & 0x0803C801u) && !(*(const UINT32 *) &ram[tr3 + 0x48] & 0x00300000u))
+					{
+						if (cwSlot != tSlot || g_ppcTraceFrame - cwLast > 30u) { cwSlot = tSlot; cwStart = g_ppcTraceFrame; }
+						cwLast = g_ppcTraceFrame;
+						if (td <= 1.5f && g_ppcTraceFrame - cwStart < 15u) cntMode = 1;   // further out: closing in (5) below
+					}
+				}
+				// 6 leave: an enemy other than our target within 2.5 (height within 2, able to act) that walked 0.3+ toward us in the
+				// last 15 frames. Until it is 3.5 away or no longer coming, 60 frames at most, then not again for 60 frames (else a
+				// chaser would keep us from ever attacking). Not while a combo runs or going in after an attack (3); stepping out of
+				// an attack's reach (2) comes first.
+				{
+					static float hx[20][16], hz[20][16]; static UINT32 hN[20] = { 0 }, hF = 0; static UINT32 lvStart = 0, lvEnd = 0; static bool lvOn = false;
+					const bool gap = hF + 1 != g_ppcTraceFrame; hF = g_ppcTraceFrame;
+					if (gap) lvOn = false;
+					const float lim = lvOn ? 3.5f : 2.5f;
+					float ax = 0.0f, az = 0.0f; bool come = false;
+					for (unsigned e = 0; e < 20; e++)
+					{
+						const UINT32 er = 0x1A0000 + e * 0x4000;
+						if (gap || e < estart || !SpkEnemyLive(ram, er)) { hN[e] = 0; if (e < estart || !SpkEnemyLive(ram, er)) continue; }
+						const float qx = *(const float *) &ram[er + 0x380], qz = *(const float *) &ram[er + 0x388];
+						const unsigned i = hN[e] % 16u; const bool full = hN[e] >= 16u;
+						const float ox = hx[e][(i + 1) % 16u], oz = hz[e][(i + 1) % 16u];   // 15 frames ago
+						hx[e][i] = qx; hz[e][i] = qz; hN[e]++;
+						if (!full || (int) e == tSlot) continue;
+						if ((*(const UINT32 *) &ram[er + 0x44] & 0x0803C800u) || (*(const UINT32 *) &ram[er + 0x48] & 0x00300000u)) continue;
+						if (fabsf(*(const float *) &ram[er + 0x384] - py) > 2.0f) continue;
+						const float dx = px - qx, dz = pz - qz, d = sqrtf(dx * dx + dz * dz);
+						if (d >= lim || d < 1e-3f) continue;
+						if (((qx - ox) * dx + (qz - oz) * dz) / d < 0.3f) continue;
+						come = true; ax += dx / (d * d); az += dz / (d * d);
+					}
+					const bool can = !kNewEv && cntAllowed && surOn && !myBusy && tOk && cbPat < 0 && g_aiBotSt == 0 && !dashStop && !dashAtk && ds3Mode == 0 && !g_aiForceC2 && !g_aiForceC6 && cntMode != 2 && cntMode != 3;
+					if (lvOn && (!come || !can || g_ppcTraceFrame - lvStart >= 60u)) { lvOn = false; lvEnd = g_ppcTraceFrame; }
+					else if (!lvOn && come && can && attack && (lvEnd == 0 || g_ppcTraceFrame - lvEnd >= 60u)) { lvOn = true; lvStart = g_ppcTraceFrame; }
+					if (lvOn)
+					{
+						const float d = td > 0.3f ? td : 0.3f;
+						cntMode = 6; cntX = ax + (px - ex) / (d * d); cntZ = az + (pz - ez) / (d * d);
+						if (cntX * cntX + cntZ * cntZ < 0.01f) { cntX = ax; cntZ = az; }   // right between the two: away from the one coming
+						cwSlot = -1;
+					}
+				}
+			}
+			// 12/03 (owner): our target is stuck after its flame (g_flPun) - dash straight at it (mode 3; the dash taps when further
+			// than 2.7 and not at dash speed), within 1.2 and facing it a combo; not facing: on into it (turns us, or the grab).
+			// Stepping out of another one's attack (2) comes first; after our B-B the back-off first.
+			static UINT32 fpStart = 0, fpLast = 0; static bool fpDash = false; bool fpOn = false;
+			if (cntAllowed && !myBusy && found && cbPat < 0 && cntMode != 2 && !(g_aiBotSt == 1 && g_aiBotStF >= g_flOffF[tSlot >= 0 && tSlot < 20 ? tSlot : 0]) && SpkFlamePunish(ram, rob, tSlot))
+			{
+				if (fpLast + 1 < g_ppcTraceFrame) { fpStart = g_ppcTraceFrame; fpDash = bestd > 7.29f && dsV < 0.095f; }
+				fpLast = g_ppcTraceFrame; fpOn = true;
+				cntMode = 3; g_aiBotSt = 0; g_aiBotStF = g_ppcTraceFrame;
+				if (bestd <= 1.44f && fcKnown && faceErr < AI_FACE30)
+				{
+					static const int strongF[5] = { 21, 5, 15, 10, 21 };   // as in the counter above
+					int chr = (int) ram[(rob + 0x3F00) ^ 3]; if (chr > 4) chr = 0;
+					cbPat = kTestBB ? 8 : kCbBase + strongF[chr]; cbStart = g_ppcTraceFrame;
+					cbForcedUntil = g_ppcTraceFrame + SpkComboLen(cbPat); cntMode = 0; fpOn = false;
+				}
+			}
 			// 11/25 (owner): B+C - B forced by the evade (g_aiForceC2) - started at once, in or out of range, facing or not.
 			if (g_aiForceC2 && found && !grabbing && !grabbed && !specRun)   // 12/02 (owner): any of the combos (was always 2)
 			{
@@ -5965,8 +7574,34 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 			// 12/01 (owner): combo 6 at the kept downed target's get-up (g_aiForceC6, set at the rise below) - at once, held 64 frames
 			if (g_aiForceC6 && found && !grabbing && !grabbed && !specRun) { g_aiForceC6 = false; cbRng = cbRng * 1103515245u + 12345u + node; cbPat = SpkComboPickNow(cbRng >> 16); if (cbPat < 0) cbPat = 6; cbStart = g_ppcTraceFrame; cbForcedUntil = g_ppcTraceFrame + SpkComboLen(cbPat); g_aiBotSt = 0; g_aiBotStF = g_ppcTraceFrame; }
 			else if (g_aiForceC6 && !found) g_aiForceC6 = false;
+			// 12/03 (owner, from the logs: hits after an attack, started within 1.2, land 77%, the usual ones, started within 2.5, 32%):
+			// the usual combo too starts only within 1.5 (first 1.2, then 1.8; from 1.6-2.0 it lands 41-49%, from 1.0-1.2 54%, past 2.2 18%) of the target - further out, straight at it first (no Shift, no buttons,
+			// a75 = 196). Not holding a thing; 60 frames of it without getting there: the combo starts from where we are, as before.
+			{
+				static int siSlot = -1; static UINT32 siStart = 0, siLast = 0;
+				// 12/03 (owner, test, 4th): straight in to 1.2 with the lever at it (cntMode 5), then B-B at once (the pick below), facing it or
+				// not (the lever turns us). 60 frames without getting there: B-B from where we are.
+				static int tgSlot = -1; static UINT32 tgIn = 0, tgLast = 0;
+				if (kTestBB && cbPat < 0 && cntMode == 0 && attack && found && tSlot >= 0 && tSlot < 20 && !evOn && !tgtInvul && !myBusy && g_aiBotSt == 0 &&
+				    !grabbing && !grabbed && myCat != 0x08 && !specRun &&
+				    bestd > ((myCat == 0x0C || myCat == 0x10) ? 2.25f : 1.44f))   // at dash speed from 1.5: 3 frames until the B, 0.1 each
+				{
+					if (tgSlot != tSlot || g_ppcTraceFrame - tgLast > 30u) { tgSlot = tSlot; tgIn = g_ppcTraceFrame; }
+					tgLast = g_ppcTraceFrame;
+					if (g_ppcTraceFrame - tgIn < 60u) cntMode = 5;
+				}
+				if (cbPat >= 0) tgSlot = -1;
+				if (!kTestBB && cbPat < 0 && cntMode == 0 && attack && found && !evOn && !tgtInvul && !dashStop && !dashAtk && !myBusy && g_aiBotSt == 0 && !grabbing && !grabbed && !specRun &&
+				    bestd > 2.25f && !SpikeoutHolding(ram, rob))
+				{
+					if (siSlot != tSlot || g_ppcTraceFrame - siLast > 30u) { siSlot = tSlot; siStart = g_ppcTraceFrame; }
+					siLast = g_ppcTraceFrame;
+					if (g_ppcTraceFrame - siStart < 60u) cntMode = 5;
+				}
+				if (cbPat >= 0) siSlot = -1;
+			}
 			// pick a combo
-			if (cbPat < 0 && attack && found && !evOn && !tgtInvul && !dashStop && !dashAtk && !myBusy && !testAim && g_aiBotSt != 1 && !grabbing && !grabbed && myCat != 0x08 && !specRun)
+			if (cbPat < 0 && cntMode == 0 && attack && found && !evOn && !tgtInvul && !dashStop && !dashAtk && !myBusy && (kTestBB || !testAim) && g_aiBotSt != 1 && !grabbing && !grabbed && myCat != 0x08 && !specRun)
 			{
 				cbRng = cbRng * 1103515245u + 12345u + node;
 				static UINT32 st2For = 0; static int st2Step = 0;
@@ -6002,13 +7637,22 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 					if (cbPat < 0) cbPat = 1;
 				}
 				if (cbPat >= 0 && g_aiAfterEv) g_aiAfterEv = false;   // 12/02 (owner, 21st): the after-evade pick is the new list too   // 12/02 (owner): after the evade, one of 1 5 6 16 17 19 (was 50% combo 2)   // 11/25 (owner): after the evade, 50% B+C - B
-				if (cbPat >= 0 && SpikeoutHolding(ram, rob)) cbPat = ((cbRng >> 12) % 10u) < 5u ? 21 : 20;   // holding a thing: b-b-b / throw
-				if (cbPat >= 0) cbStart = g_ppcTraceFrame;
+				if (!kTestBB && cbPat >= 0 && SpikeoutHolding(ram, rob)) cbPat = ((cbRng >> 12) % 10u) < 5u ? 21 : 20;   // holding a thing: b-b-b / throw
+				if (cbPat >= 0) { cbStart = g_ppcTraceFrame; if (kTestBB) cbForcedUntil = g_ppcTraceFrame + 16u; }   // test: not dropped for facing
 			}
 			// play it
 			if (cbPat >= 0)
 			{
-				const unsigned e = g_ppcTraceFrame - cbStart, tap = e / 8, ph = e % 8;
+				// 12/03 (owner): a dash has a recovery when it ends - Shift cancels it, then we can attack at once. B-B out of a dash (0C)
+				// or its slide (10): one frame of Shift with the lever at the target, B from the next one on (log: free 2-3 frames after
+				// the Shift, the B gets there right then).
+				static UINT32 shLast = 0;
+				if (kTestBB && cbPat == 8 && cbStart == g_ppcTraceFrame && shLast != g_ppcTraceFrame && (myCat == 0x0C || myCat == 0x10))
+				{
+					cbStart = shLast = g_ppcTraceFrame + 1; if (cbForcedUntil >= g_ppcTraceFrame) cbForcedUntil++;
+				}
+				cbShift = cbStart == g_ppcTraceFrame + 1;
+				const unsigned e = cbShift ? 0u : g_ppcTraceFrame - cbStart, tap = e / 8, ph = e % 8;
 				const unsigned wait = 10u, after = cbPat == 6 ? 30u : 10u;
 				const unsigned len = cbPat == 20 ? 24u : cbPat == 21 ? 6u : cbPat <= 1 ? 48u : cbPat == 19 ? 40u : cbPat == 2 ? 28u :
 				                     (cbPat == 5 || cbPat == 6) ? wait + 24 + after + (cbPat == 6 ? 0u : 10u) : cbPat == 8 ? 16u :
@@ -6065,7 +7709,7 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 			// state 0: did the first B land? -> state 2 / state 1
 			{
 				static UINT8 bsPrev = 0; static bool bsPend = false; static UINT32 bsF = 0; static int bsHp = 0, bsSlot = -1;
-				if (g_aiBotSt != 1)
+				if (!kTestBB && g_aiBotSt != 1)
 				{
 					const bool st0Pat = cbPat == 0 || cbPat == 1 || cbPat == 2 || cbPat == 5 || cbPat == 6 || cbPat == 8;
 					if ((cbButtons & BEAT) && !(bsPrev & BEAT) && g_aiBotSt == 0 && st0Pat && found && tSlot >= 0 && tSlot < 20 && !bsPend)
@@ -6084,6 +7728,26 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 				}
 				else bsPend = false;
 				bsPrev = cbButtons;
+			}
+			// 12/03 (owner, test): the B-B is over (played out or dropped) - back off to 1.8, landed or not
+			if (kTestBB)
+			{
+				static bool bbRun = false;
+				if (cbPat == 8) bbRun = true;
+				else if (bbRun)
+				{
+					bbRun = false;
+					bool onMe = false;                                        // 3rd: only with an enemy after us within 3 (height within 2, not down / lying)
+					for (unsigned e2 = estart; e2 < 20 && !onMe; e2++)
+					{
+						const UINT32 er = 0x1A0000 + e2 * 0x4000;
+						if (!SpkEnemyLive(ram, er) || (*(const UINT32 *) &ram[er + 0x32E4] & 0x7FFFFF) != (rob & 0x7FFFFF)) continue;
+						if ((*(const UINT32 *) &ram[er + 0x44] & 0x00028000u) || fabsf(*(const float *) &ram[er + 0x384] - py) > 2.0f) continue;
+						const float ox = *(const float *) &ram[er + 0x380] - px, oz = *(const float *) &ram[er + 0x388] - pz;
+						if (ox * ox + oz * oz < 9.0f) onMe = true;
+					}
+					if (onMe && found && !grabbing && !grabbed) { g_aiBotSt = 1; g_aiBotStF = g_ppcTraceFrame; }
+				}
 			}
 			UINT8 buttons = 0;
 			// At a gate, every 72 frames: big jump kick = Charge + Jump held 30 frames, then Beat (frames 30-34, still
@@ -6165,7 +7829,7 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 					// release 2 - tap 3 - release 4, run 26 (the 2nd reset on the new dash's frame 35), C let go on the 2nd new
 					// dash's frame 50.
 					const bool rsSecond = !rsF && rs2F && g_ppcTraceFrame - rs2F >= 35u;
-					if (rsSecond || (!rsF && !rs2F && found && bestd > 16.0f && de >= 9u + 120u))
+					if (rsSecond || (!kTestBB && !rsF && !rs2F && found && bestd > 16.0f && de >= 9u + 120u))
 					{
 						rsF = g_ppcTraceFrame ? g_ppcTraceFrame : 1;
 						rsDir = (UINT8) (((dashDir & UP) ? DOWN : 0) | ((dashDir & DOWN) ? UP : 0) | ((dashDir & LEFT) ? RIGHT : 0) | ((dashDir & RIGHT) ? LEFT : 0));
@@ -6398,9 +8062,48 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 				float th2 = 0.38f * sqrtf(vx * vx + vz * vz); if (th2 < 0.05f) th2 = 0.05f;
 				if (g_aiBotSt == 1 && found)                     // state 1: Shift + the lever away from the target
 				{
-					if (-tf > th2) bits |= UP; else if (-tf < -th2) bits |= DOWN;
-					if (-tr > th2) bits |= RIGHT; else if (-tr < -th2) bits |= LEFT;
-					if (!(bits & DIRS)) bits |= DOWN;
+					// 12/03 (owner): not straight back - back and to the side (45 degrees), left or right, the one without enemies: the one
+					// whose point 1.5 out is further from the nearest other enemy (none within 4 of either: any). Picked once per back-off;
+					// a wall or a drop there: the other side; both shut: straight back.
+					static UINT32 bkFor = 0; static float bkSd = 1.0f;
+					const float bl = sqrtf(vx * vx + vz * vz) + 1e-4f, ax = -vx / bl, az = -vz / bl;   // away from it
+					auto bkDir = [&](float sd, float &dx, float &dz) { dx = (ax - az * sd) * 0.7071f; dz = (az + ax * sd) * 0.7071f; };
+					if (bkFor != g_aiBotStF)
+					{
+						bkFor = g_aiBotStF;
+						float nd[2] = { 16.0f, 16.0f };
+						for (int k = 0; k < 2; k++)
+						{
+							float dx, dz; bkDir(k ? -1.0f : 1.0f, dx, dz);
+							for (unsigned e2 = estart; e2 < 20; e2++)
+							{
+								const UINT32 er = 0x1A0000 + e2 * 0x4000;
+								if ((int) e2 == tSlot || !SpkEnemyLive(ram, er) || fabsf(*(const float *) &ram[er + 0x384] - py) > 2.0f) continue;
+								const float ox = *(const float *) &ram[er + 0x380] - (px + dx * 1.5f), oz = *(const float *) &ram[er + 0x388] - (pz + dz * 1.5f);
+								if (ox * ox + oz * oz < nd[k]) nd[k] = ox * ox + oz * oz;
+							}
+						}
+						cbRng = cbRng * 1103515245u + 12345u + node;
+						bkSd = nd[0] > nd[1] ? 1.0f : nd[0] < nd[1] ? -1.0f : ((cbRng >> 16) & 1u) ? 1.0f : -1.0f;
+					}
+					float bx = ax, bz = az;
+					{
+						const bool bFn = FloorNavBuild(ram); const float bFeet = py - FN_BODY;
+						for (int k = 0; k < 2; k++)
+						{
+							float dx, dz; const float sd = k ? -bkSd : bkSd; bkDir(sd, dx, dz);
+							if (bFn)
+							{
+								if (FnSegBlocked(ram, px, pz, px + dx, pz + dz, bFeet, FN_PAD)) continue;
+								const int fn = SpikeoutFloorUnder(ram, px + dx, pz + dz, bFeet);
+								if (fn >= 0 && fabsf(g_fn.y[fn] - bFeet) > FN_STEP * 2.0f) continue;
+							}
+							bx = dx; bz = dz; bkSd = sd; break;
+						}
+					}
+					const float bf = bx * fx + bz * fz, br = bx * (-fz) + bz * fx;
+					if (bf > 0.38f) bits |= UP; else if (bf < -0.38f) bits |= DOWN;
+					if (br > 0.38f) bits |= RIGHT; else if (br < -0.38f) bits |= LEFT;
 					bits |= SHIFT;
 					g_aiLogA75 = 124;
 				}
@@ -6413,9 +8116,36 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 					}
 					UINT8 b = cbButtons;
 					if (found && bestd < 2.25f && !(cbPat >= 16 && cbPat <= 18)) b &= ~SHIFT;   // within 1.5: no Shift (not 16-18)
+					if (cbShift) b = SHIFT;                       // out of the dash
 					bits |= b;
 					g_aiLogA75 = g_aiBotSt == 2 ? 125 : 123;
 				}
+			}
+			// 12/03 (owner, test, 4th): between two B-Bs (a move still playing, nothing else to do) the lever stays at the target too, no Shift (a75 = 209)
+			if (kTestBB && cbPat < 0 && cntMode == 0 && attack && found && !evOn && !tgtInvul && g_aiBotSt == 0 && !grabbing && !grabbed && myCat != 0x08 && !specRun)
+			{
+				const float vx = ex - px, vz = ez - pz, tf = vx * fx + vz * fz, tr = vx * (-fz) + vz * fx, th = 0.38f * sqrtf(bestd);
+				bits &= ~(DIRS | 0x0F);
+				if (tf > th) bits |= UP; else if (tf < -th) bits |= DOWN;
+				if (tr > th) bits |= RIGHT; else if (tr < -th) bits |= LEFT;
+				g_aiLogA75 = 209;
+			}
+			// 12/03 (owner): closing in to 1.5 for the usual combo (cntMode 5)
+			if (cntMode == 5 && cbPat < 0)
+			{
+				const float vx = ex - px, vz = ez - pz, tf = vx * fx + vz * fz, tr = vx * (-fz) + vz * fx, th = 0.38f * sqrtf(bestd);
+				bits &= ~(DIRS | 0x0F);
+				if (tf > th) bits |= UP; else if (tf < -th) bits |= DOWN;
+				if (tr > th) bits |= RIGHT; else if (tr < -th) bits |= LEFT;
+				static UINT32 slF = 0;                                        // sliding out of a dash on the way in: Shift for a frame ends it
+				if (kNewEv && myCat == 0x10 && (slF == g_ppcTraceFrame || g_ppcTraceFrame - slF > 4u)) { slF = g_ppcTraceFrame; bits |= SHIFT; }
+				g_aiLogA75 = 196;
+			}
+			// 12/03 (owner): judging within 1.5 of it (cntMode 1, 15 frames at most), Shift held
+			if (cntMode == 1 && cbPat < 0 && !testAim)
+			{
+				bits &= ~(DIRS | 0x0F); bits |= SHIFT;
+				g_aiLogA75 = 192;
 			}
 			// 11/25 (owner, 13th, from before today): the first frame in range while moving at dash speed: 80% Shift alone 4 frames
 			// (the dash stopped, a75 = 120), 20% B+C 4 frames with the lever kept (the dash attack, a75 = 132; not holding a thing
@@ -6453,7 +8183,7 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 			// The lever is left as it is. a75 = 137.
 			{
 				bool jug = false;
-				if (found && tSlot >= (int) estart && tSlot < 20 && bestd < AI_ENG_IN2 && !grabbing && !grabbed && !specRun)
+				if (!kTestBB && found && tSlot >= (int) estart && tSlot < 20 && bestd < AI_ENG_IN2 && !grabbing && !grabbed && !specRun)
 				{
 					const UINT32 jk = *(const UINT32 *) &ram[0x1A0000 + (unsigned) tSlot * 0x4000 + 0x44];
 					jug = (jk & 0x00020000u) && (jk & 0x08000000u) && !(jk & 0x00000001u);
@@ -6508,7 +8238,7 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 			{
 				static UINT32 thrUntil = 0, thrNext = 0;
 				const int hpT = (short) *(const UINT16 *) &ram[(rob + 0x3F02) ^ 2];
-				if (found && bestd < 100.0f && hpT > 0 && !grabbing && !grabbed && !specRun && ram[0x10402D ^ 3] != 83 &&
+				if (!kTestBB && found && bestd < 100.0f && hpT > 0 && !grabbing && !grabbed && !specRun && ram[0x10402D ^ 3] != 83 &&
 				    g_ppcTraceFrame >= thrNext && (!fcKnown || faceErr < AI_FACE30) && SpikeoutHolding(ram, rob))
 				{ thrUntil = g_ppcTraceFrame + 6; thrNext = g_ppcTraceFrame + 30; cbPat = -1; }
 				if (g_ppcTraceFrame < thrUntil) { bits &= ~0x0F; bits |= BEAT | CHG; g_aiLogA75 = 95; }
@@ -6524,7 +8254,7 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 				static UINT32 bcF = 0, bcEnd = 0; static int bcSlot = -1; static bool bcOn = false;
 				const int hpB = (short) *(const UINT16 *) &ram[(rob + 0x3F02) ^ 2];
 				const unsigned BC_HOLD = 60u;
-				if (!bcOn && !g_aiRiseHold && found && tSlot >= (int) estart && tSlot < 20 && !grabbing && !grabbed && !specRun && hpB > kLowHp &&   // 12/02 (owner): not at HP 150 or less (was > 0)
+				if (!kTestBB && !bcOn && !g_aiRiseHold && found && tSlot >= (int) estart && tSlot < 20 && !grabbing && !grabbed && !specRun && hpB > kLowHp &&   // 12/02 (owner): not at HP 150 or less (was > 0)
 				    bestd < 6.25f && g_ppcTraceFrame - bcEnd >= 30u)
 				{
 					const UINT32 br = 0x1A0000 + (unsigned) tSlot * 0x4000;
@@ -6597,15 +8327,15 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 					bool atkNow = false;
 					if (SpkEnemyLive(ram, er) && ram[(er + 0x73) ^ 3] >= 4 &&
 					    (*(const UINT32 *) &ram[er + 0x32E4] & 0x7FFFFF) == (rob & 0x7FFFFF))
-						atkNow = (*(const UINT32 *) &ram[er + 0x44] & 0x00800001u) != 0;   // MUT or ATK (11/25)
+						atkNow = (*(const UINT32 *) &ram[er + 0x44] & (cntAllowed ? 0x00000001u : 0x00800001u)) != 0 || (!kNewEv && !cntAllowed && SpkEnemyAtkSoon(ram, er));   /* 12/03 (owner): its attacks are stepped back from only as far as they reach (cntMode), MUT as before */   // MUT or ATK (11/25), 12/03 (owner): or about to attack
 					if (atkNow && !bdPrevAtk[e] && atkBoss < 0)
 					{
 						const float qx = *(const float *) &ram[er + 0x380] - px, qz = *(const float *) &ram[er + 0x388] - pz;
-						if (qx * qx + qz * qz < 16.0f && !lowEsc) atkBoss = (int) e;   // 12/02 (owner): within 3 only (12/02 owner, 28th: 4), not while getting away at low HP
+						if (qx * qx + qz * qz < 16.0f && !lowEsc && !g_selfInv) atkBoss = (int) e;   // 12/02 (owner): within 3 only (12/02 owner, 28th: 4), not while getting away at low HP
 					}
 					bdPrevAtk[e] = atkNow;
 				}
-				if (atkBoss >= 0 && !grabbing && !grabbed && g_ppcTraceFrame >= bdUntil) startD = true;
+				if (!kNewEv && atkBoss >= 0 && !grabbing && !grabbed && g_ppcTraceFrame >= bdUntil) startD = true;   // test: SpkEvadeAll instead
 				const unsigned myObjB = ram[(rob + 0x72) ^ 3];
 				if (startD)
 				{
@@ -6650,7 +8380,7 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 					}
 					bdDir = dir;
 				}
-				if (g_ppcTraceFrame < bdUntil && (grabbing || grabbed)) bdUntil = 0;
+				if (g_ppcTraceFrame < bdUntil && (grabbing || grabbed || g_selfInv)) bdUntil = 0;   // 12/02 (owner, a): not while invincible after getting up
 				if (g_ppcTraceFrame < bdUntil && bdSlot >= 0)
 				{
 					const UINT32 br = 0x1A0000 + (unsigned) bdSlot * 0x4000;
@@ -6665,7 +8395,7 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 					const bool alive = SpkEnemyLive(ram, br);
 					const float bx2 = *(const float *) &ram[br + 0x380] - px, bz2 = *(const float *) &ram[br + 0x388] - pz;
 					(void) atBack;   // 12/02 (owner): no longer going round it - ends at 3 from it instead of at its back
-					if (!alive || bx2 * bx2 + bz2 * bz2 >= 25.0f || (de >= 9 && !(bk & 0x00800001u))) bdUntil = 0;   // 12/02 (owner, 28th): to 5 (was 3)
+					if (!alive || bx2 * bx2 + bz2 * bz2 >= 25.0f || ((kTestBB || de >= 9) && !(bk & 0x00800001u) && (kTestBB || !SpkEnemyAtkSoon(ram, br)))) bdUntil = 0;   // 12/02 (owner, 28th): to 5 (was 3)
 				}
 				g_aiBossDashUntil = bdUntil;
 				if (g_ppcTraceFrame < bdUntil && bdSlot >= 0)
@@ -6684,6 +8414,97 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 					(void) de; bits |= aw | SHIFT;   // 12/02 (owner, from the logs): round it walking with Shift held (was the dash taps 3 off / 3 on / 3 off, held)
 					g_aiLogA75 = bdDir > 0 ? 140 : 141;
 				}
+			}
+			// 12/03 (owner): stepping back out of the attack's reach (2), holding outside it (4), going in after it (3). Over the moves
+			// above, under the downed boss / holds / specials below.
+			if (((cntMode >= 2 && cntMode <= 4) || cntMode == 6) && g_ppcTraceFrame >= g_aiBossDashUntil)
+			{
+				float vx = 0.0f, vz = 0.0f; bool circ = false;
+				// round it: the side we are already on (the shorter way off its front), kept while it lasts; within 10 degrees of its
+				// front the side with fewer enemies. Not into a wall, a drop or another standing enemy; both sides shut: as before.
+				if ((cntMode == 2 || cntMode == 4) && cntSl >= 0)
+				{
+					static int cSl = -1; static float cSd = 1.0f; static UINT32 cF = 0;
+					const UINT32 er = 0x1A0000 + (unsigned) cntSl * 0x4000;
+					const float qx = *(const float *) &ram[er + 0x380], qz = *(const float *) &ram[er + 0x388];
+					const float yw = (float) (short) *(const UINT16 *) &ram[(er + 0x2A) ^ 2] * (3.14159265f / 32768.0f), efx = -sinf(yw), efz = -cosf(yw);
+					const float ox = px - qx, oz = pz - qz, d = sqrtf(ox * ox + oz * oz) + 1e-4f;
+					const bool cFn = FloorNavBuild(ram); const float cFeet = py - FN_BODY;
+					if (cSl != cntSl || g_ppcTraceFrame - cF > 10u)                  // a new one: which side (+1: from its front x towards z)
+					{
+						const float cr = (efx * oz - efz * ox) / d;
+						if (fabsf(cr) >= 0.174f) cSd = cr > 0.0f ? 1.0f : -1.0f;
+						else
+						{
+							int nP = 0, nM = 0;
+							for (unsigned e = estart; e < 20; e++)
+							{
+								const UINT32 e2 = 0x1A0000 + e * 0x4000;
+								if ((int) e == cntSl || !SpkEnemyLive(ram, e2)) continue;
+								const float wx = *(const float *) &ram[e2 + 0x380] - px, wz = *(const float *) &ram[e2 + 0x388] - pz;
+								if (wx * wx + wz * wz >= 16.0f) continue;
+								if (ox * wz - oz * wx > 0.0f) nP++; else nM++;
+							}
+							cSd = nP != nM ? (nP < nM ? 1.0f : -1.0f) : (node & 1) ? 1.0f : -1.0f;
+						}
+						cSl = cntSl;
+					}
+					cF = g_ppcTraceFrame;
+					const float w = d < 2.0f ? 0.6f : 0.0f;                           // nearer than 2: outwards too
+					for (int k = 0; k < 2 && !circ; k++)
+					{
+						const float sd = k ? -cSd : cSd;
+						float dx = (-oz * sd + ox * w) / d, dz = (ox * sd + oz * w) / d; const float l = sqrtf(dx * dx + dz * dz); dx /= l; dz /= l;
+						const float gx = px + dx, gz = pz + dz; float wx = 0.0f, wz = 0.0f; bool blocked;
+						if (cFn)
+						{
+							blocked = FnSegBlocked(ram, px, pz, gx, gz, cFeet, FN_PAD);
+							if (!blocked) { const int fn = SpikeoutFloorUnder(ram, gx, gz, cFeet); blocked = fn >= 0 && fabsf(g_fn.y[fn] - cFeet) > FN_STEP * 2.0f; }
+						}
+						else blocked = SpikeoutAvoidWall(ram, px, py, pz, gx, gz, &wx, &wz);
+						for (unsigned e = estart; e < 20 && !blocked; e++)
+						{
+							const UINT32 e2 = 0x1A0000 + e * 0x4000;
+							if ((int) e == cntSl || !SpkEnemyLive(ram, e2) || (*(const UINT32 *) &ram[e2 + 0x44] & 0x00028000u)) continue;
+							const float ux = *(const float *) &ram[e2 + 0x380] - gx, uz = *(const float *) &ram[e2 + 0x388] - gz;
+							if (ux * ux + uz * uz < 1.0f && fabsf(*(const float *) &ram[e2 + 0x384] - py) < 2.0f) blocked = true;
+						}
+						if (!blocked) { circ = true; vx = dx; vz = dz; cSd = sd; }
+					}
+				}
+				if (circ) {}
+				else if (cntMode == 3) { vx = ex - px; vz = ez - pz; }
+				else if (cntMode == 2 || cntMode == 4 || cntMode == 6)   // 12/03 (owner: not one frame of waiting): 4 no longer stands when it can not go round
+				{
+					float l = sqrtf(cntX * cntX + cntZ * cntZ);
+					if (l < 1e-4f) { cntX = 1.0f; cntZ = 0.0f; l = 1.0f; }
+					const float a0 = atan2f(cntZ, cntX);
+					static const float turn[5] = { 0.0f, 0.7854f, -0.7854f, 1.5708f, -1.5708f };   // a wall behind: the first free side
+					float a = a0;
+					// 12/03: the walls on the line itself and the drops (SpikeoutAvoidWall skips walls this near the goal)
+					const bool cFn = FloorNavBuild(ram); const float cFeet = py - FN_BODY;
+					for (int k = 0; k < 5; k++)
+					{
+						const float gx = px + cosf(a0 + turn[k]), gz = pz + sinf(a0 + turn[k]);
+						float wx = 0.0f, wz = 0.0f; bool blocked;
+						if (cFn)
+						{
+							blocked = FnSegBlocked(ram, px, pz, gx, gz, cFeet, FN_PAD);
+							if (!blocked) { const int fn = SpikeoutFloorUnder(ram, gx, gz, cFeet); blocked = fn >= 0 && fabsf(g_fn.y[fn] - cFeet) > FN_STEP * 2.0f; }
+						}
+						else blocked = SpikeoutAvoidWall(ram, px, py, pz, gx, gz, &wx, &wz);
+						if (!blocked) { a = a0 + turn[k]; break; }
+					}
+					vx = cosf(a); vz = sinf(a);
+				}
+				bits &= ~(DIRS | 0x0F); cbPat = -1;
+				ds3Mode = 0; ds3Lever = 0; dashAtkBits = 0;   // 12/03: the dash at it (its lever is put back at the end) ends here
+				const float tf = vx * fx + vz * fz, tr = vx * (-fz) + vz * fx, th = 0.38f * sqrtf(vx * vx + vz * vz);
+				if (tf > th) bits |= UP; else if (tf < -th) bits |= DOWN;
+				if (tr > th) bits |= RIGHT; else if (tr < -th) bits |= LEFT;
+				if (fpOn && fpDash) { const UINT32 de = g_ppcTraceFrame - fpStart; if (de < 3 || (de >= 6 && de < 9)) bits &= ~DIRS; }   // the dash taps
+				if (cntMode != 3 && cntMode != 6) bits |= SHIFT;   // 6: running
+				g_aiLogA75 = circ ? 204 : cntMode == 6 ? 199 : cntMode == 2 ? 193 : cntMode == 4 ? 194 : 195;
 			}
 			// 11/25 (owner): our downed boss (g_aiBossDownSlot, see the target search). Waiting for it (no other enemy within 2):
 			// stand - no lever, no buttons (a75 = 142). It starts getting up (rise 0x00010000) while we were waiting: dash straight
@@ -6736,7 +8557,36 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 						}
 						g_aiLogA75 = 144;
 					}
-					else g_aiLogA75 = 142;
+					else
+					{
+						// 12/03 (owner: it just stood there): not standing any more - further than 2.8: walk up to it; nearer: Shift round it,
+						// 2.3 away (nothing hits it while it lies). The other way round at a wall or a drop; both shut: away from it. a75 = 208.
+						static float wSd = 1.0f;
+						const float ox = px - ex, oz = pz - ez, d = sqrtf(ox * ox + oz * oz) + 1e-4f;
+						const bool wFn = FloorNavBuild(ram); const float wFeet = py - FN_BODY;
+						const float w = d < 2.1f ? 0.5f : d > 2.5f ? -0.5f : 0.0f;
+						bool go = false; float vx = 0.0f, vz = 0.0f;
+						for (int k = 0; k < 2 && !go; k++)
+						{
+							const float sd = k ? -wSd : wSd;
+							vx = d > 2.8f ? -ox / d : (-oz * sd + ox * w) / d; vz = d > 2.8f ? -oz / d : (ox * sd + oz * w) / d;
+							go = true;
+							if (wFn)
+							{
+								go = !FnSegBlocked(ram, px, pz, px + vx, pz + vz, wFeet, FN_PAD);
+								if (go) { const int fn = SpikeoutFloorUnder(ram, px + vx, pz + vz, wFeet); go = fn < 0 || fabsf(g_fn.y[fn] - wFeet) <= FN_STEP * 2.0f; }
+							}
+							if (go) wSd = sd;
+						}
+						if (!go) { vx = ox / d; vz = oz / d; }                       // both ways shut: away from it, no standing
+						{
+							const float tf = vx * fx + vz * fz, tr = vx * (-fz) + vz * fx, th = 0.38f * sqrtf(vx * vx + vz * vz);
+							if (tf > th) bits |= UP; else if (tf < -th) bits |= DOWN;
+							if (tr > th) bits |= RIGHT; else if (tr < -th) bits |= LEFT;
+							if (d <= 2.8f) bits |= SHIFT;
+						}
+						g_aiLogA75 = 208;
+					}
 				}
 			}
 			// 11/25 (owner): the old grab handling brought back (from before the 11/25 reset) - its specials (grabSpecial, above):
@@ -6906,45 +8756,42 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 						static bool gkThrown = false;
 						if (pe == 0) gkThrown = false;
 						if (gkMot == 2564) gkThrown = true;
-						if (!gkThrown && pe >= 8 && pe < 40 && ((pe - 8) % 8) < 4) bits |= CHG;
+						// 12/03 (owner): B mashed after the jump, else there is no throw (was C, until frame 40). 4 on / 4 off until the throw or landing (~70).
+						if (!gkThrown && pe >= 8 && pe < 70 && ((pe - 8) % 8) < 4) bits |= BEAT;
 						// 11/17 (user, 4th): the C at the top throws the enemy we hold - the lever may have to say which way.
-						// Lever held all through the jump: away from the nearest ally within 3 (11/24), else toward the nearest other enemy (11/23);
-						// none: a random one of the 8 ways (world direction, picked once per jump; camera-relative each frame).
+						// Lever held all through the jump (12/03 owner's order, 2nd): away from the nearest ally, however far (followed
+						// until the throw) > no ally: toward the nearest other enemy within 2 > a random one of the 8 ways (world direction, picked once per jump; camera-relative each frame).
 						static UINT32 gkTwF = 0; static float gkTwX = 0.0f, gkTwZ = 1.0f; static UINT32 gkTwRng = 0x9E3779B9u;
-						if (gkTwF != gkPhF)
+						if (gkTwF != gkPhF || !gkThrown)
 						{
+							const bool gkTwNew = gkTwF != gkPhF;
 							gkTwF = gkPhF;
-							// 11/24 (owner): an ally near (players 0-7, alive, not us, within 3) -> away from the nearest one;
-							// else toward the nearest other live enemy (11/23); none of either: a random way, as before.
-							float ad2 = 4.0f, alx = 0.0f, alz = 0.0f; bool ally = false;   // 12/02 (owner): ally within 2 (was 3)
-							for (unsigned s2 = 0; s2 < 8; s2++)
+							// 1: the nearest ally (player slots, alive, not us), the other way.
+							// 2: no ally - the nearest other live enemy; the one we hold (mot_kind2 Rob +0x48 held 0x00100000) is skipped.
+							auto nearest = [&](unsigned from, unsigned to, bool skipHeld, float d2, float &vx, float &vz)
 							{
-								UINT32 ar = 0x1A0000 + s2 * 0x4000;
-								if (ar == rob || !(*(const UINT32 *) &ram[ar] & 1) || (short) *(const UINT16 *) &ram[(ar + 0x3F02) ^ 2] <= 0) continue;
-								float ox = *(const float *) &ram[ar + 0x380] - px, oz = *(const float *) &ram[ar + 0x388] - pz;
-								if (ox * ox + oz * oz < ad2) { ad2 = ox * ox + oz * oz; alx = ox; alz = oz; ally = true; }
-							}
-							if (ally && ad2 > 1e-4f) { float inv = 1.0f / sqrtf(ad2); gkTwX = -alx * inv; gkTwZ = -alz * inv; }
+								bool got = false;
+								for (unsigned s2 = from; s2 < to; s2++)
+								{
+									const UINT32 ar = 0x1A0000 + s2 * 0x4000;
+									if (ar == rob || !(*(const UINT32 *) &ram[ar] & 1) || (short) *(const UINT16 *) &ram[(ar + 0x3F02) ^ 2] <= 0) continue;
+									if (skipHeld && (*(const UINT32 *) &ram[ar + 0x48] & 0x00100000u)) continue;
+									const float ox = *(const float *) &ram[ar + 0x380] - px, oz = *(const float *) &ram[ar + 0x388] - pz;
+									const float q = ox * ox + oz * oz;
+									if (q < d2 && q > 1e-4f) { d2 = q; vx = ox; vz = oz; got = true; }
+								}
+								if (got) { const float inv = 1.0f / sqrtf(d2); vx *= inv; vz *= inv; }
+								return got;
+							};
+							float vx = 0.0f, vz = 0.0f;
+							if (nearest(0, estart, false, 1e30f, vx, vz)) { gkTwX = -vx; gkTwZ = -vz; }
+							else if (!gkTwNew) {}                                              // enemy / random: picked once per jump
+							else if (nearest(estart, 20, true, 4.0f, vx, vz)) { gkTwX = vx; gkTwZ = vz; }   // 12/02 (owner): within 2
 							else
 							{
-								// 11/23 (owner): toward the nearest other live enemy instead (was: away from the nearest ally within 3).
-								// The one we hold (mot_kind2 Rob +0x48 held 0x00100000) is skipped. None: a random way, as before.
-								float bd2 = 4.0f, ax = 0.0f, az = 0.0f; bool foe = false;   // 12/02 (owner): enemy within 2 (was any distance)
-								for (unsigned s2 = estart; s2 < 20; s2++)
-								{
-									UINT32 ar = 0x1A0000 + s2 * 0x4000;
-									if (!(*(const UINT32 *) &ram[ar] & 1) || (short) *(const UINT16 *) &ram[(ar + 0x3F02) ^ 2] <= 0) continue;
-									if (*(const UINT32 *) &ram[ar + 0x48] & 0x00100000u) continue;   // held (the one we throw)
-									float ox = *(const float *) &ram[ar + 0x380] - px, oz = *(const float *) &ram[ar + 0x388] - pz;
-									if (ox * ox + oz * oz < bd2) { bd2 = ox * ox + oz * oz; ax = ox; az = oz; foe = true; }
-								}
-								if (foe && bd2 > 1e-4f) { float inv = 1.0f / sqrtf(bd2); gkTwX = ax * inv; gkTwZ = az * inv; }
-								else
-								{
-									gkTwRng = gkTwRng * 1103515245u + 12345u + node;
-									float a = (float) ((gkTwRng >> 16) & 7) * 0.7853982f;
-									gkTwX = sinf(a); gkTwZ = cosf(a);
-								}
+								gkTwRng = gkTwRng * 1103515245u + 12345u + node;
+								const float a = (float) ((gkTwRng >> 16) & 7) * 0.7853982f;
+								gkTwX = sinf(a); gkTwZ = cosf(a);
 							}
 						}
 						if (*(const UINT32 *) &ram[rob + 0x38] != 0x0800020Du)   // not while taking it from behind again (grab-in)
@@ -6987,12 +8834,12 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 					bool gkQuit = false;
 					// 12/02 (owner, 36th): HP 100 or less - let go at once whatever is round us.
 					if ((gkPh == 1 || gkPh == 2) && (short) *(const UINT16 *) &ram[(rob + 0x3F02) ^ 2] <= kLowHp) gkQuit = true;
-					if (!gkQuit && (gkPh == 1 || gkPh == 2) && (short) *(const UINT16 *) &ram[(rob + 0x3F02) ^ 2] <= 150)
+					if (!gkQuit && (gkPh == 1 || gkPh == 2) && (short) *(const UINT16 *) &ram[(rob + 0x3F02) ^ 2] <= kLowHp150)
 						for (unsigned e2 = estart; e2 < 20 && !gkQuit; e2++)
 						{
 							const UINT32 er = 0x1A0000 + e2 * 0x4000;
 							if (!SpkEnemyLive(ram, er) || (*(const UINT32 *) &ram[er + 0x48] & 0x00100000u)) continue;   // the held one
-							if (!(*(const UINT32 *) &ram[er + 0x44] & 0x00800000u)) continue;
+							if (!(*(const UINT32 *) &ram[er + 0x44] & 0x00800000u) && !SpkEnemyAtkSoon(ram, er)) continue;   // 12/03 (owner): or about to
 							const float ox = *(const float *) &ram[er + 0x380] - px, oz = *(const float *) &ram[er + 0x388] - pz;
 							if (ox * ox + oz * oz < 4.0f) gkQuit = true;
 						}
@@ -7120,7 +8967,7 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 		}
 	}
 	if (g_a38Mv && (pflags & 1)) { bits = a38Bits; g_aiLogA75 = 191; }   // 11/29: area 38 - nothing else changes the script's input
-	else if (g_a38NoHit && (pflags & 1)) bits &= (UINT8) ~0x03;          // 11/29: area 38, fighting RYUJI with a small fry close - no B / C
+	else if (g_a38NoHit && (pflags & 1)) { bits &= (UINT8) ~0x03; dashAtkBits = 0; }          // 11/29: area 38, fighting RYUJI with a small fry close - no B / C
 	if (dashAtkBits && (pflags & 1)) { bits = dashAtkBits; g_aiLogA75 = 132; }   // 11/30 (owner): the dash attack first
 	else if (ds3Lever && (pflags & 1)) { bits = (UINT8) ((bits & 0x0F) | (ds3Lever == 0xFF ? 0 : ds3Lever)); }   // 11/30: in 3 at dash speed
 	// 12/02 (owner): the dizzy boss C charge - Shift + C held 180 frames, then 6 frames with nothing (the release), then done
@@ -7174,7 +9021,7 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 		static UINT32 cspUntil = 0;
 		static UINT32 dkStart = ~0u, dkNext = 0; static UINT8 dkLv = 0;
 		const bool alive = (pflags & 1) && (short) *(const UINT16 *) &ram[(rob + 0x3F02) ^ 2] > kLowHp;   // 12/02 (owner, 18th / 22nd): not at HP 100 or less (getting away first)
-		const bool haveSp = ram[(rob + 0x3F25) ^ 3] > 0;   // 12/02 (owner, 22nd): no SP - no special (a dash kick instead)
+		const bool haveSp = !kTestBB && !g_a38On /* 12/05: only RYUJI is hit */ && ram[(rob + 0x3F25) ^ 3] > 0;   // 12/02 (owner, 22nd): no SP - no special (a dash kick instead)
 		const bool allySp = SpkAllySpNear(ram, rob);   // 12/02 (owner): an ally near using SP - no special of ours
 		// 12/02 (owner, Ⓤ): when our HP last went down (the special only within 30 frames of a hit)
 		static int cspHpLast = -1; static UINT32 cspHitF = 0;
@@ -7186,7 +9033,8 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 		if (!alive || (*(const UINT32 *) &ram[rob + 0x48] & 0x00300000u)) { cspUntil = 0; dkStart = ~0u; }
 		else
 		{
-			if (g_ppcTraceFrame >= cspUntil && g_ppcTraceFrame >= g_aiSpecNext)
+			if (g_a38On) cspUntil = 0;                                        // 12/05: RYUJI / SENCHO only - it hits everyone round us
+			if (!kTestBB && !g_a38On && g_ppcTraceFrame >= cspUntil && g_ppcTraceFrame >= g_aiSpecNext)   // 12/03: the B-B only test - no special here either
 			{
 				const float myFeet = *(const float *) &ram[rob + 0x384] - 1.15f;
 				unsigned nc = 0;
@@ -7203,7 +9051,16 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 					const UINT32 er = 0x1A0000 + e * 0x4000;
 					if (SpkEnemyLive(ram, er) && ram[(er + 0x73) ^ 3] >= 4) anyBoss = true;
 				}
-				if (nc >= 3 && !haveSp)
+				bool bossAtk = false;                    // 12/03 (owner): a dash away only from a boss's attack (ATK now or about to), within 3; small fry: Shift
+				for (unsigned e = (unsigned) pcnt; e < 20 && !bossAtk; e++)
+				{
+					const UINT32 er = 0x1A0000 + e * 0x4000;
+					if (!SpkEnemyLive(ram, er) || ram[(er + 0x73) ^ 3] < 4) continue;
+					const float qx = *(const float *) &ram[er + 0x380] - px, qz = *(const float *) &ram[er + 0x388] - pz;
+					if (qx * qx + qz * qz < 9.0f && ((*(const UINT32 *) &ram[er + 0x44] & 0x00800000u) || SpkEnemyAtkSoon(ram, er))) bossAtk = true;
+				}
+				if (kNewEv && !haveSp) nc = 0;                    // SpkFleeOnly instead
+				if (!kNewEv && nc >= 3 && !haveSp && bossAtk)
 				{
 					// 12/02 (owner, 22nd): no SP - a dash (camera-relative 8 ways; lever 3 neutral, 3 on, 3 neutral, then held),
 					// again 3 s after at the earliest. a75 = 177. 12/02 (owner, 24th): away from the live enemies within 3 (nearer
@@ -7263,7 +9120,7 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 	{
 		const bool holding = (*(const UINT32 *) &ram[rob + 0x48] & 0x00300000u) != 0;   // holding or held (the escape mash)
 		const bool myCharge = g_pgMode == 2 && g_pgPh >= 2;
-		if ((pflags & 1) && !holding && !myCharge && (bits & 0x03))
+		if ((pflags & 1) && !holding && !myCharge && g_aiLogA75 != 76 && (bits & 0x03))   // 76: the B of the jump throw (the hold flag may drop in the jump)
 		{
 			const unsigned pcD = ram[0x10065A ^ 3];
 			const unsigned esD = (pcD >= 1 && pcD <= 8) ? pcD : 4;
@@ -7278,6 +9135,26 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 			if (piyoNear) { bits &= (UINT8) ~0x03; g_aiLogA75 = 187; }
 		}
 	}
+	// 12/03 (owner: no throw after the jump from a back hold): the hold flag (+0x48) is off in that jump, so the two dodges below took
+	// its B and lever away (log: 201 over 76, ten jumps without the throw). Our action group 08 = the whole hold, the jump (08000970) and the throw.
+	const bool inHold = g_aiLogA75 == 76 || ram[(rob + 0x38) ^ 3] == 0x08;
+	// 12/03 (owner): out of every attack's range, first of all
+	SpkAtkTrackTick(ram, (pcnt >= 1 && pcnt <= 8) ? (unsigned) pcnt : 4u);   // every frame, in a hold too
+	if (kNewEv && (pflags & 1) && (short) *(const UINT16 *) &ram[(rob + 0x3F02) ^ 2] > 0 && g_aiLogA75 != 176 && !g_a38Mv && !inHold)
+		SpkFleeOnly(ram, rob, (pcnt >= 1 && pcnt <= 8) ? (unsigned) pcnt : 4u, node, bits);
+	// 12/03 (owner): RYUJI's script too (21% of our damage in 1.5% of the time) - while it dashes away (1) or goes to the dizzy one (4), an
+	// attack of an enemy after us that reaches us is evaded first (210 / 211), then the script again at once. Its holds (6, 7) stay as they are.
+	const bool a38Ev = g_a38Mv == 0 || g_a38Mv == 1 || g_a38Mv == 4;
+	if (kNewEv && (pflags & 1) && (short) *(const UINT16 *) &ram[(rob + 0x3F02) ^ 2] > 0 && g_aiLogA75 != 176 && g_a38Mv && a38Ev && !inHold)
+		SpkEvadeAll(ram, rob, (pcnt >= 1 && pcnt <= 8) ? (unsigned) pcnt : 4u, node, bits);
+	// 12/03 (owner): the wide dodge of a flamethrower - over everything before it but the special (176) and the holds of area 38's script
+	if ((pflags & 1) && (short) *(const UINT16 *) &ram[(rob + 0x3F02) ^ 2] > 0 && g_aiLogA75 != 176 && a38Ev && !inHold)
+		SpkFlameDodge(ram, rob, (pcnt >= 1 && pcnt <= 8) ? (unsigned) pcnt : 4u, node, bits);
+	// 12/03 (owner): a boss presses B+C / B+C+S - a small jump away from it, over the same things
+	if ((pflags & 1) && (short) *(const UINT16 *) &ram[(rob + 0x3F02) ^ 2] > 0 && g_aiLogA75 != 176 && a38Ev && !inHold)
+		SpkGrabJump(ram, rob, (pcnt >= 1 && pcnt <= 8) ? (unsigned) pcnt : 4u, node, bits);
+	if (kTestBB && (pflags & 1) && (short) *(const UINT16 *) &ram[(rob + 0x3F02) ^ 2] > 0 && !(*(const UINT32 *) &ram[rob + 0x48] & 0x00300000u) && !inHold && !g_fleeGate && g_fleeBBF != g_ppcTraceFrame)
+		bits &= (UINT8) ~0x03;   // 12/03 (owner): every attack is off but that b-b, the throw out of a hold and a gate (only held by an enemy: B / C to get free)
 	// 12/02 (owner, 23rd): HP 100 or less (not 0), SP left, and an enemy that targets us within 1.5 (height within 1.5, feet
 	// to feet) - the special appeal for its long invincibility (an exception to the no-special-at-low-HP rule): the lever
 	// round clockwise (right, down, left, up, 3 frames each), B+C+J from the up for 6 frames. Again 3 s after the start at
@@ -7289,7 +9166,7 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 		if (!okA) apStart = ~0u;
 		else
 		{
-			if (apStart == ~0u && hpA <= kLowHp && ram[(rob + 0x3F25) ^ 3] > 0 && g_ppcTraceFrame >= g_aiSpecNext && !SpkAllySpNear(ram, rob))
+			if (!kTestBB && apStart == ~0u && hpA <= kLowHp && ram[(rob + 0x3F25) ^ 3] > 0 && g_ppcTraceFrame >= g_aiSpecNext && !SpkAllySpNear(ram, rob))
 			{
 				const float myFeet = *(const float *) &ram[rob + 0x384] - 1.15f;
 				bool apNear = false;
@@ -7343,7 +9220,7 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 		lsPrevMot = lsMot;
 		if (lsRun && now - lsLast > 1) lsRun = false;                    // not called for a while (left the stage etc.)
 		if (lsRun && now - lsStart >= LS_LEN) lsRun = false;              // done
-		if (!lsRun && linda && lsMot == 1118 && ls1118F != lsUsed)
+		if (!kTestBB && !lsRun && linda && lsMot == 1118 && ls1118F != lsUsed)
 		{
 			float lb2 = 4.0f; int li = -1;
 			for (unsigned r = 0; r < 20; r++)
@@ -7384,6 +9261,17 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 		}
 		else lsRun = false;
 		g_lindaSeqOn = lsRun;
+	}
+	// 12/05 (owner: only RYUJI / SENCHO is attacked): the last word - no B / C with another enemy close or in the way, nor on the run. A C that
+	// is held stays held (letting go of it is an attack). Not in a hold (the script's buttons) nor held (getting free).
+	{
+		static UINT8 a38Prev = 0;
+		if (g_a38On && (pflags & 1) && (g_a38NoHit || g_a38Mv == 1 || g_a38Mv == 4) && !g_lindaSeqOn && !inHold && !(*(const UINT32 *) &ram[rob + 0x48] & 0x00300000u))
+		{
+			bits &= (UINT8) ~0x03;
+			if (*(const UINT16 *) &ram[(rob + 0x224E) ^ 2] && (a38Prev & 0x02)) bits |= 0x02;
+		}
+		a38Prev = bits;
 	}
 	if (g_spikeoutAILog && g_stValid)
 	{
@@ -7566,7 +9454,7 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 		mk.f = g_ppcTraceFrame; mk.on = 0;
 		if (found && tSlot >= (int) estart && tSlot < 20)
 		{
-			UINT32 tr = 0x1A0000 + (unsigned) tSlot * 0x4000;
+			UINT32 tr = 0x1A0000 + (unsigned) (kTestBB && g_fleeTgtF == g_ppcTraceFrame && g_fleeTgt >= 0 ? g_fleeTgt : tSlot) * 0x4000;
 			UINT32 cam = *(const UINT32 *) &ram[0x104150] & 0x7FFFFF;
 			UINT32 fp = *(const UINT32 *) &ram[0x104114] & 0x7FFFFF;
 			unsigned mySlot = (rob - 0x1A0000) / 0x4000;
@@ -7945,7 +9833,7 @@ UINT8 CModel3::ReadInputs(unsigned reg)
       }
       // 11/15 (user: on a continue the character was fixed at once, the lever taps never counted): Start confirms the
       // character on the select screen - no coin / Start there (own link state 0x140104 = 2); Beat after the taps does it.
-      if (g_spikeoutAI && !g_streamHumanJoined.load() && SpikeoutAIWantsStart(ram) && ram[0x140104 ^ 3] != 2)   // AI player: one coin, then start, once a second (P4: not once a streaming client took the slot)
+      if (g_spikeoutAI && !SpkHumanHere() && SpikeoutAIWantsStart(ram) && ram[0x140104 ^ 3] != 2)   // AI player: one coin, then start, once a second (P4: not once a streaming client took the slot)
       {
         unsigned t = g_aiContT0 ? (g_ppcTraceFrame - g_aiContT0) : g_ppcTraceFrame % 60;   // 11/15: a continue: once per attempt
         // 11/15 (user): no coin any more - the cabinets are on free play; Start only.
@@ -8006,7 +9894,7 @@ UINT8 CModel3::ReadInputs(unsigned reg)
 
       if (g_spikeoutInputLog && !g_spikeoutAI) SpikeoutInputLogFrame(ram, (UINT8) ~data);   // 11/14 InputLog
 
-      if (g_spikeoutAI && !g_streamHumanJoined.load())   // AI player: override stick/beat for this cabinet (P4: stops for good once a streaming client took the slot)
+      if (g_spikeoutAI && !SpkHumanHere())   // AI player: override stick/beat for this cabinet (P4: stops for good once a streaming client took the slot)
       {
         g_spikeoutCrom = crom; g_spikeoutCromBank = cromBank; g_spikeoutRam = ram;
         if (g_spikeoutAIProfile)   // 11/23 AIProfile
@@ -10015,6 +11903,18 @@ void CModel3::RunMainBoardFrame(void)
 		if (m_testFrame >= e.startFrame && m_testFrame <= e.endFrame)
 			ram[e.reg ^ 3] = e.mask;
 	}
+	if (g_atkLog)   // 12/03 AtkLog: the HP before this frame; = 2 and not linked: put back to the most seen
+	{
+		static int top[8];
+		for (unsigned p = 0; p < 8; p++)
+		{
+			const UINT32 pr = 0x1A0000 + p * 0x4000;
+			int hp = (*(const UINT32 *) &ram[pr] & 1) ? (short) *(const UINT16 *) &ram[(pr + 0x3F02) ^ 2] : 0;
+			if (hp > top[p]) top[p] = hp;
+			if (g_atkLog == 2 && !m_runNetBoard && p < 4 && p < ram[0x10065A ^ 3] && hp > 0 && hp < top[p] && !SpikeoutAttract(ram)) { hp = top[p]; *(UINT16 *) &ram[(pr + 0x3F02) ^ 2] = (UINT16) hp; }
+			g_atkHp[p] = hp;
+		}
+	}
 	if (g_spikeoutP1Invincible && !SpikeoutAttract(ram) && (*(const UINT32 *) &ram[0x1A0000] & 1))
 		*(UINT16 *) &ram[(0x1A0000 + 0x3F22) ^ 2] = 0xD8;   // the game's own spawn invincibility (0x1E85C), ticks down at 0x1E384
 	// 11/23 (owner): SpikeJr=1 - a player who picked Spike becomes Spike Jr. Same as the owner's cheat (Rob +0x3F00
@@ -10342,6 +12242,71 @@ static bool SatCamClearWalls(const UINT8 *ram, const float p[3], float de[3])
 	de[1] = needY;
 	return needY > baseY;
 }
+// 12/05 (owner): on the satellite, the cursor keys (Main.cpp) - left / right: the next / previous target (the players on
+// the field of the shown game, then the bosses), up: keep it (locked), down: let go. A target picked without the lock is
+// kept for SatelliteInterval (as long as a timed switch would have kept it), then the usual switching goes on; a locked one
+// until down. A target that leaves (dead, off the field, beaten): the next one (locked), or back to the usual (not locked).
+std::atomic<int> g_satKeyStep{ 0 };   // + right, - left (Main.cpp adds, we take)
+std::atomic<int> g_satKeyLock{ 0 };   // 1 up (lock), 2 down (let go)
+static int s_satPick = 0;             // 0 none, 1..8 a player (node), 100 + slot a boss
+static bool s_satLocked = false;
+static UINT32 s_satPickUntil = 0;     // the frame the unlocked pick ends
+static int s_satPickFrames = 600;     // SatelliteInterval x 60
+static void SatTargets(const UINT8 *ram, int *list, int &n)
+{
+	n = 0;
+	const int nm = std::min(g_satClone.numMachines, 8);
+	const int cur = g_satClone.node;
+	for (int m = 1; m <= nm; m++)
+	{
+		if (g_satClone.linkState[m] != 4 || g_satClone.hp[m] <= 0 || !g_satClone.robOn[m]) continue;
+		if (cur >= 1 && cur <= 8 && g_satClone.group[m] != g_satClone.group[cur]) continue;
+		list[n++] = m;
+	}
+	for (int slot = 8; slot < 20; slot++)   // the bosses, as SatBossTarget
+	{
+		const UINT32 r = 0x1A0000 + (UINT32) slot * 0x4000;
+		if (!(*(const UINT32 *) &ram[r] & 1) || ram[(r + 0x73) ^ 3] < 4 || ram[(r + 0x3F00) ^ 3] == 0x26) continue;
+		if ((INT16) *(const UINT16 *) &ram[(r + 0x3F02) ^ 2] <= 0) continue;
+		list[n++] = 100 + slot;
+	}
+}
+// the target this frame: -1 = the usual (the shown player / the auto boss), else a player node (1..8) or 100 + boss slot
+static int SatPickUpdate(const UINT8 *ram, int usual)
+{
+	int list[32], n = 0;
+	SatTargets(ram, list, n);
+	auto has = [&](int t) { for (int i = 0; i < n; i++) if (list[i] == t) return i; return -1; };
+	const int step = g_satKeyStep.exchange(0);
+	const int lk = g_satKeyLock.exchange(0);
+	if (lk == 1 || step != 0)
+	{
+		if (!s_satPick) s_satPick = usual;   // up / a step starts from what is shown now
+	}
+	if (s_satPick && has(s_satPick) < 0)    // gone
+	{
+		if (s_satLocked && n > 0)
+			s_satPick = list[0];
+		else { s_satPick = 0; s_satLocked = false; }
+	}
+	if (step != 0 && n > 0)
+	{
+		int at = has(s_satPick);
+		at = at < 0 ? (step > 0 ? 0 : n - 1) : ((at + (step > 0 ? 1 : n - 1)) % n);
+		s_satPick = list[at];
+		s_satPickUntil = g_ppcTraceFrame + (UINT32) s_satPickFrames;
+		printf("[Satellite] Target: %s %d%s\n", s_satPick >= 100 ? "boss slot" : "player", s_satPick >= 100 ? s_satPick - 100 : s_satPick, s_satLocked ? " (locked)" : "");
+	}
+	if (lk == 1 && s_satPick) { s_satLocked = true; printf("[Satellite] Target locked\n"); }
+	if (lk == 2) { s_satLocked = false; s_satPick = 0; printf("[Satellite] Target: the usual switching\n"); }
+	if (s_satPick && !s_satLocked && s_satPickFrames > 0 && (INT32) (g_ppcTraceFrame - s_satPickUntil) >= 0)
+		s_satPick = 0;                      // the unlocked pick has had its time
+	g_satClone.manualHold = s_satPick >= 1 && s_satPick <= 8;
+	if (g_satClone.manualHold)
+		g_satClone.view = s_satPick;        // the HUD / names follow it too
+	return s_satPick ? s_satPick : -1;
+}
+
 static void SatelliteCamUpdate(const UINT8 *ram)
 {
 	SatViewState &v = g_satView;
@@ -10391,7 +12356,10 @@ static void SatelliteCamUpdate(const UINT8 *ram)
 			return;
 		UINT32 rob = 0x1A0000 + (UINT32) (node - 1) * 0x4000;
 		const int bossSlot = SatBossTarget(ram);   // 11/22 (owner): a boss out -> the camera on the (top) boss
-		if (bossSlot >= 0) { rob = 0x1A0000 + (UINT32) bossSlot * 0x4000; node = 100 + bossSlot; }   // node: the glide's "who" key
+		const int pick = SatPickUpdate(ram, bossSlot >= 0 ? 100 + bossSlot : node);   // 12/05 (owner): the cursor keys
+		if (pick >= 100) { rob = 0x1A0000 + (UINT32) (pick - 100) * 0x4000; node = pick; }
+		else if (pick >= 1) { rob = 0x1A0000 + (UINT32) (pick - 1) * 0x4000; node = pick; }
+		else if (bossSlot >= 0) { rob = 0x1A0000 + (UINT32) bossSlot * 0x4000; node = 100 + bossSlot; }   // node: the glide's "who" key
 		float p[3] = { rf(rob + 0x380), rf(rob + 0x384), rf(rob + 0x388) };
 		float de[3], dt[3];
 		if (v.cam == 3)
@@ -10471,7 +12439,158 @@ static void SatelliteCamUpdate(const UINT8 *ram)
 	for (int col = 0; col < 4; col++)
 		for (int row = 0; row < 4; row++)
 			c[col * 4 + row] = (row < 3 && col < 3) ? M[row * 3 + col] : (row < 3 ? t[row] : (col == 3 ? 1.0f : 0.0f));
+	memcpy(v.camEye, ne, sizeof(v.camEye));
+	memcpy(v.camTgt, nt, sizeof(v.camTgt));
 	v.camValid = true;
+}
+
+// 12/05 (owner): name tags over the players' heads - every cabinet, the satellite, the netlink clients; drawn by Main.cpp
+// (into the stream picture too). A player: the name in its cabinet's link record (SpikeoutP1StateTick); a bot cabinet
+// (bot mark): "<character>_BOT". Players in this game only (own link state 4), alive. The camera the picture is drawn with
+// (the game's, or the satellite's own).
+struct SpkNameTag { float pos[3]; int slot; bool bot; char name[132]; };
+struct SpkNameTags { uint32_t f; int n; int self; float cam[3], itr[3]; SpkNameTag t[8]; };
+SpkNameTags g_spkNameTags = {};
+struct SpkCloneRec { uint8_t b[0x300]; };   // 12/05: SimNetBoard.cpp - the "NAM1" records in a clone's followed node's segment
+extern SpkCloneRec g_spkCloneRecs[4];
+extern volatile int g_spkCloneRecN;
+extern volatile unsigned g_spkCloneOwnSeq;
+struct SpkSegName1 { bool ok, bot; char name[128]; };   // 12/05: SimNetBoard.cpp - every node's name / bot mark from its segment
+struct SpkSegNames { unsigned seq; SpkSegName1 n[8]; };
+extern SpkSegNames g_spkSegNames;
+extern std::mutex g_spkSegNamesMx;
+SpkNameTags g_spkNameTagHist[4] = {};   // 12/05: the last 4 (the picture is drawn from one of them: Main.cpp picks it by the camera)
+volatile unsigned g_spkNameTagHi = 0;
+static int g_nameTagDelay = 0;
+static float g_nameTagSmooth = 0.0f;   // ini NameTagSmooth: 0 = the raw position; 1 = steadied (12/05, owner: "it sways - keep it fixed")   // ini NameTagDelay: frames (0-3) - the picture is drawn from the frame before (12/05: the tags swayed)
+static void SpikeoutNameTagsUpdate(const UINT8 *ram)
+{
+	SpkNameTags nt = {};
+	nt.f = g_ppcTraceFrame;
+	nt.self = -1;
+	static SpkNameTags hist[4] = {};
+	static unsigned hi = 0;
+	auto done = [&]() {
+		hist[hi & 3] = nt;
+		g_spkNameTags = hist[(hi - (unsigned) g_nameTagDelay) & 3];
+		g_spkNameTagHist[hi & 3] = nt;
+		hi++;
+		g_spkNameTagHi = hi;
+	};
+	if (SpikeoutAttract(ram) || ram[(0x140100 + 4) ^ 3] != 4) return done();
+	auto rf = [&](UINT32 a) { return *(const float *) &ram[a]; };
+	if (g_satView.on && g_satView.cam && g_satView.camValid)
+	{
+		memcpy(nt.cam, g_satView.camEye, sizeof(nt.cam));
+		memcpy(nt.itr, g_satView.camTgt, sizeof(nt.itr));
+	}
+	else
+	{
+		const UINT32 cam = *(const UINT32 *) &ram[0x104150] & 0x7FFFFF;
+		if (cam < 0x100000 || cam >= 0x7FF000) return done();
+		for (int k = 0; k < 3; k++) { nt.cam[k] = rf(cam + 0x10 + 4 * k); nt.itr[k] = rf(cam + 0x404 + 4 * k); }
+	}
+	unsigned total = ram[0x10065A ^ 3], self = ram[0x10065B ^ 3];
+	if (total < 1 || total > 8 || self < 1 || self > total) return done();
+	if (!g_satView.on) nt.self = (int) self - 1;
+	static const char *const kChar[5] = { "SPIKE", "WHITE", "LINDA", "TENSHIN", "JUNIOR" };
+	// 12/05 (owner: a netlink client showed our name over the bot P4): the names by node number, from the segments the
+	// nodes sent this frame (SimNetBoard.cpp); the game's records only when there are none (no link)
+	SpkSegNames seg;
+	{
+		std::lock_guard<std::mutex> lk(g_spkSegNamesMx);
+		seg = g_spkSegNames;
+	}
+	static unsigned segSeqLast = 0; static int segStill = 0;
+	if (seg.seq == segSeqLast) segStill++; else { segStill = 0; segSeqLast = seg.seq; }
+	const bool segFresh = seg.seq != 0 && segStill < 30;
+	for (unsigned n = 0; n < total && nt.n < 8; n++)
+	{
+		UINT32 rec = 0x140100;
+		if (n)
+		{
+			rec = *(const UINT32 *) &ram[0x150060 + 4 * n];
+			if (rec < 0x150000 || rec > 0x160000 - 0x300 || (rec & 3)) continue;
+		}
+		if (ram[(rec + 4) ^ 3] != 4) continue;                                 // not in a game
+		const unsigned node = ((self - 1 + 8 * total - n) % total) + 1;
+		const UINT32 r = 0x1A0000 + (node - 1) * 0x4000;
+		if (!(*(const UINT32 *) &ram[r] & 1) || (INT16) *(const UINT16 *) &ram[(r + 0x3F04) ^ 2] <= 0) continue;
+		SpkNameTag &t = nt.t[nt.n];
+		t.slot = (int) node - 1;
+		t.bot = *(const UINT32 *) &ram[rec + 0x2FC] == SPIKEOUT_BOT_MARK;
+		// 12/05 (owner): a clone (the satellite, a netlink client) - the followed node's own name / bot mark come from its
+		// segment (SimNetBoard.cpp SpkCloneOwnName), the clone's own record does not have them
+		// (the segment's records: the one most like our own record's game part, +0x000..+0x22F, is the node's own)
+		const SpkCloneRec *cr = nullptr;
+		if (n == 0 && g_satClone.on && g_spkCloneOwnSeq != 0)
+		{
+			int best = -1;
+			const int cn = std::min((int) g_spkCloneRecN, 4);
+			for (int c = 0; c < cn; c++)
+			{
+				int same = 0;
+				for (unsigned b = 0; b < 0x230; b++)
+					same += g_spkCloneRecs[c].b[b] == ram[(rec + b) ^ 3];
+				if (same > best) { best = same; cr = &g_spkCloneRecs[c]; }
+			}
+		}
+		const bool cloneOwn = cr != nullptr;
+		char cloneName[132] = {};
+		if (cloneOwn)
+		{
+			const uint8_t *b = cr->b;
+			if (!t.bot)
+				t.bot = (((uint32_t) b[0x2FC] << 24) | ((uint32_t) b[0x2FD] << 16) | ((uint32_t) b[0x2FE] << 8) | b[0x2FF]) == SPIKEOUT_BOT_MARK;
+			for (unsigned i = 0; i < 127 && b[0x240 + i]; i++)
+				cloneName[i] = (char) b[0x240 + i];
+		}
+		const SpkSegName1 &sg = seg.n[(node - 1) & 7];
+		const bool useSeg = segFresh && sg.ok;
+		if (useSeg)
+			t.bot = sg.bot;
+		if (t.bot)
+		{
+			unsigned ch = ram[(r + 0x3F00) ^ 3];
+			snprintf(t.name, sizeof(t.name), "%s_BOT", ch < 5 ? kChar[ch] : "PLAYER");
+		}
+		else if (useSeg)
+			memcpy(t.name, sg.name, sizeof(sg.name));
+		else if (cloneOwn && cloneName[0])
+			memcpy(t.name, cloneName, sizeof(t.name));
+		else if (*(const UINT32 *) &ram[rec + 0x23C] == 0x4E414D31u)
+		{
+			unsigned i = 0;
+			for (; i < 127; i++)
+			{
+				char c = (char) ram[(rec + 0x240 + i) ^ 3];
+				if (!c) break;
+				t.name[i] = c;
+			}
+			t.name[i] = 0;
+		}
+		if (!t.name[0]) continue;                                              // nobody there (an empty stream slot)
+		t.pos[0] = rf(r + 0x380); t.pos[1] = rf(r + 0x384) + g_nameTagHeight; t.pos[2] = rf(r + 0x388);
+		// 12/05 (owner: the tag swayed): the Rob's position moves with every punch / grab / step of the body, not with the head
+		// alone - the tag follows it smoothly (side 35 %, height 12 % a frame) and jumps only on a big move (warp, knock-away)
+		{
+			static float sm[8][3]; static UINT32 seen[8]; static bool have[8];
+			const int k = t.slot & 7;
+			const float dx = t.pos[0] - sm[k][0], dy = t.pos[1] - sm[k][1], dz = t.pos[2] - sm[k][2];
+			if (!have[k] || g_nameTagSmooth <= 0.0f || g_ppcTraceFrame - seen[k] > 10 || dx * dx + dy * dy + dz * dz > 2.5f * 2.5f)
+				memcpy(sm[k], t.pos, sizeof(t.pos));
+			else
+			{
+				const float ks = std::min(1.0f, 0.35f / g_nameTagSmooth), ky = std::min(1.0f, 0.12f / g_nameTagSmooth);
+				sm[k][0] += dx * ks; sm[k][1] += dy * ky; sm[k][2] += dz * ks;
+			}
+			have[k] = true;
+			seen[k] = g_ppcTraceFrame;
+			memcpy(t.pos, sm[k], sizeof(t.pos));
+		}
+		nt.n++;
+	}
+	done();
 }
 
 // 11/20 (owner) satellite overlay: stage / area, the followed player's life, the bosses (Stream/Satellite.h SatHud).
@@ -10714,6 +12833,76 @@ static void DamageLogUpdate(const UINT8 *ram)
     hpPrev[p] = hp;
   }
 }
+// 12/03 (owner: reach, timing and recovery of every enemy move, to evade at the edge and hit back): AtkLog = 1 - atklog.txt,
+// every frame for each enemy that attacks (ATK), is about to (SpkEnemyAtkSoon) or did within 60 frames: one A line; on those
+// frames one P line per live player. by = +0x1BD0 of the player (who hit it last), ser = +0x1BD2 / the attacker's +0x32DC.
+// AtkLog = 2 (not linked only): the players' HP is also put back after each hit (g_atkHeal), to collect without dying.
+int g_atkLog = 0;
+int g_atkHp[8];   // the HP at the start of this frame
+static void AtkLogUpdate(const UINT8 *ram)
+{
+  static FILE *f = NULL; static UINT32 lastAtk[20];
+  if (!f) { f = fopen("atklog.txt", "w"); if (!f) return; setvbuf(f, NULL, _IOFBF, 1 << 20); }
+  if ((g_ppcTraceFrame % 600u) == 0) fflush(f);
+  const unsigned pc = ram[0x10065A ^ 3], np = (pc >= 1 && pc <= 8) ? pc : 4;
+  bool any = false;
+  // 12/03 (owner, by character): P lines also while a player attacks (ATK) and 60 frames after; H = an enemy was touched: its
+  // HP went down or its +0x1BD0 / +0x1BD2 (who, which attack) changed.
+  {
+    static UINT32 pAtkF = 0; static int eHp[20]; static UINT32 eBy[20]; static bool eOn[20];
+    for (unsigned p = 0; p < np; p++)
+      if ((*(const UINT32 *) &ram[0x1A0000 + p * 0x4000] & 1) && (*(const UINT32 *) &ram[0x1A0000 + p * 0x4000 + 0x44] & 0x00800000u)) pAtkF = g_ppcTraceFrame;
+    if (pAtkF && g_ppcTraceFrame - pAtkF <= 60u) any = true;
+    for (unsigned e = np; e < 20; e++)
+    {
+      const UINT32 er = 0x1A0000 + e * 0x4000;
+      if (!(*(const UINT32 *) &ram[er] & 1)) { eOn[e] = false; continue; }
+      const int hp = (int) (short) *(const UINT16 *) &ram[(er + 0x3F02) ^ 2];
+      const UINT32 by = ((UINT32) ram[(er + 0x1BD0) ^ 3] << 16) | *(const UINT16 *) &ram[(er + 0x1BD2) ^ 2];
+      if (eOn[e] && (hp < eHp[e] || by != eBy[e]))
+        fprintf(f, "H %u %u n%u c%u by%u ser%u d%d hp%d m%d k%08X %.3f %.3f %.3f\n", g_ppcTraceFrame, e, (unsigned) *(const UINT16 *) &ram[(er + 0x15C) ^ 2], (unsigned) ram[(er + 0x73) ^ 3],
+                (unsigned) (by >> 16), (unsigned) (by & 0xFFFF), eHp[e] - hp, hp, (int) (short) *(const UINT16 *) &ram[(er + 0x3C) ^ 2], *(const UINT32 *) &ram[er + 0x44],
+                *(const float *) &ram[er + 0x380], *(const float *) &ram[er + 0x384], *(const float *) &ram[er + 0x388]);
+      eOn[e] = true; eHp[e] = hp; eBy[e] = by;
+    }
+  }
+  for (unsigned e = np; e < 20; e++)
+  {
+    const UINT32 er = 0x1A0000 + e * 0x4000;
+    if (!(*(const UINT32 *) &ram[er] & 1)) { lastAtk[e] = 0; continue; }
+    const UINT32 k1 = *(const UINT32 *) &ram[er + 0x44];
+    if ((k1 & 0x00800000u) || SpkEnemyAtkSoon(ram, er)) lastAtk[e] = g_ppcTraceFrame;
+    if (!lastAtk[e] || g_ppcTraceFrame - lastAtk[e] > 60u) continue;
+    any = true;
+    const UINT32 tr = *(const UINT32 *) &ram[er + 0x32E4] & 0x7FFFFF;
+    fprintf(f, "A %u %u n%u c%u a%u ai%02X:%02X ", g_ppcTraceFrame, e, (unsigned) *(const UINT16 *) &ram[(er + 0x15C) ^ 2], (unsigned) ram[(er + 0x73) ^ 3],
+            (unsigned) ram[0x10402D ^ 3], (unsigned) *(const UINT16 *) &ram[(er + 0x22C2) ^ 2] & 0xFF, (unsigned) ram[(er + 0x227A) ^ 3]);
+    for (unsigned k = 0; k < 16; k++) { const UINT8 v = ram[(er + 0x227C + k) ^ 3]; if (v == 0xFF) break; fprintf(f, "%02X", (unsigned) v); }
+    fprintf(f, " m%d k%08X h%08X o%u t%d w%u s%u v%d %.3f %.3f %.3f y%d hp%d\n", (int) (short) *(const UINT16 *) &ram[(er + 0x3C) ^ 2], k1, *(const UINT32 *) &ram[er + 0x48],
+            (unsigned) ram[(er + 0x72) ^ 3], (int) ram[(er + 0x1E21) ^ 3], (unsigned) ram[(er + 0x1E22) ^ 3], (unsigned) *(const UINT16 *) &ram[(er + 0x32DC) ^ 2],
+            (tr >= 0x1A0000 && tr < 0x1F0000) ? (int) ((tr - 0x1A0000) / 0x4000) : -1,
+            *(const float *) &ram[er + 0x380], *(const float *) &ram[er + 0x384], *(const float *) &ram[er + 0x388],
+            (int) (short) *(const UINT16 *) &ram[(er + 0x2A) ^ 2], (int) (short) *(const UINT16 *) &ram[(er + 0x3F02) ^ 2]);
+  }
+  for (unsigned p = 0; p < np && any; p++)
+  {
+    const UINT32 pr = 0x1A0000 + p * 0x4000;
+    if (!(*(const UINT32 *) &ram[pr] & 1)) continue;
+    const int hp = (short) *(const UINT16 *) &ram[(pr + 0x3F02) ^ 2];
+    fprintf(f, "P %u %u %.3f %.3f %.3f y%d hp%d d%d m%d k%08X h%08X i%u o%u by%u ser%u", g_ppcTraceFrame, p, *(const float *) &ram[pr + 0x380], *(const float *) &ram[pr + 0x384],
+            *(const float *) &ram[pr + 0x388], (int) (short) *(const UINT16 *) &ram[(pr + 0x2A) ^ 2], hp, g_atkHp[p] - hp, (int) (short) *(const UINT16 *) &ram[(pr + 0x3C) ^ 2],
+            *(const UINT32 *) &ram[pr + 0x44], *(const UINT32 *) &ram[pr + 0x48], (unsigned) *(const UINT16 *) &ram[(pr + 0x3F22) ^ 2], (unsigned) ram[(pr + 0x72) ^ 3],
+            (unsigned) ram[(pr + 0x1BD0) ^ 3], (unsigned) *(const UINT16 *) &ram[(pr + 0x1BD2) ^ 2]);
+    fprintf(f, " ch%u s%u a%02X", (unsigned) ram[(pr + 0x3F00) ^ 3], (unsigned) *(const UINT16 *) &ram[(pr + 0x32DC) ^ 2], (unsigned) (*(const UINT32 *) &ram[pr + 0x38] >> 24));
+    for (unsigned e = np; e < 20; e++)      // the game's own angle from the player to each enemy object, for the facing
+    {
+      const UINT32 er = 0x1A0000 + e * 0x4000; const unsigned eo = ram[(er + 0x72) ^ 3], po = ram[(pr + 0x72) ^ 3];
+      if (!lastAtk[e] || g_ppcTraceFrame - lastAtk[e] > 60u || eo >= 20 || po >= 20) continue;
+      fprintf(f, " e%u:%d", e, (int) (short) (UINT16) (*(const UINT16 *) &ram[(er + 0x2A) ^ 2] - *(const UINT16 *) &ram[(er + 0x3260 + 2 * po) ^ 2]));
+    }
+    fprintf(f, "\n");
+  }
+}
 static bool g_downLogOn = false;
 static void DownLogUpdate(const UINT8 *ram)
 {
@@ -10865,9 +13054,11 @@ void CModel3::SyncGPUs(void)
   }
   if (g_satView.on) SatelliteCamUpdate(ram);
   if (g_satView.on) SatelliteHudUpdate(ram, crom);
+  if (g_spikeofe8task) SpikeoutNameTagsUpdate(ram);   // 12/05 (owner): name tags (Main.cpp draws them)
   if (g_enemyHudOn) EnemyHudUpdate(ram, crom);
   if (g_downLogOn) DownLogUpdate(ram);
   if (g_dmgLogOn) DamageLogUpdate(ram);
+  if (g_atkLog) AtkLogUpdate(ram);
   if (g_holdLogOn) HoldLogUpdate(ram);
 
   timings.syncSize = GPU.SyncSnapshots() + TileGen.SyncSnapshots();
@@ -10916,23 +13107,45 @@ void CModel3::RenderFrame(void)
     TileGen.BeginFrame();
     GPU.BeginFrame();
     TileGen.PreRenderFrame();
-    if (m_game.name == "spikeofe")   // 12/01 (owner): stage N's background -> Config\sky_stageN.png, scrolled by the camera
+    if (m_game.name == "spikeofe")   // 12/03 (owner): the stretched background scrolls with the 3D (Render2D::RenderFrameBottom)
     {
+      // The game (0x50834) scrolls the sky by the camera's 16-bit yaw (camera +0x2A, 496 pixels per 13098 = 72 degrees), one
+      // frame late - the same value here. Its changes are added up, so that nothing jumps where the yaw goes over 0.
+      // Up / down: camera +0x28, 384 lines per 10689 (looking up = the sky lower), one frame late too. What changed since: the lag.
+      static float loops = 0.0f, prevLoops = 0.0f; static UINT16 lastYaw = 0, lastPitch = 0; float lagLines = 0.0f;
+      float satLoops = 0.0f;   // 12/05: the satellite camera's turn past the game's (loops)
       const UINT32 cam = *(const UINT32 *) &ram[0x104150] & 0x7FFFFF;
-      float yaw = 0.0f, pitch = -15.7f;
+      loops = prevLoops;
       if (cam >= 0x100000 && cam < 0x800000 - 0x410)
       {
-        const float dx = *(const float *) &ram[cam + 0x404] - *(const float *) &ram[cam + 0x10];
-        const float dz = *(const float *) &ram[cam + 0x40C] - *(const float *) &ram[cam + 0x18];
-        const float dy = *(const float *) &ram[cam + 0x408] - *(const float *) &ram[cam + 0x14];
-        if (dx != 0.0f || dz != 0.0f)
+        const UINT16 yw = *(const UINT16 *) &ram[(cam + 0x2A) ^ 2];
+        prevLoops += (float) (INT16) (yw - lastYaw) / 13098.0f; lastYaw = yw;
+        const UINT16 pt = *(const UINT16 *) &ram[(cam + 0x28) ^ 2];
+        lagLines = (float) (INT16) (pt - lastPitch) * (384.0f / 10689.0f); lastPitch = pt;
+        // 12/05 (owner): the satellite draws the 3D with its own camera - the sky moves up / down by the difference between
+        // its camera's pitch and the game's (the game scrolled the sky by its own; 10689 per 384 lines, 65536 a turn)
+        auto pitchOf = [](const float *e, const float *t) {
+          const float dx = t[0] - e[0], dy = t[1] - e[1], dz = t[2] - e[2];
+          return std::atan2(dy, std::sqrt(dx * dx + dz * dz));
+        };
+        float ge[3], gt[3];
+        for (int k = 0; k < 3; k++) { ge[k] = *(const float *) &ram[cam + 0x10 + 4 * k]; gt[k] = *(const float *) &ram[cam + 0x404 + 4 * k]; }
+        if (g_satView.on && g_satView.inGame && g_satView.cam && g_satView.camValid)
         {
-          yaw = atan2f(dx, dz) * 57.29578f;
-          pitch = atan2f(dy, sqrtf(dx * dx + dz * dz)) * 57.29578f;
+          const float d = pitchOf(g_satView.camEye, g_satView.camTgt) - pitchOf(ge, gt);   // + = the satellite looks higher
+          lagLines += d * (65536.0f / 6.2831853f) * (384.0f / 10689.0f);
+          // 12/05 (owner: the satellite's sky went across at the 4:3 speed): across too - the turn of its camera past the
+          // game's (the game's +0x2A = pi + atan2(dx, dz), x 65536 / 2 pi, same sign: checked 12/05), 13098 per loop
+          auto yawOf = [](const float *e, const float *t) { return std::atan2(t[0] - e[0], t[2] - e[2]); };
+          float dy = yawOf(g_satView.camEye, g_satView.camTgt) - yawOf(ge, gt);
+          while (dy > 3.14159265f) dy -= 6.2831853f;
+          while (dy < -3.14159265f) dy += 6.2831853f;
+          satLoops = dy * (65536.0f / 6.2831853f) / 13098.0f;   // (the game's +0x28 = this pitch x 65536 / 2 pi, same sign: checked 12/05)
         }
       }
-      // only in a game (own link state 4), not on the title / demo / character select
-      TileGen.SetSky([&]() { const int ar = ram[0x10402D ^ 3]; return ram[0x140104 ^ 3] == 4 && ar != 22 && ar != 55 && ar != 57 && ar != 59 && ar != 90 && ar != 91 && ar != 93 && ar != 95; }() ? (int) ram[0x10402C ^ 3] : -1, yaw, pitch);   // 12/01 (owner): not on the map explanations - the areas whose init script shows the map (0x26 / 0x2E or 0x4B / 0x1A / 0x47 / 0x06 2000020000, read from the area table 0xA1D24): 22 55 57 59 90 91 93 95 - the stage is not loaded yet
+      // in a game, not on the map explanations (their picture is in these layers too and would be cut)
+      const int ar = ram[0x10402D ^ 3];
+      TileGen.SetSkyScroll(ram[0x104008 ^ 3] == 7 && ar != 22 && ar != 55 && ar != 57 && ar != 59 && ar != 90 && ar != 91 && ar != 93 && ar != 95, loops, prevLoops - loops + satLoops, lagLines);
     }
     TileGen.RenderFrameBottom();
     GPU.RenderFrame();
@@ -11736,6 +13949,13 @@ Result CModel3::LoadGame(const Game &game, const ROMSet &rom_set)
   if (g_spikeoutSpikeJr) InfoLog("SpikeJr: players who pick Spike play character %u (4 = Spike Jr).", (unsigned) g_spikeoutJrChar);
   if (g_spikeoutTimerStop) InfoLog("TimerStop: countdown timers held at 33 with 1-4 players too (5+ always).");
   g_spikeoutAI = (game.name == "spikeofe" && m_config["AIPlayer"].ValueAsDefault<bool>(false));
+  g_nameTagHeight = m_config["NameTagHeight"].ValueAsDefault<float>(0.6f);   // 12/05
+  {   // 12/05: how long a satellite target picked with the cursor keys (not locked) is kept = SatelliteInterval (as SimNetBoard)
+    const int sec = m_config["SatelliteInterval"].ValueAsDefault<int>(10);
+    s_satPickFrames = sec <= 0 ? 0 : (sec < 2 ? 2 : sec) * 60;
+  }
+  g_nameTagDelay = std::min(3, std::max(0, m_config["NameTagDelay"].ValueAsDefault<int>(0)));
+  g_nameTagSmooth = std::max(0.0f, m_config["NameTagSmooth"].ValueAsDefault<float>(0.0f));
   g_spikeoutInputLog = (game.name == "spikeofe" && !g_spikeoutAI && m_config["InputLog"].ValueAsDefault<bool>(false));
   {
     std::string ch = m_config["AIChar"].ValueAsDefault<std::string>("");
@@ -11772,6 +13992,7 @@ Result CModel3::LoadGame(const Game &game, const ROMSet &rom_set)
   g_spikeoutSenchoOnly = (game.name == "spikeofe" && m_config["SenchoOnly"].ValueAsDefault<bool>(false));   // 11/30
   g_downLogOn = (game.name == "spikeofe" && m_config["DownLog"].ValueAsDefault<bool>(false));
   g_dmgLogOn = (game.name == "spikeofe" && m_config["DamageLog"].ValueAsDefault<bool>(false));
+  g_atkLog = game.name == "spikeofe" ? m_config["AtkLog"].ValueAsDefault<int>(0) : 0;
   g_holdLogOn = (game.name == "spikeofe" && m_config["HoldLog"].ValueAsDefault<bool>(false));   // 11/27: holdlog.txt   // 11/26: downlog.txt
   g_enemyHudOn = (game.name == "spikeofe" && m_config["EnemyHud"].ValueAsDefault<bool>(false));   // 11/25: the enemy list on screen
   g_spikeoutBotCanOpenGate = m_config["BotCanOpenGate"].ValueAsDefault<bool>(true);
@@ -11981,6 +14202,34 @@ Result CModel3::LoadGame(const Game &game, const ROMSet &rom_set)
         }
         if (applyPatches("SpikeoutHudColors", hp.data(), hp.size()))
           InfoLog("HudColors: ally names of slots 4-7 in new colours (ids 0xF6-0xF9, image %u bytes).", size);
+        // CreditLine (12/05, owner): a new block in the staff roll, "8 PLAYERS & BOT / PROGRAMMER / BackPonBeauty", between
+        // DIRECTOR & PRODUCER (count 0x1284) and "Thank you for playing" (0x138C). The roll (0xA0C0) is a list of "when the
+        // count 0x187F2C is N, draw rows y.. of picture P at the row r18 below the screen"; nothing else is moved. Picture id
+        // 0xFA in the copied tables (layout behind the copy of the table, data behind the name images). It is drawn 64
+        // frames early, 8 rows further down (rows 16-22, still off the screen), so that it is loaded when it comes in.
+        const UINT32 CR_ID = NIDS + 4, CR_INFO = 0xFFD50404u, CR_DATA = 0x3E3000, CR_CAVE = 0x392C;
+        const UINT32 nInfo = sizeof(s_creditInfo) / 4, nData = sizeof(s_creditData) / 4;
+        bool crOk = (CW(0x600000 + sites[0]) & 0xFFFFu) == 0xFFD5u;                     // the table copies are in use
+        crOk = crOk && CW(DESC_NEW - FIX + 4 * CR_ID) == 0xFFFFFFFFu && CW(BANK13 + PAT_NEW + 4 * CR_ID) == 0xFFFFFFFFu;
+        for (UINT32 i = 0; i < nInfo && crOk; i++) crOk = CW(CR_INFO - FIX + 4 * i) == 0xFFFFFFFFu;
+        for (UINT32 i = 0; i < nData && crOk; i++) crOk = CW(BANK13 + CR_DATA + 4 * i) == 0xFFFFFFFFu;
+        const Spikeout8LinkPatch cr[] = {
+          { 0x0B39C, 0x48000030, 0x48000000u | ((CR_CAVE - 0x0B39C) & 0x03FFFFFCu) },   // b 0xB3CC (nothing to draw) -> b cave
+          { CR_CAVE + 0x00, 0, 0x2C1012BC },                                            // cmpwi r16,0x12BC   the count
+          { CR_CAVE + 0x04, 0, 0x40820000u | (0x0B3CC - (CR_CAVE + 0x04)) },            // bne   0xB3CC
+          { CR_CAVE + 0x08, 0, 0x3A520008 },                                            // addi  r18,r18,8    the row
+          { CR_CAVE + 0x0C, 0, 0x3A800000u | CR_ID },                                   // li    r20,0xFA     the picture
+          { CR_CAVE + 0x10, 0, 0x3A601A07 },                                            // li    r19,0x1A07   from row 0, 26 x 7 tiles
+          { CR_CAVE + 0x14, 0, 0x48000000u | (0x0B3A0 - (CR_CAVE + 0x14)) },            // b     0xB3A0       draw
+        };
+        if (!crOk) ErrorLog("CreditLine: unexpected CROM contents, not used.");
+        else if (applyPatches("SpikeoutCreditLine", cr, sizeof(cr) / sizeof(cr[0])))
+        {
+          for (UINT32 i = 0; i < nInfo; i++) CW(CR_INFO - FIX + 4 * i) = s_creditInfo[i];
+          for (UINT32 i = 0; i < nData; i++) CW(BANK13 + CR_DATA + 4 * i) = s_creditData[i];
+          CW(DESC_NEW - FIX + 4 * CR_ID) = CR_INFO;
+          CW(BANK13 + PAT_NEW + 4 * CR_ID) = 0xFF000000u | CR_DATA;
+        }
       }
     }
     // SameStart (default on): every character starts the prologue in the same room. The prologue intro

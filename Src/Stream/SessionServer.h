@@ -33,6 +33,8 @@
 
 // Set once a client has ever connected to this slot; the AIPlayer bot then stops for good (SV-11).
 extern std::atomic<bool> g_streamHumanJoined;
+// 12/05 (owner): when the player left (steady clock, ms; 0 = still here). A bot slot (AIPlayer = 1) plays again 3 s later.
+extern std::atomic<uint64_t> g_streamHumanLeftMs;
 
 class SessionServer
 {
@@ -57,6 +59,7 @@ public:
   // 11/23 netlink: this slot sends link data (Network/Netlink.h), not video: only netlink clients (Hello.codecs = 0).
   // Set before Start().
   void SetNetlink(bool on) { m_netlink = on; }
+  void SetWatch(bool on) { m_watch = on; }   // 12/05: the room takes spectators (told to the lobby's probes)
   // 11/24 (owner) REMOTE slot: takes either kind of client; the HELLO says which (codecs = 0: netlink, else video).
   // Set before Start(). ClientIsNetlink() = the connected client is a netlink one.
   void SetAuto(bool on) { m_auto = on; }
@@ -94,6 +97,7 @@ private:
 
   int m_slot = 0;
   bool m_netlink = false;
+  bool m_watch = false;
   bool m_auto = false;                       // 11/24
   std::atomic<bool> m_clientNetlink{false};  // 11/24
   int m_width = 0, m_height = 0;

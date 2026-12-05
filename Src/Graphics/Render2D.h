@@ -89,7 +89,7 @@ public:
 	 */
 	void RenderSatelliteOverlay(const uint32_t *vramP, const uint32_t *pal, bool inGame, const std::string &title, const std::string &ticker, const struct SatHud *hud = nullptr);
 	void RenderEnemyOverlay(const uint32_t *vramP, const uint32_t *pal, const struct EnemyHud *hud, int x0);   // 11/25 ini EnemyHud
-	void SetSky(int stage, float u0, float pitchDeg, float offR, float offG, float offB);   // 12/01 (owner): stage N's background = Config\sky_stageN.png
+	void SetSkyScroll(bool on, float loops, float lagLoops, float lagLines) { m_skyScrollOn = on; m_skyScrollU = loops; m_skyLagU = lagLoops; m_skyLagV = lagLines; }   // 12/03 (owner): the stretched background moves with the 3D
 	bool TitleAvailable(int idx);                                // 12/01 (owner): picture idx (0 title_white.png, 1 title_yellow.png, 2 CharSel.png) found (loaded on the first ask)
 	void SetTitle(int idx) { m_titleIdx = idx; }                 // -1 = none
 	void SetCharSel(bool on) { m_charSelOn = on; }
@@ -230,16 +230,10 @@ private:
 	std::vector<uint32_t> m_satBuf;
 	unsigned m_satFrame = 0;
 	GLuint m_enemyTex = 0;                   // 11/25: the enemy list layer (RenderEnemyOverlay)
-	// 12/01 (owner): stage sky pictures (sky_stageN.png)
-	bool   DrawSky(void);
-	bool   m_skyOn = false;
-	float  m_skyU0 = 0.0f, m_skyPitch = 0.0f, m_skyOff[3] = { 0.0f, 0.0f, 0.0f };
-	int    m_skyStage = -1;
-	bool   m_skyTried[32] = {};
-	GLuint m_skyTex[32] = {};
-	int    m_skyW[32] = {}, m_skyH[32] = {};
-	bool   m_skyShaderOk = false;
-	GLSLShader m_skyShader;
+	// 12/03 (owner): WideBackground - the scroll of the stretched background
+	bool   m_skyScrollOn = false, m_scrollTried = false, m_scrollOk = false;
+	float  m_skyScrollU = 0.0f, m_skyLagU = 0.0f, m_skyLagV = 0.0f;
+	GLSLShader m_scrollShader;
 	// 12/01 (owner): the TEAM SPIKEOUT PRESENTS picture (title_white.png)
 	bool   DrawTitle(int idx);
 	int    m_titleIdx = -1;

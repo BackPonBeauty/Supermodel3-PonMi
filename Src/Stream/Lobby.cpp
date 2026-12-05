@@ -102,12 +102,14 @@ namespace Lobby
   // its first slot, at the address CONNECT would use; the PONG echoes our time. Up to 1 s; no answer = -1 (an older host,
   // or blocked). Keyed by the host's Firebase key. Guarded by s_listLock.
   static std::map<std::string, int> s_pingMs;
+  static std::map<std::string, bool> s_watchOk;   // 12/05: the host's answer said it takes spectators
   static void MeasurePings(const std::vector<LobbyHostCpp> &hosts)
   {
     using namespace StreamProto;
     static bool wsa = false;
     if (!wsa) { WSADATA wd; wsa = WSAStartup(MAKEWORD(2, 2), &wd) == 0; }
     std::map<std::string, int> result;
+    std::map<std::string, bool> watch;
     SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (s == INVALID_SOCKET)
       return;
@@ -149,6 +151,12 @@ namespace Lobby
         {
           const uint64_t rtt = nowUs() - p.clientTime;
           result[t.key] = (int) std::min<uint64_t>(rtt / 1000, 9999);
+          if (n >= (int) sizeof(ProbePong))
+          {
+            ProbePong pp;
+            memcpy(&pp, buf, sizeof(pp));
+            watch[t.key] = pp.watch == 1;
+          }
           got++;
           break;
         }
@@ -156,6 +164,7 @@ namespace Lobby
     closesocket(s);
     std::lock_guard<std::mutex> lock(s_listLock);
     s_pingMs = result;
+    s_watchOk = watch;
   }
 
   // Background: sign in once, then read /hosts every 10 s (or on REFRESH) while the lobby is open.
@@ -498,10 +507,12 @@ namespace Lobby
       std::vector<LobbyHostCpp> hosts;
       std::string status;
       std::map<std::string, int> pings;
+      std::map<std::string, bool> watchOk;
       {
         std::lock_guard<std::mutex> lock(s_listLock);
         hosts = s_hosts;
         pings = s_pingMs;
+        watchOk = s_watchOk;
         status = s_listStatus;
       }
       ImGui::SameLine(labelW);
@@ -514,17 +525,19 @@ namespace Lobby
       // 11/24: the list fills the window down to the footer (EXIT and the key line sit at the bottom)
       float listH = std::max(120.0f * scale, ImGui::GetContentRegionAvail().y - (46.0f + 34.0f) * scale - 8.0f * sc);
       ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(8.0f * scale, 6.0f * scale));
-      if (ImGui::BeginTable("##hosts", 3, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_ScrollY,
+      if (ImGui::BeginTable("##hosts", 4, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_ScrollY,
                             ImVec2(0, listH)))
       {
         ImGui::TableSetupScrollFreeze(0, 1);
         ImGui::TableSetupColumn("SERVER", ImGuiTableColumnFlags_WidthStretch, 1.0f);
         ImGui::TableSetupColumn("GAME", ImGuiTableColumnFlags_WidthFixed, 120.0f * scale);
         ImGui::TableSetupColumn("SLOTS", ImGuiTableColumnFlags_WidthFixed, 8 * (slotW + slotGap) + 8.0f);
+        const float watchW = PonUI::Measure("WATCH", sc).x + 20.0f * scale;   // 12/05 (owner)
+        ImGui::TableSetupColumn("WATCH", ImGuiTableColumnFlags_WidthFixed, watchW);
         // the header row in the game font
         ImGui::TableNextRow(ImGuiTableRowFlags_Headers);
-        const char *heads[] = { "SERVER", "GAME", "SLOTS (CLICK A FREE ONE)" };
-        for (int c = 0; c < 3; c++)
+        const char *heads[] = { "SERVER", "GAME", "SLOTS (CLICK A FREE ONE)", "" };
+        for (int c = 0; c < 4; c++)
         {
           ImGui::TableSetColumnIndex(c);
           PonUI::Label(heads[c], ImGui::GetContentRegionAvail().x, PonUI::cDim);
@@ -659,6 +672,36 @@ namespace Lobby
                 ImGui::SetTooltip("Slot %d: in use%s%s", s, sl.player.empty() ? "" : " by ", sl.player.c_str());
             }
             ImGui::PopID();
+          }
+          // 12/05 (owner): WATCH - a spectator, the satellite's picture from your own ROM; takes no slot
+          ImGui::TableSetColumnIndex(3);
+          {
+            auto w = watchOk.find(h.key);
+            if (w != watchOk.end() && w->second)
+            {
+              ImGui::SetCursorPosY(ImGui::GetCursorPosY() + padY);
+              ImGui::PushID((int) (i * 16 + 9));
+              if (PonUI::Button("WATCH", ImVec2(watchW, ImGui::GetFrameHeight()), PonUI::Kind::Primary, !updateRequired) && !updateRequired)
+              {
+                if (!HaveRom())
+                  s_message = "WATCHING NEEDS THE ROM: " + (s_romFile.empty() ? std::string("Roms\\spikeofe.zip") : s_romFile) + " WAS NOT FOUND.";
+                else
+                {
+                  StreamConnectRequest req;
+                  req.host = ChooseAddress(h);
+                  req.name = RequestName();
+                  req.serverName = shownName;
+                  req.netlink = true;
+                  req.watch = true;
+                  s_request = req;
+                  s_request.requested = true;
+                  result = Action::Connect;
+                }
+              }
+              if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Watch this host's games (from your own ROM, no slot is taken)");
+              ImGui::PopID();
+            }
           }
         }
         ImGui::EndTable();

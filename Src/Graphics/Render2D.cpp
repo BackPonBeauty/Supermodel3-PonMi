@@ -374,9 +374,6 @@ void CRender2D::PreRenderFrame(void)
 	glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
 }
 
-// 11/30 (owner): the stage 7 sky. The picture is one seamless loop = 72 degrees of camera yaw (the game's 496-pixel
-// sky loop); its height is the screen height. Drawn over the whole 3D area (the window in WideScreen, else the 4:3
-// area), scrolled by the yaw (m_skyU0, in loops), with the layer pair's colour offset (fades). Display only.
 // 12/01 (owner): the title pictures, with the game's colour offset of layers 2 / 3 added (its fades: white from red, to black).
 static const char s_titleFragmentShader[] = R"glsl(
 	#version 410 core
@@ -473,153 +470,68 @@ static const char s_gateFragmentShader[] = R"glsl(
 	}
 	)glsl";
 
-static const char s_skyFragmentShader[] = R"glsl(
+// 12/03 (owner): WideBackground stretches the 4:3 background to the window, so it scrolled faster than the 3D (1.377 times at
+// 16:9). The layer is moved back by the part that is too much: a turn then moves it 2D width / window width (72.6% at 16:9,
+// 100% in a 4:3 window) = with the 3D. The sky is a loop of 496 pixels, so it wraps.
+// 12/03 (owner: no lag behind the camera): the game draws the sky with the previous frame's camera; the turn since then (lagLoops,
+// lagLines) is added here, so that it is drawn with the same camera as the 3D.
+static const char s_scrollFragmentShader[] = R"glsl(
 	#version 410 core
 	uniform sampler2D tex1;
-	uniform float u0;
-	uniform float span;
-	uniform float dv;
-	uniform float vs;
-	uniform vec3 off;
+	uniform float ua;
+	uniform float va;
 	in vec2 fsTexCoord;
 	out vec4 fragColor;
 	void main()
 	{
-		vec4 c = texture(tex1, vec2(u0 + fsTexCoord.x * span, (1.0 - fsTexCoord.y) * vs - dv));   // the PNG's first row at the top
-		fragColor = vec4(clamp(c.rgb + off, 0.0, 1.0), 1.0);
+		fragColor = texture(tex1, vec2(fract(ua + fsTexCoord.x), clamp(fsTexCoord.y + va, 0.0, 1.0)));
 	}
 	)glsl";
-
-void CRender2D::SetSky(int stage, float u0, float pitchDeg, float offR, float offG, float offB)
-{
-	m_skyPitch = pitchDeg;
-	m_skyStage = (stage >= 0 && stage < 32) ? stage : -1;
-	m_skyOn = m_skyStage >= 0 && m_config["SkyStage7"].ValueAsDefault<bool>(true);   // (ini SkyStage7 = 0: no pictures at all)
-	m_skyU0 = u0;
-	m_skyOff[0] = offR; m_skyOff[1] = offG; m_skyOff[2] = offB;
-}
-
-bool CRender2D::DrawSky(void)
-{
-	const int st = m_skyStage;
-	if (st < 0)
-		return false;
-	if (!m_skyTried[st])
-	{
-		m_skyTried[st] = true;
-		static const char *kPaths[] = { "Config/sky_stage%d.png", "../Config/sky_stage%d.png", "../sky_stage%d.png", "sky_stage%d.png", "" };
-		for (const char *pathFmt : kPaths)
-		{
-			char path[64];
-			int w = 0, h = 0, n = 0;
-			unsigned char *px = nullptr;
-			if (*pathFmt)
-			{
-				snprintf(path, sizeof(path), pathFmt, st);
-				px = stbi_load(path, &w, &h, &n, 4);
-			}
-			else   // 12/01 (owner): the built-in picture (no file)
-			{
-				const unsigned char *emb = nullptr; int len = 0;
-				switch (st)
-				{
-				case 3: emb = kPicSky3; len = sizeof(kPicSky3); break;
-				case 4: emb = kPicSky4; len = sizeof(kPicSky4); break;
-				case 5: emb = kPicSky5; len = sizeof(kPicSky5); break;
-				case 6: emb = kPicSky6; len = sizeof(kPicSky6); break;
-				case 7: emb = kPicSky7; len = sizeof(kPicSky7); break;
-				default: break;
-				}
-				snprintf(path, sizeof(path), "the built-in sky_stage%d.png", st);
-				if (emb)
-					px = stbi_load_from_memory(emb, len, &w, &h, &n, 4);
-			}
-			if (!px)
-				continue;
-			glGenTextures(1, &m_skyTex[st]);
-			glBindTexture(GL_TEXTURE_2D, m_skyTex[st]);
-			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
-			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
-			glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
-			glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
-			glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
-			glGenerateMipmap(GL_TEXTURE_2D);
-			glBindTexture(GL_TEXTURE_2D, 0);
-			stbi_image_free(px);
-			m_skyW[st] = w; m_skyH[st] = h;
-			if (!m_skyShaderOk)
-			{
-				m_skyShaderOk = true;
-				m_skyShader.LoadShaders(s_vertexShader, s_skyFragmentShader);
-				m_skyShader.GetUniformLocationMap("tex1");
-				m_skyShader.GetUniformLocationMap("u0");
-				m_skyShader.GetUniformLocationMap("span");
-				m_skyShader.GetUniformLocationMap("dv");
-				m_skyShader.GetUniformLocationMap("vs");
-				m_skyShader.GetUniformLocationMap("off");
-			}
-			InfoLog("Sky: stage %d - %s loaded (%dx%d).", st, path, w, h);
-			break;
-		}
-		if (!m_skyTex[st])
-			InfoLog("Sky: stage %d - no sky_stage%d.png (Config, ../Config, .. or here) - the game's own background.", st, st);
-	}
-	if (!m_skyTex[st])
-		return false;
-
-	// the 3D area: the whole window in WideScreen, else the centred 4:3 area of the 2D layers
-	unsigned vx = 0, vy = 0, vw = m_totalXPixels, vh = m_totalYPixels;
-	if (!m_config["WideScreen"].ValueAsDefault<bool>(false))
-	{
-		vx = m_xOffset; vy = m_yOffset; vw = m_xPixels; vh = m_yPixels;
-	}
-	if (!vw || !vh)
-		return false;
-	// 11/30 (owner): the picture's width decides its angle. Its height = 384 game lines; the game's sky moves 496 game
-	// pixels per 72 degrees. 1395 x 1080 = 72 degrees (5 times round), 6975 x 1080 = 360 degrees (once round).
-	// 11/30 (owner): a picture 392 rows high is at the game's own size (the 2D layer: 392 rows, 384 on screen) -
-	// 1 pixel = 1 game pixel, e.g. 697 x 392 = 16:9; any other height = the screen height (6975 x 1080 = 360 degrees).
-	const float pxScale = (m_skyH[st] == 392) ? 1.0f : 384.0f / (float)m_skyH[st];   // game pixels per picture pixel
-	const float imgW = (float)m_skyW[st] * pxScale;   // the picture's width in game pixels
-	const float imgH = (float)m_skyH[st] * pxScale;   // its height in game pixels
-	const float span = (float)vw / (float)vh * 384.0f / imgW;     // pictures across the view
-	const float u0 = m_skyU0 * 496.0f / imgW;                     // m_skyU0 is in 496-pixel loops
-
-	if (m_aaTarget)
-		glBindFramebuffer(GL_FRAMEBUFFER, m_aaTarget);
-	glViewport(vx, vy, vw, vh);
-	m_skyShader.EnableShader();
-	glUniform1i(m_skyShader.uniformLocMap["tex1"], 0);
-	glUniform1f(m_skyShader.uniformLocMap["u0"], u0 - floorf(u0));
-	glUniform1f(m_skyShader.uniformLocMap["span"], span);
-	// 11/30 (owner): up / down with the camera pitch. The game's sky moves 6.89 game lines per degree (the same as
-	// sideways) and sits as the picture is drawn at its usual pitch of -15.7 degrees; looking up moves it up (owner).
-	glUniform1f(m_skyShader.uniformLocMap["vs"], 384.0f / imgH);   // the screen shows 384 game lines of it
-	glUniform1f(m_skyShader.uniformLocMap["dv"], -(m_skyPitch + 15.7f) * (496.0f / 72.0f) / imgH);   // 11/30 (owner): the other way round
-	glUniform3f(m_skyShader.uniformLocMap["off"], m_skyOff[0], m_skyOff[1], m_skyOff[2]);
-	glDisable(GL_BLEND);
-	glBindVertexArray(m_vao);
-	glActiveTexture(GL_TEXTURE0);
-	glBindTexture(GL_TEXTURE_2D, m_skyTex[st]);
-	glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-	glBindVertexArray(0);
-	m_skyShader.DisableShader();
-	if (m_aaTarget)
-		glBindFramebuffer(GL_FRAMEBUFFER, 0);
-	return true;
-}
 
 void CRender2D::RenderFrameBottom(void)
 {
 	Setup2D(true);
-	if (m_skyOn && DrawSky())   // 12/01 (owner): stage N's background = Config\sky_stageN.png (in a game)
-		return;
 	if (m_charSelOn && DrawTitle(2))   // 12/01 (owner): the character select screen = Config\CharSel.png (all of it, owner)
 	{
 		DrawCharSelText();   // 12/01 (owner): with the game's texts on it
 		return;
+	}
+	if (m_skyScrollOn)
+	{
+		if (!m_scrollTried)
+		{
+			m_scrollTried = true;
+			m_scrollOk = m_scrollShader.LoadShaders(s_vertexShader, s_scrollFragmentShader);
+			if (m_scrollOk)
+			{
+				m_scrollShader.GetUniformLocationMap("tex1");
+				m_scrollShader.GetUniformLocationMap("ua");
+				m_scrollShader.GetUniformLocationMap("va");
+			}
+		}
+		if (m_scrollOk)
+		{
+			if (m_aaTarget)
+				glBindFramebuffer(GL_FRAMEBUFFER, m_aaTarget);
+			m_scrollShader.EnableShader();
+			glUniform1i(m_scrollShader.uniformLocMap["tex1"], 0);
+			const bool wide = m_totalXPixels > m_xPixels && m_config["WideBackground"].ValueAs<bool>();
+			const float r = wide ? (float)m_xPixels / (float)m_totalXPixels : 1.0f;             // how fast it has to move in the layer
+			const float u = m_skyScrollU * (1.0f - r) - m_skyLagU * r;
+			glUniform1f(m_scrollShader.uniformLocMap["ua"], u - std::floor(u));
+			glUniform1f(m_scrollShader.uniformLocMap["va"], -m_skyLagV / 384.0f);               // + lines = the picture lower
+			glEnable(GL_BLEND);
+			glBindVertexArray(m_vao);
+			glActiveTexture(GL_TEXTURE0);
+			glBindTexture(GL_TEXTURE_2D, m_textureIDs[0]);
+			glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+			glBindVertexArray(0);
+			glDisable(GL_BLEND);
+			m_scrollShader.DisableShader();
+			if (m_aaTarget)
+				glBindFramebuffer(GL_FRAMEBUFFER, 0);
+			return;
+		}
 	}
 	DrawSurface(m_textureIDs[0]);
 }
@@ -1382,9 +1294,4 @@ CRender2D::~CRender2D(void)
 		glDeleteTextures(1, &m_enemyTex);
 		m_enemyTex = 0;
 	}
-	for (auto &t : m_skyTex)
-		if (t) {
-			glDeleteTextures(1, &t);
-			t = 0;
-		}
 }

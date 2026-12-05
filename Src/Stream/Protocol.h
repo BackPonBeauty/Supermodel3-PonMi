@@ -32,6 +32,9 @@ namespace StreamProto
   constexpr int kBasePort = 55000;
   enum PortOffset { PORT_INPUT = 0, PORT_SESSION = 1, PORT_VIDEO = 2, PORT_AUDIO = 3 };
   inline int SlotBasePort(int slot) { return kBasePort + (slot - 1) * 4; }
+  // 12/05 (owner): spectators (the lobby's WATCH) - TCP, served by the first link node (ini NetlinkWatchPort, the satellite's port)
+  constexpr int kWatchPort = 55034;
+  constexpr int kWatchTicketSlot = 1;   // the slot named in a spectator's entry ticket (its nonce ties it to the connection)
 
   enum Type : uint8_t
   {
@@ -88,7 +91,7 @@ namespace StreamProto
 
   enum CodecBits : uint8_t { CODEC_H264 = 1, CODEC_H265 = 2 };
   enum Login : uint8_t { LOGIN_NONE = 0, LOGIN_DISCORD = 1 };
-  enum MetaBits : uint8_t { META_ALT_D = 1, META_BITRATE_UP = 2, META_BITRATE_DOWN = 4 };
+  enum MetaBits : uint8_t { META_ALT_D = 1, META_BITRATE_UP = 2, META_BITRATE_DOWN = 4, META_NAMES = 8 };   // 12/05: F4 = name tags on / off
 
   constexpr uint32_t kHeartbeatIntervalMs  = 2000;
   constexpr uint32_t kDropTimeoutMs        = 6000;   // requirement SV-08 (Q34)
@@ -143,6 +146,12 @@ namespace StreamProto
   {
     Header   h;
     uint64_t clientTime;
+  };
+
+  struct ProbePong      // the PONG to a lobby probe (PING with key 0); an older host answers with a bare Ping
+  {
+    Ping     p;
+    uint8_t  watch;     // 12/05: 1 = this room takes spectators on kWatchPort
   };
 
   struct Status

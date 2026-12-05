@@ -130,6 +130,8 @@ static int PosterMatch(const uint16_t *tex, unsigned x0, unsigned y0, unsigned w
   return -1;
 }
 void PosterScanAll(uint16_t *tex);
+struct PosterSub { int i; unsigned x, y; };      // 12/02: a swapped texture found inside a bigger upload (offset from its level 0)
+static std::vector<PosterSub> s_posterSubs; static unsigned s_posterSubX = 0, s_posterSubY = 0;
 static void PosterWrite(int i, uint16_t *tex, unsigned x0, unsigned y0, unsigned w, unsigned h)
 {
   const TexSwap &t = s_swaps[i];
@@ -989,9 +991,33 @@ void CReal3D::StoreTexture(unsigned level, unsigned xPos, unsigned yPos, unsigne
     {
       m_posterUpload = PosterMatch(textureRAM, xPos, yPos, width, height);
       if (m_posterUpload >= 0) s_posterPlaces[((yPos / 1024) << 24) | ((yPos % 1024) << 12) | xPos] = m_posterUpload;
+      // 12/02 (owner): the poster can come inside a bigger upload (live play: never a 64x64 one of its own) - look for the
+      // swapped textures at every 32 inside it; their mipmap levels of this upload follow below
+      s_posterSubs.clear(); s_posterSubX = xPos; s_posterSubY = yPos;
+      if (m_posterUpload < 0)
+        for (int i = 0; i < kSwapCount; i++)
+        {
+          const unsigned sz = s_swaps[i].size;
+          if (width < sz || height < sz || (width == sz && height == sz)) continue;
+          for (unsigned y = 0; y + sz <= height; y += 32)
+            for (unsigned x = 0; x + sz <= width; x += 32)
+              if (xPos + x + sz <= 2048 && PosterHash(textureRAM, xPos + x, yPos + y, sz) == s_swaps[i].hash && PosterLoad(i))
+              {
+                s_posterSubs.push_back({ i, x, y });
+                const unsigned ay = yPos + y;
+                s_posterPlaces[((ay / 1024) << 24) | ((ay % 1024) << 12) | (xPos + x)] = i;
+              }
+        }
     }
     if (m_posterUpload >= 0)
       PosterWrite(m_posterUpload, textureRAM, xPos, yPos, width, height);
+    for (const PosterSub &u : s_posterSubs)
+    {
+      const unsigned sz = s_swaps[u.i].size >> level;
+      if (sz == 0) continue;
+      const unsigned sx = xPos + (u.x >> level), sy = yPos + (u.y >> level);
+      if (sx + sz <= 2048 && (u.x >> level) + sz <= width && (u.y >> level) + sz <= height) PosterWrite(u.i, textureRAM, sx, sy, sz, sz);
+    }
   }
 
   // Signal to renderer that textures have changed
@@ -1054,6 +1080,7 @@ void CReal3D::UploadTexture(uint32_t header, const uint16_t *texData)
   bool     writeLowerByte = (header >> 21) & 0x1;
   uint32_t offset         = 0;
 
+  s_posterSubs.clear();   // 12/02: subs found in an earlier upload never carry over
   {   // 11/30: its mipmaps alone
     auto it = s_posterPlaces.find((page << 24) | (y << 12) | x);
     m_posterUpload = (g_posterSwap && type == 0x02 && it != s_posterPlaces.end() && PosterLoad(it->second)) ? it->second : -1;

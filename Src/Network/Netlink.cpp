@@ -51,6 +51,8 @@ namespace
   const char kErrorMagic[4] = { 'N', 'L', 'E', '1' };    // host -> client: refused, and why
   const char kConfigMagic[4] = { 'N', 'L', 'C', '1' };   // host -> client: game settings
   const char kStateMagic[4] = { 'N', 'L', 'S', '2' };    // host -> client: zlib'ed save state (u32 packed, u32 raw)
+  const char kNonceMagic[4] = { 'N', 'L', 'N', '1' };    // 12/05 host -> spectator: a nonce, an entry ticket is wanted
+  const char kTicketMagic[4] = { 'N', 'L', 'T', '1' };   // 12/05 spectator -> host: signature (64 bytes) + ticket payload
   std::string s_hostSettings;
   std::string s_identity;                     // "ver=..\ngame=..\nexe=..\nrom=..\n" (NetlinkSetIdentity)
 
@@ -297,8 +299,17 @@ namespace
     std::atomic<bool> awaitState{ false };      // net board: this channel's save is under way
     std::atomic<bool> stateReady{ false };      // Main.cpp -> thread
     std::vector<char> state;                    // (under mutex)
+    SOCKET sock = INVALID_SOCKET;               // 12/05 (under mutex) a spectator's connection, cut when we stop
   };
-  HostChan s_chan[2];
+  // 12/05 (owner): spectators from the lobby, 4 at once; + 1 channel for the satellite (09) + 1 that is always free to
+  // answer "the seats are taken"
+  const int kMaxSpectators = 4;
+  const int kChans = 1 + kMaxSpectators + 2;
+  HostChan s_chan[kChans];
+  SOCKET s_watchListen = INVALID_SOCKET;        // the channels 1.. take their connections from this one socket
+  std::mutex s_watchLock;                       // s_watchPublicIp
+  std::string s_watchPublicIp;                  // "" = this PC / the home network only
+  std::atomic<int> s_spectators{ 0 };
   std::atomic<bool> s_hostDrop{ false };        // phase 3: the room session of our client ended (Main.cpp) - channel 0
   std::atomic<bool> s_hostRun{ false };
   std::atomic<bool> s_hostBroken{ false };
@@ -337,28 +348,92 @@ namespace
     return std::string();
   }
 
+  SOCKET HostListen(int port, const char *who, int backlog)
+  {
+    SOCKET ls = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    sockaddr_in la = {};
+    la.sin_family = AF_INET;
+    la.sin_port = htons((u_short) port);
+    la.sin_addr.s_addr = htonl(INADDR_ANY);
+    if (ls == INVALID_SOCKET || bind(ls, (sockaddr *) &la, sizeof(la)) != 0 || listen(ls, backlog) != 0)
+    {
+      printf("[Netlink] Host: cannot listen on TCP %d for the %s (%d)\n", port, who, WSAGetLastError());
+      if (ls != INVALID_SOCKET) closesocket(ls);
+      return INVALID_SOCKET;
+    }
+    printf("[Netlink] Host: listening on TCP %d (%s)\n", port, who);
+    return ls;
+  }
+
+  // 12/05: the other side has closed the connection (looked at without waiting)
+  bool PeerGone(SOCKET c)
+  {
+    fd_set rs;
+    FD_ZERO(&rs);
+    FD_SET(c, &rs);
+    timeval tv = { 0, 0 };
+    if (select(0, &rs, nullptr, nullptr, &tv) <= 0)
+      return false;
+    char b;
+    return recv(c, &b, 1, MSG_PEEK) <= 0;
+  }
+
+  // 12/05: a spectator from the internet: our nonce -> its entry ticket (Discord login, Stream/Ticket.h). "" = fine, else why not
+  std::string CheckSpectatorTicket(SOCKET c, std::string &name)
+  {
+    std::string myIp;
+    {
+      std::lock_guard<std::mutex> lk(s_watchLock);
+      myIp = s_watchPublicIp;
+    }
+    if (myIp.empty())
+      return "this room takes no spectators from the internet";
+    const uint32_t nonce = RoomPassword::NewNonce();
+    if (!SendBlock(c, kNonceMagic, "nonce=" + std::to_string(nonce) + "\n"))
+      return "no answer";
+    char magic[4];
+    std::string t;
+    if (!RecvBlock(c, magic, t, s_hostRun, 30000, Ticket::kSigLength + Ticket::kMaxPayload) || memcmp(magic, kTicketMagic, 4) != 0)
+      return "no entry ticket came";
+    if ((int) t.size() <= Ticket::kSigLength)
+      return "please log in to Discord (top of the lobby) to watch over the internet";
+    Ticket::Info info;
+    if (!Ticket::Verify(t.substr(Ticket::kSigLength), t.substr(0, Ticket::kSigLength), info) || info.nonce != nonce ||
+        info.slot != StreamProto::kWatchTicketSlot || info.host != myIp || (long long) time(nullptr) > info.exp + 300)
+      return "the entry ticket was not accepted, please try again";
+    name = info.name;
+    return std::string();
+  }
+
   void HostThread(int port, int ci)
   {
     HostChan &ch = s_chan[ci];
     const char *who = ch.watch ? "satellite" : "client";
     WSADATA wsa;
     WSAStartup(MAKEWORD(2, 2), &wsa);
-    SOCKET ls = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    sockaddr_in la = {};
-    la.sin_family = AF_INET;
-    la.sin_port = htons((u_short) port);
-    la.sin_addr.s_addr = htonl(INADDR_ANY);
-    if (ls == INVALID_SOCKET || bind(ls, (sockaddr *) &la, sizeof(la)) != 0 || listen(ls, 1) != 0)
+    SOCKET ls = ch.watch ? s_watchListen : HostListen(port, who, 1);
+    if (ls == INVALID_SOCKET)
     {
-      printf("[Netlink] Host: cannot listen on TCP %d for the %s (%d)\n", port, who, WSAGetLastError());
-      if (ls != INVALID_SOCKET) closesocket(ls);
       WSACleanup();
       return;
     }
-    printf("[Netlink] Host: listening on TCP %d (%s)\n", port, who);
 
     while (s_hostRun.load())
     {
+      // 12/05: a spectator's seat and socket are given back however this connection ends
+      struct Seat
+      {
+        HostChan &ch;
+        bool taken = false;
+        ~Seat()
+        {
+          if (taken)
+            s_spectators.fetch_sub(1);
+          std::lock_guard<std::mutex> lk(ch.mutex);
+          ch.sock = INVALID_SOCKET;
+        }
+      } seat{ ch };
+      who = ch.watch ? "satellite" : "client";
       // 1. a client
       SOCKET c = INVALID_SOCKET;
       sockaddr_in ca = {};
@@ -380,6 +455,15 @@ namespace
         break;
       int one = 1;
       setsockopt(c, IPPROTO_TCP, TCP_NODELAY, (const char *) &one, sizeof(one));
+      if (ch.watch)
+      {
+        u_long blocking = 0;                      // (the shared listening socket does not block; this one does)
+        ioctlsocket(c, FIONBIO, &blocking);
+        DWORD sendMax = 15000;                    // a spectator that takes nothing for 15 s is dropped
+        setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, (const char *) &sendMax, sizeof(sendMax));
+        std::lock_guard<std::mutex> lk(ch.mutex);
+        ch.sock = c;
+      }
       char ip[64] = "?";
       inet_ntop(AF_INET, &ca.sin_addr, ip, sizeof(ip));
       NetlinkTime("host: %s %s connected", who, ip);
@@ -402,8 +486,23 @@ namespace
         // phase 3: with the room's session running here (a NETLINK slot), only its client - same IP, its session
         // key from WELCOME - gets the link data; without one (a test on this PC / the home network) no outsider
         sessionMode = !ch.watch && StreamProto::HasMediaHelloValidator();
-        if (why.empty() && ch.watch && !IsLocalOrPrivate(ca))
-          why = "the satellite port is for this PC / the home network only";
+        if (why.empty() && ch.watch)
+        {
+          // 12/05 (owner): the lobby's WATCH says watch=1, the satellite (09) does not; from the internet always a spectator
+          const bool local = IsLocalOrPrivate(ca);
+          std::string name;
+          if (!local || Field(hello, "watch") == "1")
+          {
+            who = "spectator";
+            seat.taken = true;
+            if (s_spectators.fetch_add(1) >= kMaxSpectators)
+              why = "the spectator seats of this host are taken (" + std::to_string(kMaxSpectators) + ")";
+          }
+          if (why.empty() && !local)
+            why = CheckSpectatorTicket(c, name);
+          if (why.empty() && seat.taken)
+            printf("[Netlink] Host: spectator %s %s (%d of %d)\n", name.c_str(), ip, s_spectators.load(), kMaxSpectators);
+        }
         else if (why.empty() && sessionMode)
         {
           StreamProto::Header mh;
@@ -430,9 +529,14 @@ namespace
 
       // 3. wait for the link (N and our node are known once the ring is ready); our state at the end of frame F
       // (the net board arms the queue for F+1.. in the same frame), packed
-      while (s_hostRun.load() && (s_hostN.load() < 2 || s_hostBroken.load()))
+      bool ok = true;
+      while (ok && s_hostRun.load() && (s_hostN.load() < 2 || s_hostBroken.load()))
+      {
         Sleep(50);
-      bool ok = s_hostRun.load();
+        if (ch.watch && PeerGone(c))              // 12/05: do not keep the seat of one who has left
+          ok = false;
+      }
+      ok = ok && s_hostRun.load();
       if (ok)
       {
         {
@@ -568,7 +672,8 @@ namespace
       closesocket(c);
       printf("[Netlink] Host: %s %s gone after %llu frames\n", who, ip, (unsigned long long) frames);
     }
-    closesocket(ls);
+    if (!ch.watch)
+      closesocket(ls);                            // (the shared one: NetlinkHostStop)
     WSACleanup();
   }
 
@@ -589,6 +694,7 @@ namespace
   bool s_clientStateHave = false;
   std::atomic<bool> s_clientStateLoaded{ false };
   std::atomic<bool> s_clientWatch{ false };     // 11/23: a satellite (spectator) - no inputs, no room session
+  std::atomic<bool> s_clientSpectator{ false }; // 12/05: from the lobby's WATCH
 
   void ClientFail(const std::string &why)
   {
@@ -917,7 +1023,7 @@ namespace
     uint64_t connectStart = GetTickCount64();
     while (s_clientRun.load())
     {
-      if (s_sess.want && GetTickCount64() - connectStart > 10000)
+      if ((s_sess.want || s_clientSpectator.load()) && GetTickCount64() - connectStart > 10000)
         break;                                  // in the room but the link data port does not answer
       addrinfo hints = {}, *res = nullptr;
       hints.ai_family = AF_INET;
@@ -941,7 +1047,8 @@ namespace
     if (s == INVALID_SOCKET)
     {
       if (s_clientRun.load())
-        ClientFail("The host's link data port (TCP " + std::to_string(port) + ") does not answer.");
+        ClientFail(std::string(s_clientSpectator.load() ? "The host's spectator port (TCP " : "The host's link data port (TCP ") +
+                   std::to_string(port) + ") does not answer.");
       SatelliteTapFeedBroken();
       WSACleanup();
       return;
@@ -963,12 +1070,34 @@ namespace
       std::string hello = s_identity;
       if (s_sess.want)
         hello += "key=" + std::to_string(s_sess.key) + "\n";   // our room session (the host checks it and our IP)
+      if (s_clientSpectator.load())
+        hello += "watch=1\n";
       if (!SendBlock(s, kHelloMagic, hello))
         return quit("cannot talk to the host");
       char magic[4];
       std::string text;
       if (!RecvBlock(s, magic, text, s_clientRun, 0, 0x10000))
         return quit("no answer from the host");
+      // 12/05: a spectator over the internet - the host wants an entry ticket for its nonce (nothing in it = not logged in)
+      if (s_clientSpectator.load() && memcmp(magic, kNonceMagic, 4) == 0)
+      {
+        const uint32_t nonce = (uint32_t) strtoul(Field(text, "nonce").c_str(), nullptr, 10);
+        std::string token, payload, sig;
+        sockaddr_in peer = {};
+        int pl = sizeof(peer);
+        char hostIp[INET_ADDRSTRLEN] = {};
+        getpeername(s, (sockaddr *) &peer, &pl);
+        inet_ntop(AF_INET, (void *) &peer.sin_addr, hostIp, sizeof(hostIp));
+        if (DiscordAuth::GetAccessToken(token) && !token.empty() && token.size() <= 256)
+        {
+          Ticket::Fetch f = Ticket::Request(token, hostIp, StreamProto::kWatchTicketSlot, nonce, payload, sig);
+          if (f != Ticket::Fetch::Ok)
+            return quit(RejectText(f == Ticket::Fetch::LoginInvalid ? StreamProto::R_LOGIN_INVALID :
+                                   f == Ticket::Fetch::NotMember ? StreamProto::R_NOT_MEMBER : StreamProto::R_LOGIN_UNAVAILABLE));
+        }
+        if (!SendBlock(s, kTicketMagic, sig + payload) || !RecvBlock(s, magic, text, s_clientRun, 0, 0x10000))
+          return quit("no answer from the host");
+      }
       if (memcmp(magic, kErrorMagic, 4) == 0)
         return quit("the host refused: " + text);
       if (memcmp(magic, kConfigMagic, 4) != 0)
@@ -1128,11 +1257,27 @@ bool NetlinkWatchStart(int port, const std::string &settings)
 {
   if (s_chan[1].thread.joinable())
     return true;
+  WSADATA wsa;
+  WSAStartup(MAKEWORD(2, 2), &wsa);
+  s_watchListen = HostListen(port, "satellite / spectators", 8);
+  if (s_watchListen == INVALID_SOCKET)
+    return false;
+  u_long nonBlocking = 1;                       // several threads look at it: the ones that come too late must not wait in accept
+  ioctlsocket(s_watchListen, FIONBIO, &nonBlocking);
   s_hostSettings = settings;
   s_hostRun.store(true);
-  s_chan[1].watch = true;
-  s_chan[1].thread = std::thread(HostThread, port, 1);
+  for (int c = 1; c < kChans; c++)
+  {
+    s_chan[c].watch = true;
+    s_chan[c].thread = std::thread(HostThread, port, c);
+  }
   return true;
+}
+
+void NetlinkWatchSetPublic(const std::string &publicIp)
+{
+  std::lock_guard<std::mutex> lk(s_watchLock);
+  s_watchPublicIp = publicIp;
 }
 
 void NetlinkHostStop()
@@ -1141,8 +1286,23 @@ void NetlinkHostStop()
   for (auto &ch : s_chan)
   {
     ch.cv.notify_all();
+    if (ch.watch)
+    {
+      std::lock_guard<std::mutex> lk(ch.mutex);
+      if (ch.sock != INVALID_SOCKET)            // 12/05: out of a send to a slow spectator (shutdown alone does not end it)
+      {
+        shutdown(ch.sock, SD_BOTH);
+        CancelIoEx((HANDLE) ch.sock, nullptr);
+      }
+    }
+  }
+  for (auto &ch : s_chan)
     if (ch.thread.joinable())
       ch.thread.join();
+  if (s_watchListen != INVALID_SOCKET)
+  {
+    closesocket(s_watchListen);
+    s_watchListen = INVALID_SOCKET;
   }
 }
 
@@ -1155,8 +1315,8 @@ void NetlinkHostFrame(const uint8_t *commRAM, int numMachines, int node, int seg
     return;
   // a channel that asks for a state this frame F: it is saved after F (Main.cpp), the channel gets F+1 on
   bool anyStreaming = false;
-  bool armed[2] = {};
-  for (int c = 0; c < 2; c++)
+  bool armed[kChans] = {};
+  for (int c = 0; c < kChans; c++)
   {
     HostChan &ch = s_chan[c];
     if (ch.wantState.exchange(false))
@@ -1182,7 +1342,7 @@ void NetlinkHostFrame(const uint8_t *commRAM, int numMachines, int node, int seg
       j = numMachines;
     PutMsg(f, commRAM + 0x100 + j * segSize, segSize);
   }
-  for (int c = 0; c < 2; c++)
+  for (int c = 0; c < kChans; c++)
   {
     HostChan &ch = s_chan[c];
     if (armed[c] || !ch.streaming.load())
@@ -1406,6 +1566,11 @@ void NetlinkClientStateLoaded()
 bool NetlinkClientOn()
 {
   return s_clientOn.load();
+}
+
+void NetlinkClientSetSpectator()
+{
+  s_clientSpectator.store(true);
 }
 
 void NetlinkClientSetWatch(bool watch)

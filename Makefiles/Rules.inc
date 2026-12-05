@@ -59,6 +59,12 @@ endif
 
 SUPERMODEL_BUILD_FLAGS += -DENABLE_NVENC
 
+# PONMI=1: the developer's own build. Leave it out for a build to distribute.
+# (Main.o is built again whenever this changes, see the stamp below.)
+ifeq ($(strip $(PONMI)),1)
+	SUPERMODEL_BUILD_FLAGS += -DPONMI_DEV
+endif
+
 # DEBUG will build a debug build but does *not* enable extra debug logging and
 # therefore does not modify SUPERMODEL_BUILD_FLAGS
 
@@ -382,6 +388,12 @@ $(OBJ_DIR)/%.o:	%.cpp | $(OBJ_DIR)
 
 # Suppress all warnings for third-party packages that we cannot modify
 $(OBJ_DIR)/glew.o: CFLAGS += -w
+
+PONMI_STAMP = $(OBJ_DIR)/ponmi_$(if $(filter 1,$(strip $(PONMI))),on,off).stamp
+$(OBJ_DIR)/Main.o: $(PONMI_STAMP)
+$(PONMI_STAMP): | $(OBJ_DIR)
+	$(SILENT)rm -f $(OBJ_DIR)/ponmi_on.stamp $(OBJ_DIR)/ponmi_off.stamp
+	$(SILENT)echo $(PONMI) > $@
 
 $(OBJ_DIR)/%.o:	%.c | $(OBJ_DIR)
 	$(info Generating dependencies: $< -> $(OBJ_DIR)/$(*F).d)

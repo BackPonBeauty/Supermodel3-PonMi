@@ -59,14 +59,14 @@ bool FfmpegEncoder::Init(int width, int height, int fps, int port, const std::st
     m_codecContext->max_b_frames = 0;
     
     // Default bitrate 2.5 Mbps
-    m_codecContext->bit_rate = 3000000;
-    m_codecContext->rc_max_rate = 4000000;
-    m_codecContext->rc_buffer_size = 3000000;
+    m_codecContext->bit_rate = 4000000;   // 12/05 (owner)
+    m_codecContext->rc_max_rate = 4500000;
+    m_codecContext->rc_buffer_size = 4000000;
 
     // Set low-latency options for libx264 / libx265
     if (strcmp(m_ffmpegCodec->name, "libx264") == 0 || strcmp(m_ffmpegCodec->name, "libx265") == 0)
     {
-        av_opt_set(m_codecContext->priv_data, "preset", "ultrafast", 0);
+        av_opt_set(m_codecContext->priv_data, "preset", "veryfast", 0);
         av_opt_set(m_codecContext->priv_data, "tune", "zerolatency", 0);
         // A frame marked as a keyframe (RequestKeyframe) becomes a real IDR, not just an I-frame
         av_opt_set(m_codecContext->priv_data, "forced-idr", "1", 0);

@@ -58,6 +58,27 @@ bool UPnPHelper::OpenPort(int port, const std::string& description)
     }
 }
 
+bool UPnPHelper::MapTcp(int port, bool open)
+{
+    int error = 0;
+    UPNPDev* devList = upnpDiscover(1000, nullptr, nullptr, 0, 0, 2, &error);
+    if (!devList) return false;
+    UPNPUrls urls = {};
+    IGDdatas data = {};
+    char localIP[64] = {};
+    char wanIP[64] = {};
+    int ret = UPNP_GetValidIGD(devList, &urls, &data, localIP, sizeof(localIP), wanIP, sizeof(wanIP));
+    freeUPNPDevlist(devList);
+    if (ret <= 0) return false;
+    std::string portStr = std::to_string(port);
+    int r = open ? UPNP_AddPortMapping(urls.controlURL, data.first.servicetype, portStr.c_str(), portStr.c_str(), localIP,
+                                       "Supermodel Spectators", "TCP", nullptr, "0")
+                 : UPNP_DeletePortMapping(urls.controlURL, data.first.servicetype, portStr.c_str(), "TCP", nullptr);
+    FreeUPNPUrls(&urls);
+    printf("[UPnP] TCP port %d %s %s (spectators)\n", port, open ? "open" : "close", r == UPNPCOMMAND_SUCCESS ? "ok" : "failed");
+    return r == UPNPCOMMAND_SUCCESS;
+}
+
 void UPnPHelper::ClosePort(int port)
 {
     int error = 0;

@@ -40,6 +40,8 @@
 extern bool g_texLog;   // R3DShader.cpp (11/15 TexLog)
 
 namespace New3D {
+static bool g_spkEyeCap = false;   // 12/05: take the next node matrix as the main world's camera (RenderViewport)
+extern float g_spkEyeMat[17];
 
 CNew3D::CNew3D(const Util::Config::Node &config, const std::string& gameName) : 
 	m_gameName(gameName),
@@ -908,6 +910,11 @@ void CNew3D::DescendCullingNode(UINT32 addr)
 	// multiply matrix, if specified
 	else if (matrixOffset) {
 		MultMatrix(matrixOffset,m_modelMat);
+		if (g_spkEyeCap) {   // 12/05: the main 3D world's first node matrix = the camera the world is drawn with (see RenderViewport)
+			memcpy(g_spkEyeMat, m_modelMat.currentMatrix, sizeof(float) * 16);
+			g_spkEyeMat[16] = 1.0f;
+			g_spkEyeCap = false;
+		}
 	}
 
 	if (resetMatrix) {
@@ -1181,6 +1188,7 @@ void CNew3D::ResetMatrix(Mat4& mat) const
 }
 
 // Draws viewports of the given priority
+extern float g_spkMainVp[9], g_spkEyeMat[17], g_spkEyeVp[9];   // 12/05 (defined at CalcViewport)
 void CNew3D::RenderViewport(UINT32 addr)
 {
 	static const GLfloat	color[8][3] =
@@ -1349,6 +1357,16 @@ void CNew3D::RenderViewport(UINT32 addr)
 				MultMatrix(0, m_modelMat);
 			}
 		}
+		// 12/05 (owner: the name tags must sit on the models, not swim): the world -> eye matrix this frame's 3D world is
+		// drawn with and that viewport's frustum - Main.cpp DrawNameTags puts the tags with exactly these. Matrix #0 is only
+		// the coordinate system in this game: the camera is the matrix of the first node under the viewport (taken in
+		// DescendCullingNode; its eye = the game's camera / the satellite's own, checked 12/05)
+		const bool spkEyeVp = !vpDisabled && vp->priority == 0 && vp->vpWidth >= 495 && vp->vpHeight >= 383;
+		if (spkEyeVp)
+		{
+			memcpy(g_spkEyeVp, g_spkMainVp, sizeof(g_spkEyeVp));
+			g_spkEyeCap = true;
+		}
 
 		// Descend down the node link. Need to start with a culling node because that defines our culling radius.
 		if (!vpDisabled) {
@@ -1357,6 +1375,8 @@ void CNew3D::RenderViewport(UINT32 addr)
 				DescendNodePtr(vpnode[0x02]);
 			}
 		}
+		if (spkEyeVp)
+			g_spkEyeCap = false;
 	}
 	
 	// render next viewport
@@ -1762,6 +1782,8 @@ bool CNew3D::IsVROMModel(UINT32 modelAddr) const
 // bottom, top at distance 1, wide-screen correction applied) and its GL window rectangle (x, y, w, h) - for the
 // OSD overlay that marks a bot's target (Main.cpp). [8] = 1 once set.
 float g_spkMainVp[9] = { 0 };
+float g_spkEyeMat[17] = { 0 };   // 12/05: the main 3D world's world -> eye matrix (column major), [16] = 1 once set
+float g_spkEyeVp[9] = { 0 };     // its g_spkMainVp
 
 void CNew3D::CalcViewport(Viewport* vp)
 {

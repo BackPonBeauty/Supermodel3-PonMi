@@ -149,7 +149,7 @@ bool NvencEncoder::CreateEncoder()
     m_nvenc.nvEncGetEncodePresetConfigEx(
         m_encoder,
         codecGuid,
-        NV_ENC_PRESET_P1_GUID,
+        NV_ENC_PRESET_P4_GUID,
         NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,
         &presetConfig);
 
@@ -167,10 +167,10 @@ bool NvencEncoder::CreateEncoder()
 */
     // Low-latency VBR configuration
     encConfig.rcParams.rateControlMode = NV_ENC_PARAMS_RC_VBR;
-    encConfig.rcParams.averageBitRate = 3000000; // 3Mbps (実測430Kbpsの余裕あり)
-    encConfig.rcParams.maxBitRate = 4000000;     // 3Mbps (動きの激しい場面用)
-    encConfig.rcParams.vbvBufferSize = 3000000;  // averageと同値推奨
-    encConfig.rcParams.vbvInitialDelay = 1500000;
+    encConfig.rcParams.averageBitRate = 4000000; // 12/05 (owner): 4Mbps start (Main.cpp adapts it, up to 6Mbps)
+    encConfig.rcParams.maxBitRate = 4500000;     // peaks
+    encConfig.rcParams.vbvBufferSize = 4000000;  // averageと同値推奨
+    encConfig.rcParams.vbvInitialDelay = 2000000;
     encConfig.frameIntervalP = 1;    // No B-frames (低遅延維持)
     encConfig.gopLength = m_fps * kKeyframeIntervalSeconds;   // D-1: rare periodic keyframes + KEYREQ
 
@@ -194,7 +194,7 @@ bool NvencEncoder::CreateEncoder()
     NV_ENC_INITIALIZE_PARAMS initParams = {};
     initParams.version = NV_ENC_INITIALIZE_PARAMS_VER;
     initParams.encodeGUID = codecGuid;
-    initParams.presetGUID = NV_ENC_PRESET_P1_GUID;
+    initParams.presetGUID = NV_ENC_PRESET_P4_GUID;
     initParams.encodeWidth = m_width;
     initParams.encodeHeight = m_height;
     initParams.darWidth = m_width;
@@ -488,7 +488,7 @@ bool NvencEncoder::ReconfigureBitrate(int avgBitrate, int maxBitrate)
     NVENCSTATUS st = m_nvenc.nvEncGetEncodePresetConfigEx(
         m_encoder,
         codecGuid,
-        NV_ENC_PRESET_P1_GUID,
+        NV_ENC_PRESET_P4_GUID,
         NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,
         &presetConfig);
     if (st != NV_ENC_SUCCESS)
@@ -523,7 +523,7 @@ bool NvencEncoder::ReconfigureBitrate(int avgBitrate, int maxBitrate)
     }
 
     reconfigParams.reInitEncodeParams.encodeGUID = codecGuid;
-    reconfigParams.reInitEncodeParams.presetGUID = NV_ENC_PRESET_P1_GUID;
+    reconfigParams.reInitEncodeParams.presetGUID = NV_ENC_PRESET_P4_GUID;
     reconfigParams.reInitEncodeParams.encodeWidth = m_width;
     reconfigParams.reInitEncodeParams.encodeHeight = m_height;
     reconfigParams.reInitEncodeParams.darWidth = m_width;

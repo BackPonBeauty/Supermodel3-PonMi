@@ -332,6 +332,7 @@ void SuperAA::Init(int width, int height, int port, bool streamingEnabled, const
         return;
     m_fbo.Destroy();
     m_fbo.Create(width * m_aa, height * m_aa);
+    m_fbo2.Destroy();   // 12/05: Init runs again on a size change (F11 on a netlink client): do not leak the old one
     m_fbo2.Create(width * m_aa, height * m_aa);
     m_width = width;
     m_height = height;
@@ -484,6 +485,20 @@ void SuperAA::Draw()
         // Show the frame in the window (P1, 11/16: the 4-screen multi-view and its shared memory were removed)
         glBindFramebuffer(GL_READ_FRAMEBUFFER, m_fbo2.GetFBOID());
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+        {
+            // 12/05 (owner: name garbage stayed along the satellite's top): the whole window black first - a part the
+            // picture does not cover (a window a little larger than the picture) was never drawn again, so overlay text
+            // (the name tags) that reached into it stayed
+            GLfloat cc[4];
+            glGetFloatv(GL_COLOR_CLEAR_VALUE, cc);
+            const GLboolean sc = glIsEnabled(GL_SCISSOR_TEST);
+            glDisable(GL_SCISSOR_TEST);
+            glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+            glClear(GL_COLOR_BUFFER_BIT);
+            glClearColor(cc[0], cc[1], cc[2], cc[3]);
+            if (sc)
+                glEnable(GL_SCISSOR_TEST);
+        }
         glBlitFramebuffer(0, 0, m_width, m_height, 0, 0, m_width, m_height, GL_COLOR_BUFFER_BIT, GL_LINEAR);
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
 

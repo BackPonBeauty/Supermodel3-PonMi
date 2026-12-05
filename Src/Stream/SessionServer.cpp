@@ -14,11 +14,17 @@
 #include <windows.h>
 #include <cstdio>
 #include <cstdlib>
+#include <chrono>
 #include <ctime>
 #include <random>
 #include <string>
 
 std::atomic<bool> g_streamHumanJoined{false};
+std::atomic<uint64_t> g_streamHumanLeftMs{0};
+static uint64_t SteadyMs()
+{
+  return (uint64_t) std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 
 // ---------------------------------------------------------------------------------------------------------
 // Media HELLO validator (used by RtpSender / UdpAudioSender)
@@ -440,6 +446,7 @@ void SessionServer::Disconnect(const char *why)
     m_haveSeq = false;
     m_lastMeta = 0;
   }
+  g_streamHumanLeftMs.store(SteadyMs());   // 12/05 (owner): a bot slot's bot plays again 3 s later (Model3.cpp)
   if (CRemoteInputSystem *ri = CRemoteInputSystem::GetInstance())
     ri->ClearRemoteState();
   if (m_cb.onDisconnected)
@@ -593,6 +600,7 @@ void SessionServer::HandleHello(const char *buf, int len, const sockaddr_in &fro
 
   if (!resend)
   {
+    g_streamHumanLeftMs.store(0);
     g_streamHumanJoined.store(true);
     if (CRemoteInputSystem *ri = CRemoteInputSystem::GetInstance())
       ri->ClearRemoteState();
@@ -650,9 +658,10 @@ void SessionServer::SessionLoop()
     // anyone, connected or not; nothing else is done with it
     if (h.type == T_PING && h.key == 0 && n >= (int) sizeof(Ping))
     {
-      Ping p;
-      memcpy(&p, buf, sizeof(p));
-      p.h.type = T_PONG;
+      ProbePong p = {};
+      memcpy(&p.p, buf, sizeof(p.p));
+      p.p.h.type = T_PONG;
+      p.watch = m_watch && m_password.empty() ? 1 : 0;   // 12/05 (a room with a password takes no spectators)
       SendTo(&p, sizeof(p), from);
       continue;
     }

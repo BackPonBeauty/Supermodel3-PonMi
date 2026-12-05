@@ -695,8 +695,6 @@ void CTileGen::DrawLine(int line)
 	}
 }
 
-// 12/01 (owner): in a stage that has a Config\sky_stageN.png the bottom 2D layer is that picture (display only).
-// One 496-pixel loop of the sky = 72 degrees of camera yaw (as the game's own sky).
 // 12/01 (owner): the TEAM SPIKEOUT PRESENTS screen (mode 03 03, layer 2 on and above the 3D) -> Config\title_white.png
 // across the window. Set at the start of a frame; layer 2 is then left out of the lines (layer 0's text stays on top).
 void CTileGen::SetTitle(int idx)
@@ -729,12 +727,12 @@ UINT32 CTileGen::LayerPixel(int layer, int x, int y) const
 	return pal[idx & 0x7FFF];
 }
 
+void CTileGen::SetSkyScroll(bool on, float loops, float lagLoops, float lagLines)
+{
+	Render2D->SetSkyScroll(on, loops, lagLoops, lagLines);
+}
+
 void CTileGen::SetCharSel(bool on)
 {
 	Render2D->SetCharSel(on && Render2D->TitleAvailable(2));
-}
-
-void CTileGen::SetSky(int stage, float yawDeg, float pitchDeg)
-{
-	Render2D->SetSky(stage, -yawDeg / 72.0f, pitchDeg, m_colourOffsetRegs[1].r / 255.0f, m_colourOffsetRegs[1].g / 255.0f, m_colourOffsetRegs[1].b / 255.0f);
 }

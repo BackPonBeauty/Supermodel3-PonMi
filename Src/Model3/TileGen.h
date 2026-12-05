@@ -47,7 +47,7 @@ public:
 	const UINT32 *SatPal(int i) const { return m_pal[i]; }
 	void SatOverlay(bool inGame, const std::string &title, const std::string &ticker, const struct SatHud *hud = nullptr);
 	void EnemyOverlay(const struct EnemyHud *hud, int x0);   // 11/25 ini EnemyHud
-	void SetSky(int stage, float yawDeg, float pitchDeg);                   // 12/01 (owner): stage N's background -> sky_stageN.png
+	void SetSkyScroll(bool on, float loops, float lagLoops, float lagLines);                                   // 12/03 (owner): the stretched background moves with the 3D
 	void SetTitle(int idx);                                                    // 12/01 (owner): TEAM SPIKEOUT PRESENTS (layer 2) -> title_white.png
 	void SetCharSel(bool on);   // 12/01 (owner): the character select screen (bottom layers) -> CharSel.png
 	void SetGateMode(bool on, bool canStart) { m_gateMode = on; m_gateCanStart = canStart; }   // 12/01 (owner): 06 00 / 07 01 / 07 08 (closing, shown, can start) and 07 09 (opening)
