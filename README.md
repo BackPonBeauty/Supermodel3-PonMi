@@ -7,7 +7,7 @@
 **Start a host in the launcher, pick a slot in the lobby, and play.**
 **StreamReceiver, XinputReceiver and ViGEmBus are no longer needed.**
 
-> Build 20261130 / PonLuncher 3.0.4
+> Build 20261205 / PonLuncher 3.0.5
 
 ---
 
@@ -27,6 +27,9 @@
 - **H.264 / H.265** video, Opus audio
 - **Anti-abuse** — disconnect after 3 minutes without input, host-side kick, one client per PC, one PonLuncher per PC, one slot per Discord account, old versions cannot connect
 - **Satellite node 09** (new in 20261120) — a spectator cabinet that shows one player after another, from the link data alone, with its own overlay (title, the player's name and life bar, STAGE - AREA, bosses with their names and life bars, a scrolling ticker). Since 20261121: the followed player's name in its HUD colour, allies on the left with their colours (`_BOT` on bot cabinets), `LOADING...` during joins and area / stage changes, and the timer held at 99 so the satellite never times out. Since 20261122: the camera is the game's own camera moved over to the shown player, following smoothly and gliding to the next one without going through walls; while a boss is out it shows the boss (every 10 s the next boss), with all 8 players in the ally list and ⚡ marks for their specials; the satellite also changes the cabinet it copies mid-game (only while the link is quiet and both players are alive). Since 20261125: the ally list on the left shows every player, the followed one too; the ticker reads `Welcome to PonMi's SPIKEOUT FE 8-Link ONLINE SYSTEM. ::: Current status Difficulty … ::: Stage …: Area … ::: …/… Player(s) ...` (the difficulty from slot 1's NVRAM); the overlay text has the font's dark edge on top as well
+- **Name tags (20261205)** — each player's name over their head (Discord name, or `CHARACTER_BOT` on bot cabinets), in the colour of their costume (black costumes in grey). Shown in the window, the stream picture, on the satellite and on NETLINK clients; **F4** turns them on / off
+- **WATCH (20261205)** — up to 4 spectators per host can watch from the lobby (entry ticket over the internet; TCP 55034, opened with UPnP)
+- **Bots on online slots (20261205)** — a STREAM / NETLINK / REMOTE slot can have a bot that plays until a player connects, and again 3 seconds after the player leaves
 - **Lobby** (20261125) — each server shows its ping (ms) after its name: green under 60, yellow under 120, red above; `-` = no answer (a host on an older build). The setup screen shows the build number next to its title
 
 ### Spikeout FE changes
@@ -80,6 +83,14 @@
   - Coming within 3 of its target at dash speed, a bot keeps dashing 20% of the time (then the dash attack) and lets go of the lever 80% of the time
   - Juggling an enemy in the air, a bot now and then (10%) holds C+J and follows with B
   - LINDA holding a boss from the front plays a fixed combo (Beat ×3, Charge held, then B+J)
+- **Bots (20261205):**
+  - Teamwork and survival: they dodge attacks, retreat to safe spots and healthy allies when low on health, and help allies that are surrounded or low; each character has its own combo list. An 8-link all-bot run now clears Diesel Town with no deaths
+  - Fewer specials: the crowd special needs 4 or more enemies within 3 and a hit on the bot in the last 30 frames, and B, C and J no longer come together by accident
+  - No slowdown with two bosses out (lighter path searches)
+- **GREAT TYPHOON (20261205):** with 5 or more players, a small-fry enemy that is beaten comes back as copies — 1 copy with 5 players, 2 with 6, 3 with 7, 4 with 8 (bosses make no copies). The copies come from the same place and height as the enemy did. An area's "beat nn enemies" counts an enemy when its last copy is beaten. When the area script stops all enemy generators, every small-fry enemy still alive is beaten. On by default; `GreatTyphoon = 0` in Supermodel.ini, or GREAT TYPHOON in PonLuncher's DEVELOP tab, turns it off (the host's setting is used on NETLINK clients too)
+- **Damage with 5–8 players (20261205):** the damage players receive grows with the number of players only up to the 4-player amount. Boss HP and recovery still grow as before
+- **Boss colours (20261205):** a boss no longer appears with wrong colours when the game's enemy picture places are full (copies holding a place on their own give it up)
+- **Satellite (20261205):** cursor left / right picks who to follow (players, then bosses), up locks it, down lets go; the sky moves with its camera
 - **Wide screen (20261130):** the bundled `Supermodel.ini` files have `WideBackground = 1`. The full-screen title pictures (TEAM SPIKEOUT PRESENTS, SPIKEOUT FINAL EDITION) fill the 16:9 screen, the character select stays 4:3, and the stretched background sky scrolls at the same speed as the 3D scenery (the satellite too)
 - **Posters (20261130):** the red poster and the "IS THIS REALLY VANDALISM?" billboard show our own pictures, built into the exe (a `Config/poster.png` or `Config/miyabi.png` next to supermodel.exe replaces them; `PosterSwap = 0` turns it off)
 - **PonLuncher 3.0.4:** SAVE also writes the DEVELOP values to the single player folder 00, and 00 gets its bot setting (AIPlayer, AIChar) from SLOT 1
@@ -198,7 +209,7 @@ Allow `supermodel.exe` on both private and public networks.
 
 Put the ROM file (`spikeofe.zip` etc.) in `PonMi/Roms/`.
 
-### 3. Start PonLuncher (3.0.4)
+### 3. Start PonLuncher (3.0.5)
 
 PonLuncher opens full screen. Its tabs (CONTROLS, GRAPHICS and AUDIO are greyed out for now):
 
@@ -245,6 +256,7 @@ On a NETLINK slot, **F3** shows the round trip, the frames in hand, button → g
 |-----|--------|
 | F11 | Full screen |
 | F3 | Show latency and other stats |
+| F4 | Name tags on / off |
 | ↑ / ↓ | Raise / lower the bitrate |
 | ESC | Full screen → window → back to the lobby |
 
