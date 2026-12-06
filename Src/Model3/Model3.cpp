@@ -1118,6 +1118,37 @@ static UINT8 *g_enemyCloneRam = nullptr;
 // and HP > 0. EnemyClone: these make no copy and the copies still to put in are dropped (a copy already in the game's
 // queue comes, without copies after it).
 static UINT8 *g_genStopRam = nullptr;
+// 12/06 (owner: "random colours, new ones too"): CostumeRandom - when a player picks a character (the col8 cave, 0x3DC8,
+// r22 = slot, r19 = character, r18 = pick index, r23 = the colour bytes), the costume's look is drawn from 16 colours
+// (the 8 colours, then yellow lime mint cyan navy brown maroon olive), none that another player of the same character
+// shows. It is kept in RAM at 0x0FE0 + slot (look + 1; 0 = none: the colour byte as before), so save states, NETLINK
+// joins and the satellite carry it; it comes from the game's own random seed (SDA -0x7F60 = 0x1000A0, the same on every
+// linked cabinet), not advanced. Real3D.cpp swaps the costume upload to that look; the name tag takes its colour.
+// The game's colour byte (0-7, HUD name colour) stays as it is.
+static UINT8 *g_costumeRandRam = nullptr;
+static void SpikeoutCostumeRandom(UINT8 *ram)
+{
+	const UINT32 slot = ppc_get_gpr(22) & 7, chr = ppc_get_gpr(19) & 0xFF, cols = ppc_get_gpr(23) & 0x7FFFFF;
+	const UINT32 mask = *(const UINT32 *) &ram[0x140128];
+	UINT32 used = 0;   // looks shown by the other players of this character
+	for (UINT32 k = 0; k < 8; k++)
+	{
+		if (k == slot || !(mask & (0x80000000u >> k))) continue;
+		const UINT8 cb = ram[(cols + k) ^ 3];
+		if (cb == 0xFF) continue;
+		const UINT32 np = *(const UINT32 *) &ram[0x150060 + 4 * k] & 0x7FFFFF;
+		if (np < 0x100000 || np >= 0x7FFF00 || ram[(np + 0x25) ^ 3] != chr) continue;
+		const UINT8 lk = ram[(0x0FE0 + k) ^ 3];
+		used |= 1u << ((lk >= 1 && lk <= 16) ? lk - 1 : (cb & 7));
+	}
+	UINT32 h = *(const UINT32 *) &ram[0x1000A0];
+	h ^= slot * 0x9E3779B1u ^ chr * 0x85EBCA6Bu ^ (ppc_get_gpr(18) & 0xFF) * 0xC2B2AE35u;
+	h ^= h >> 16; h *= 0x7FEB352Du; h ^= h >> 15; h *= 0x846CA68Bu; h ^= h >> 16;
+	int free_[16], n = 0;
+	for (int c = 0; c < 16; c++) if (!(used & (1u << c))) free_[n++] = c;
+	const int look = n ? free_[h % (UINT32) n] : (int) (h % 16u);
+	ram[(0x0FE0 + slot) ^ 3] = (UINT8) (look + 1);
+}
 static void SpikeoutGenStopList(UINT8 *ram)
 {
 	EnemyCloneState &E = g_enemyClone;
@@ -1141,6 +1172,17 @@ static void SpikeoutGenStopList(UINT8 *ram)
 static bool SpikeoutEnemyCloneHook(UINT32 pc)
 {
 	if (pc == 0x0E04 && g_genStopRam) { SpikeoutGenStopList(g_genStopRam); return true; }
+	if (pc == 0x3DC8 && g_costumeRandRam) { ppc_set_gpr(0, 0); SpikeoutCostumeRandom(g_costumeRandRam); return true; }   // 12/06: its "li r0,0" is the sc
+	// 12/06 (owner: "the HUD name colour does not match the costume"): the colour byte the game stores (r3, was "xori r3,r18,4")
+	// = the costume's look, so the HUD name takes that colour. Looks 8-15 have no HUD colour: the nearest of the 8
+	// (yellow -> orange, lime / mint / olive -> green, cyan / navy -> blue, brown -> orange, maroon -> red).
+	if (pc == 0x3DD4 && g_costumeRandRam)
+	{
+		static const UINT8 kHud[16] = { 0, 1, 2, 3, 4, 5, 6, 7, 3, 2, 2, 1, 1, 3, 0, 2 };
+		const UINT8 lk = g_costumeRandRam[(0x0FE0 + (ppc_get_gpr(22) & 7)) ^ 3];
+		ppc_set_gpr(3, (lk >= 1 && lk <= 16) ? kHud[lk - 1] : ((ppc_get_gpr(18) & 0xFF) ^ 4));
+		return true;
+	}
 	// 12/06 generator copies: 02 28 00 (the area's generator list, r18 = list - its "addi r18,r18,-4" is the sc) - its length noted
 	if (pc == 0x5DD04 && g_enemyCloneRam)
 	{
@@ -4066,8 +4108,8 @@ static void SpkFlameDodge(const UINT8 *ram, UINT32 rob, unsigned estart, unsigne
 		mvx = px - lx; mvz = pz - lz;
 		lx = px; lz = pz; lf = g_ppcTraceFrame;
 	}
-	struct Fl { float x, z, fx, fz; int e; bool atk; } fl[12]; int n = 0;
-	for (unsigned e = estart; e < 20 && n < 12; e++)
+	struct Fl { float x, z, fx, fz; int e; bool atk; } fl[16]; int n = 0;   // 12/06: 16 (was 12)
+	for (unsigned e = estart; e < 20 && n < 16; e++)
 	{
 		const UINT32 er = 0x1A0000 + e * 0x4000;
 		if (!SpkEnemyLive(ram, er) || !g_flSt[e] || (*(const UINT32 *) &ram[er + 0x32E4] & 0x7FFFFF) != (rob & 0x7FFFFF)) continue;   // 12/03 (owner): only of those after us
@@ -4245,7 +4287,7 @@ static void SpkEvadeAll(const UINT8 *ram, UINT32 rob, unsigned estart, unsigned 
 	}
 	SpkAtkTrackTick(ram, estart);
 	if ((*(const UINT32 *) &ram[rob + 0x48] & 0x00300000u) || (*(const UINT32 *) &ram[rob + 0x44] & 0x0803C000u) || g_selfInv) { on = false; return; }   // held / holding, hit, down, in the air, invincible
-	SpkThreat t[12]; const int n = SpkThreats(ram, rob, estart, py, t, 12);
+	SpkThreat t[16]; const int n = SpkThreats(ram, rob, estart, py, t, 16);   // 12/06: 16 (was 12)
 	if (n == 0) on = false;
 	float cx[16], cz[16]; int cs[16]; int nc = 0;                                                            // the enemies that can attack now
 	for (unsigned e = estart; e < 20 && nc < 16; e++)
@@ -4471,7 +4513,7 @@ static void SpkFleeOnly(const UINT8 *ram, UINT32 rob, unsigned estart, unsigned 
 		return b; };
 	auto minMe = [&](float x, float z) -> float { float m = 1e30f; for (int i = 0; i < n; i++) if (q[i].me) { const float d = sqrtf((q[i].x - x) * (q[i].x - x) + (q[i].z - z) * (q[i].z - z)); if (d < m) m = d; } return m; };
 	auto enter = [&](int s) { st = s; stF = now; dirF = 0; };
-	SpkThreat t[12]; const int nt = SpkThreats(ram, rob, estart, py, t, 12);
+	SpkThreat t[16]; const int nt = SpkThreats(ram, rob, estart, py, t, 16);   // 12/06: 16 (was 12)
 	float dep = 0.0f; for (int i = 0; i < nt; i++) dep += SpkThreatDepth(t[i], px, pz, 0.2f);
 	int in = 0; for (int i = 0; i < n; i++) if (q[i].me && q[i].d < kCntReachDef && SpkCanAttack(ram, (unsigned) q[i].e, py, rob)) in++;
 	bool no18 = false; for (int i = 0; i < n; i++) if (q[i].me && q[i].d < 1.8f && (kTestBB ? used[q[i].e] || !q[i].hit : q[i].inv)) no18 = true;   // just hit, or can not be hit
@@ -4764,7 +4806,7 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 	float pz = *(const float *) &ram[rob + 0x388];
 	unsigned estart = (pcnt >= 1 && pcnt <= 8) ? pcnt : 4;
 	float bestd = 1e30f, ex = 0, ez = 0; int found = 0, nact = 0, tSlot = -1;
-	for (unsigned e = estart; e < estart + 12 && e < 20; e++)   // enemy Robs
+	for (unsigned e = estart; e < 20; e++)   // enemy Robs (12/06: every slot up to 19 - with 5-7 players the copies fill 17-19; was 12 slots from estart)
 	{
 		UINT32 er = 0x1A0000 + e * 0x4000;
 		if (!(*(const UINT32 *) &ram[er + 0x00] & 1)) continue;
@@ -4788,22 +4830,22 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 		// them. Two players don't pile onto one enemy while another stands free. All live players and enemies are paired (the
 		// same on every cabinet); our own rules come after it.
 		static int prevAssign[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
-		int plist[8], np = 0, elist[12], ne = 0;
-		float ppx[8], ppz[8], eex[12], eez[12];
+		int plist[8], np = 0, elist[16], ne = 0;   // 12/06: 16 enemy slots (4-19 with 4 players; was 12)
+		float ppx[8], ppz[8], eex[16], eez[16];
 		for (unsigned p = 0; p < estart && p < 8; p++)
 		{
 			const UINT32 pr = 0x1A0000 + p * 0x4000;
 			if (!(*(const UINT32 *) &ram[pr] & 1) || (short) *(const UINT16 *) &ram[(pr + 0x3F02) ^ 2] <= 0) continue;
 			ppx[np] = *(const float *) &ram[pr + 0x380]; ppz[np] = *(const float *) &ram[pr + 0x388]; plist[np++] = (int) p;
 		}
-		for (unsigned e = estart; e < estart + 12 && e < 20; e++)
+		for (unsigned e = estart; e < 20 && ne < 16; e++)
 		{
 			const UINT32 er = 0x1A0000 + e * 0x4000;
 			if (!SpkEnemyLive(ram, er)) continue;
 			eex[ne] = *(const float *) &ram[er + 0x380]; eez[ne] = *(const float *) &ram[er + 0x388]; elist[ne++] = (int) e;
 		}
 		int assign[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };   // per player slot: enemy slot
-		bool pUsed[8] = { false }, eUsed[12] = { false };
+		bool pUsed[8] = { false }, eUsed[16] = { false };
 		// 11/25 (owner): no pair with an enemy 8 or more further than that player's nearest enemy (log, area 86: two bots were
 		// paired with enemies 22-24 away while one stood 2-4 from them). Such a player is left over (-> its nearest enemy).
 		float pNear[8];
@@ -5642,7 +5684,7 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 			static int tpPrev = -1; static UINT32 tpF = 0;
 			if (tpF + 1 < g_ppcTraceFrame) tpPrev = -1;
 			tpF = g_ppcTraceFrame;
-			SpkThreat th[12]; const int nt = SpkThreats(ram, rob, estart, *(const float *) &ram[rob + 0x384], th, 12);
+			SpkThreat th[16]; const int nt = SpkThreats(ram, rob, estart, *(const float *) &ram[rob + 0x384], th, 16);   // 12/06: 16 (was 12)
 			int bs = -1; float bsc = 1e30f;
 			for (int j = 0; j < ne; j++)
 			{
@@ -7827,6 +7869,7 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 			{
 				static int jkSt = 0; static UINT32 jkF = 0; static float gX = 0, gZ = 0, nX = 0, nZ = 0;
 				static int jkSpot = -1; static UINT32 jkSpotFlg = 0;
+				static float jkY0 = 0.0f; static UINT32 jkLandF = 0; static bool jkLanded = false;   // 12/06 (owner): B-B right after the landing
 				if (jkWant)
 				{
 					// (a) a recorded spot within 6 of the gate / door being kicked: kick at the spot instead
@@ -7871,7 +7914,7 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 						float along = (gX - px) * nX + (gZ - pz) * nZ;
 						if ((je >= 12 && along < 2.2f) || je > 90)
 						{
-							jkSt = 3; jkF = g_ppcTraceFrame;
+							jkSt = 3; jkF = g_ppcTraceFrame; jkY0 = py; jkLanded = false;
 							// the kick: remember the gate and the camera, for "passed = the camera changed"
 							UINT32 kc = *(const UINT32 *) &ram[0x104150] & 0x7FFFFF;
 							g_cpKx = gX; g_cpKz = gZ; g_cpKicked = true; g_cpBx = px; g_cpBz = pz;
@@ -7882,7 +7925,15 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 					{
 						tx = gX + nX * 2.0f; tz = gZ + nZ * 2.0f; dashMode = 1;
 						jkJump = je < 20; jkBeat = je >= 8 && je < 12;
-						if (je >= 45) jkSt = 0;
+						// 12/06 (owner: "big jump kick, then B-B right away"): landed = back at the take-off height (from frame 16;
+						// at the latest frame 45), then B-B (Beat 4 frames, 4 off, Beat 4 frames - as combo 8), then a new try
+						if (!jkLanded && je >= 16 && (fabsf(py - jkY0) < 0.15f || je >= 45)) { jkLanded = true; jkLandF = g_ppcTraceFrame; }
+						if (jkLanded)
+						{
+							const unsigned le = g_ppcTraceFrame - jkLandF;
+							if (le < 4 || (le >= 8 && le < 12)) jkBeat = true;
+							if (le >= 16) jkSt = 0;
+						}
 					}
 					followMode = 1; gatePush = 1; gateMash = 0; attack = 0; fstate = 0; stucks = 0;
 					g_aiLogA75 = 40 + jkSt;
@@ -12370,6 +12421,7 @@ void CModel3::LoadState(CBlockFile *SaveState)
   SetCROMBank(cromBankReg); // update CROM bank
   SaveState->Read(&securityPtr, sizeof(securityPtr));
   SaveState->Read(ram, 0x800000);
+  if (!g_costumeRandRam) for (UINT32 k = 0; k < 8; k++) ram[(0x0FE0 + k) ^ 3] = 0;   // 12/06: CostumeRandom off - a state saved with it on keeps no looks
   SaveState->Read(backupRAM, 0x20000);
   SaveState->Read(securityRAM, 0x20000);
   SaveState->Read(&midiCtrlPort, sizeof(midiCtrlPort));
@@ -12803,7 +12855,7 @@ void CModel3::RunMainBoardFrame(void)
 			for (unsigned i = 0; i < 8; i++)
 			{
 				UINT16 *t = (UINT16 *) &ram[(0x106E00 + i * 2) ^ 2];
-				if (*t) *t = 0x087F;   // 11/25 (owner): held at 33 (33 << 6 | 0x3F; was 0x18FF = 99)
+				if (*t) *t = 0x18FF;   // 12/06 (owner): held at 99 (99 << 6 | 0x3F; 11/25-12/06 it was 0x087F = 33)
 			}
 		}
 	}
@@ -13319,7 +13371,8 @@ static void SpikeoutNameTagsUpdate(const UINT8 *ram)
 		SpkNameTag &t = nt.t[nt.n];
 		t.slot = (int) node - 1;
 		{ const UINT32 fa = *(const UINT32 *) &ram[0x104114];   // 12/05 (owner: the tag in the costume's colour): fa_player +0xA0 + slot = colour 0-7
-		  t.col = (fa >= 0x100000 && fa < 0x7FFF00) ? (ram[(fa + 0xA0 + t.slot) ^ 3] & 7) : (t.slot & 7); }
+		  t.col = (fa >= 0x100000 && fa < 0x7FFF00) ? (ram[(fa + 0xA0 + t.slot) ^ 3] & 7) : (t.slot & 7);
+		  const UINT8 lk = g_costumeRandRam ? ram[(0x0FE0 + (t.slot & 7)) ^ 3] : 0; if (lk >= 1 && lk <= 16) t.col = lk - 1; }   // 12/06 CostumeRandom: the costume's look 0-15
 		t.hp = (INT16) *(const UINT16 *) &ram[(r + 0x3F02) ^ 2]; t.hpMax = (INT16) *(const UINT16 *) &ram[(r + 0x3F04) ^ 2];   // 12/05 (owner): the HP bar under the name
 		t.sp = ram[(r + 0x3F25) ^ 3];   // 12/05 (owner): the special stock (0-5) as lightning marks right of the bar
 		t.bot = *(const UINT32 *) &ram[rec + 0x2FC] == SPIKEOUT_BOT_MARK;
@@ -14753,7 +14806,7 @@ Result CModel3::LoadGame(const Game &game, const ROMSet &rom_set)
   if (g_spikeoutForceCharP1) InfoLog("ForceCharP1: player 1 is character %u with HP 450 every frame.", (unsigned) g_spikeoutForceCharP1);
   g_spikeoutJrChar = (UINT8) std::max(1, std::min(127, m_config["SpikeJrChar"].ValueAsDefault<int>(4)));   // 11/27: 33 = NORAH (the owner's cheat ID)
   if (g_spikeoutSpikeJr) InfoLog("SpikeJr: players who pick Spike play character %u (4 = Spike Jr).", (unsigned) g_spikeoutJrChar);
-  if (g_spikeoutTimerStop) InfoLog("TimerStop: countdown timers held at 33 with 1-4 players too (5+ always).");
+  if (g_spikeoutTimerStop) InfoLog("TimerStop: countdown timers held at 99 with 1-4 players too (5+ always).");
   g_spikeoutAI = (game.name == "spikeofe" && m_config["AIPlayer"].ValueAsDefault<bool>(false));
   g_nameTagHeight = m_config["NameTagHeight"].ValueAsDefault<float>(0.6f);   // 12/05
   {   // 12/05: how long a satellite target picked with the cursor keys (not locked) is kept = SatelliteInterval (as SimNetBoard)
@@ -14893,7 +14946,7 @@ Result CModel3::LoadGame(const Game &game, const ROMSet &rom_set)
     };
     bool linkApplied = applyPatches("Spikeout8Link", s_spikeout8LinkPatches, sizeof(s_spikeout8LinkPatches) / sizeof(s_spikeout8LinkPatches[0]));
     // 12/05 EnemyClone: its hook in the queue routine (copies only come with 5+ players, so only with the 8-link patches)
-    g_ppcScHook = nullptr; g_enemyCloneRam = nullptr; g_genStopRam = nullptr;
+    g_ppcScHook = nullptr; g_enemyCloneRam = nullptr; g_genStopRam = nullptr; g_costumeRandRam = nullptr;
     if (linkApplied && g_spikeoutEnemyClone && applyPatches("EnemyClone", s_enemyClonePatch, sizeof(s_enemyClonePatch) / sizeof(s_enemyClonePatch[0])))
     {
       g_enemyCloneRam = ram;
@@ -14906,7 +14959,15 @@ Result CModel3::LoadGame(const Game &game, const ROMSet &rom_set)
       g_ppcScHook = SpikeoutEnemyCloneHook;
     }
     if (linkApplied && m_config["Spikeout8Players"].ValueAsDefault<bool>(false))
+    {
       applyPatches("Spikeout8Players", s_spikeout8PlayersPatches, sizeof(s_spikeout8PlayersPatches) / sizeof(s_spikeout8PlayersPatches[0]));
+      // 12/06 CostumeRandom (see SpikeoutCostumeRandom): the col8 cave's "li r0,0" -> sc
+      static const Spikeout8LinkPatch s_costumeRandPatch[] = { { 0x03DC8, 0x38000000, 0x44000002 }, { 0x03DD4, 0x6A430004, 0x44000002 } };
+      g_costumeRandRam = nullptr;
+      // 12/06 later (owner: "stop the random colours, back to the 8: pink purple black white red blue green orange"): off
+      for (UINT32 k = 0; k < 8; k++) ram[(0x0FE0 + k) ^ 3] = 0;   // no look: the colour byte as before
+      if (false && applyPatches("CostumeRandom", s_costumeRandPatch, 2)) { g_costumeRandRam = ram; g_ppcScHook = SpikeoutEnemyCloneHook; }
+    }
     // CostumeSwap (11/14, default on with 8 players): slots 4-7 get new costume colours instead of wrapping round to the
     // 4 ROM colours. Real3D.cpp replaces the upload data. 11/17 (owner): the new colours are made at start-up from the
     // ROM costumes below (no pictures in the exe or in a folder any more; CostumeDir is gone).

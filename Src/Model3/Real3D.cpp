@@ -687,7 +687,8 @@ bool g_costumeSpikeJr = false;                        // 11/23 SpikeJr=1: every 
 static uint32_t s_csHdr[8][10];                       // slot 0-7 piece headers (11/14 col8: was 4-7)
 static const uint8_t *s_csRam = nullptr;              // PPC RAM: the colour bytes fa_player +0xA0 + slot (11/14 col8)
 static const uint16_t *s_csOrig[4][4] = {};           // [character][colour] ROM costume data, texture-FIFO order
-static std::vector<uint16_t> s_csNew[4][4][10];       // [character][new colour - 4][piece], encoded like the FIFO
+static const int CS_NEW = 12;                          // 12/06 CostumeRandom: new looks 4-15 (was 4-7)
+static std::vector<uint16_t> s_csNew[4][CS_NEW][10];  // [character][new look - 4][piece], encoded like the FIFO
 static unsigned s_csHits = 0, s_csMiss = 0;
 static const unsigned CS_PIECE = 21840;               // 128x128 + mipmaps 64..4 in the ROM
 
@@ -712,11 +713,20 @@ static void CsTileWalk(unsigned w, unsigned h, const std::function<void(unsigned
 // red and the hue / saturation of the new colour. Everything else (face, skin) stays as in red.
 // rgb: 640x256 (the dump's layout, the 10 pieces placed by slot 0's headers), 8-bit RGB.
 struct CsNewColour { double hue, satScale, valA, valB; };
-static const CsNewColour kCsNew[4] = {        // colours 4-7: pink, purple, grey (11/14: almost black), white
+static const CsNewColour kCsNew[CS_NEW] = {   // looks 4-7: pink, purple, grey (11/14: almost black), white
   { 330.0 / 360.0, 0.55, 0.20, 0.85 },
   { 275.0 / 360.0, 0.85, 0.00, 0.95 },
   { 0.0,           0.00, 0.03, 0.27 },
   { 0.0,           0.00, 0.45, 0.60 },
+  // 12/06 (owner: new colours, CostumeRandom): 8-15 yellow, lime, mint, cyan, navy, brown, maroon, olive
+  {  55.0 / 360.0, 1.00, 0.15, 0.90 },
+  {  90.0 / 360.0, 0.90, 0.05, 0.90 },
+  { 160.0 / 360.0, 0.80, 0.05, 0.85 },
+  { 188.0 / 360.0, 0.90, 0.10, 0.90 },
+  { 230.0 / 360.0, 0.90, 0.00, 0.45 },
+  {  25.0 / 360.0, 0.80, 0.00, 0.50 },
+  { 350.0 / 360.0, 0.90, 0.00, 0.45 },
+  {  65.0 / 360.0, 0.80, 0.00, 0.50 },
 };
 
 static inline uint8_t Cs5to8(unsigned v) { return (uint8_t) (v * 255 / 31); }
@@ -795,12 +805,12 @@ void Real3DCostumeSwapSetup(const uint32_t hdrSlot0[10], const uint32_t hdr[8][1
   unsigned loaded = 0;
   for (int c = 0; c < 4; c++)
   {
-    for (int k = 0; k < 4; k++)
+    for (int k = 0; k < CS_NEW; k++)
       for (int i = 0; i < 10; i++) s_csNew[c][k][i].clear();
     if (!orig[c][0] || !orig[c][1] || !orig[c][2] || !orig[c][3]) { ErrorLog("CostumeSwap: ROM costumes of %s not found.", names[c]); continue; }
     std::vector<uint8_t> var[4];
     for (int j = 0; j < 4; j++) CsRomPicture(orig[c][j], ppx, ppy, var[j]);
-    for (int k = 0; k < 4; k++)
+    for (int k = 0; k < CS_NEW; k++)
     {
       std::vector<uint8_t> rgb;
       CsRecolor(var, k, rgb);
@@ -808,7 +818,7 @@ void Real3DCostumeSwapSetup(const uint32_t hdrSlot0[10], const uint32_t hdr[8][1
       for (int i = 0; i < 10; i++)
       {
         const unsigned px = 32 * (hdrSlot0[i] & 0x3F) - bx0, py = 32 * ((hdrSlot0[i] >> 7) & 0x1F) - by0;
-        const uint16_t *src = orig[c][k] + (size_t) i * CS_PIECE;
+        const uint16_t *src = orig[c][k & 3] + (size_t) i * CS_PIECE;   // 12/06: looks 8-15 take the ROM top bits / unchanged texels of colour k & 3 (the same in every colour)
         // original levels 128..4 (for the top bit of each texel), linear
         std::vector<uint16_t> ol[6]; unsigned so = 0;
         for (int lv = 0, sz = 128; lv < 6; lv++, sz /= 2)
@@ -865,7 +875,7 @@ void Real3DCostumeSwapSetup(const uint32_t hdrSlot0[10], const uint32_t hdr[8][1
     }
   }
   g_costumeSwap = loaded > 0;
-  InfoLog("CostumeSwap: %u of 16 new costumes made from the ROM", loaded);
+  InfoLog("CostumeSwap: %u of %d new costumes made from the ROM", loaded, 4 * CS_NEW);
 }
 
 static const uint16_t *CostumeSwapData(uint32_t header, const uint16_t *texData)
@@ -879,16 +889,21 @@ static const uint16_t *CostumeSwapData(uint32_t header, const uint16_t *texData)
       {
         uint32_t fa = *(const uint32_t *) &s_csRam[0x104114];                 // fa_player (SDA -0x3eec)
         if (fa >= 0x100000 && fa < 0x7FFF00) col = s_csRam[(fa + 0xA0 + s) ^ 3];
+        const uint8_t lk = s_csRam[(0x0FE0 + s) ^ 3];                         // 12/06 CostumeRandom: the look 0-15 (+1; 0 = none)
+        if (lk >= 1 && lk <= 16) col = lk - 1u;
       }
-      if (col < 4 || col > 7) return texData;                                  // ROM colours 0-3 (or not set): as it is
+      if (col > 15) return texData;                                            // not set: as it is
       for (int c = 0; c < 4; c++)
         for (int k = 0; k < 4; k++)
         {
           if (c == 0 && g_costumeSpikeJr) continue;                            // 11/23: Spike = Jr stays in the ROM colour (1P)
           const uint16_t *o = s_csOrig[c][k];
-          if (!o || s_csNew[c][k][i].empty() || memcmp(texData, o + (size_t) i * CS_PIECE, CS_PIECE * sizeof(uint16_t)) != 0) continue;   // 11/14: the whole piece - the first 64 texels are the same in several colours on some pieces (a grey Spike got a pink waist)
-          if ((s_csHits++ & 63) == 0) InfoLog("CostumeSwap: slot %d piece %d = character %d colour %d (byte %u) -> new colour %d (%u swaps)", s, i, c, k, col, k + 4, s_csHits);
-          return s_csNew[c][k][i].data();
+          if (!o || memcmp(texData, o + (size_t) i * CS_PIECE, CS_PIECE * sizeof(uint16_t)) != 0) continue;   // 11/14: the whole piece - the first 64 texels are the same in several colours on some pieces (a grey Spike got a pink waist)
+          // 12/06: look 0-3 = that ROM colour (the game sent colour byte & 3), 4-15 = a new picture
+          const uint16_t *to = col < 4 ? (s_csOrig[c][col] ? s_csOrig[c][col] + (size_t) i * CS_PIECE : nullptr) : (s_csNew[c][col - 4][i].empty() ? nullptr : s_csNew[c][col - 4][i].data());
+          if (!to) return texData;
+          if ((s_csHits++ & 63) == 0) InfoLog("CostumeSwap: slot %d piece %d = character %d colour %d -> look %u (%u swaps)", s, i, c, k, col, s_csHits);
+          return to;
         }
       if ((s_csMiss++ & 63) == 0) InfoLog("CostumeSwap: slot %d piece %d (colour %u) upload matched no ROM costume (%u)", s, i, col, s_csMiss);
       return texData;

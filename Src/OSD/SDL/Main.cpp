@@ -1170,9 +1170,12 @@ static void DrawNameTags()
     const ImVec2 p0(std::floor(it.x - ts.x * 0.5f), std::floor(it.y - ts.y - pad * 0.5f - gap - barH - barGap));
     dl->AddRectFilled(ImVec2(p0.x - pad, p0.y - pad * 0.5f), ImVec2(p0.x + ts.x + pad, p0.y + ts.y + pad * 0.5f), IM_COL32(0, 0, 0, 140), size * 0.25f);
     // 12/05 (owner: "the name in the costume's colour, black as grey"): red blue green orange pink purple black white
-    static const ImU32 kTagCol[8] = { IM_COL32(240, 64, 64, 255), IM_COL32(80, 130, 255, 255), IM_COL32(64, 210, 90, 255), IM_COL32(255, 150, 40, 255),
-                                      IM_COL32(255, 130, 200, 255), IM_COL32(175, 100, 240, 255), IM_COL32(150, 150, 150, 255), IM_COL32(255, 255, 255, 255) };
-    dl->AddText(font, size, p0, kTagCol[it.t->col & 7], it.t->name);
+    // 12/06 (owner, CostumeRandom): 16 looks - then yellow lime mint cyan navy brown maroon olive (dark ones lighter, to read)
+    static const ImU32 kTagCol[16] = { IM_COL32(240, 64, 64, 255), IM_COL32(80, 130, 255, 255), IM_COL32(64, 210, 90, 255), IM_COL32(255, 150, 40, 255),
+                                       IM_COL32(255, 130, 200, 255), IM_COL32(175, 100, 240, 255), IM_COL32(150, 150, 150, 255), IM_COL32(255, 255, 255, 255),
+                                       IM_COL32(250, 230, 50, 255), IM_COL32(150, 240, 60, 255), IM_COL32(60, 220, 170, 255), IM_COL32(60, 220, 240, 255),
+                                       IM_COL32(100, 120, 235, 255), IM_COL32(180, 120, 70, 255), IM_COL32(200, 70, 100, 255), IM_COL32(180, 180, 70, 255) };
+    dl->AddText(font, size, p0, kTagCol[it.t->col & 15], it.t->name);
     if (it.t->hpMax > 0)
     {
       const float f = std::min(1.0f, std::max(0.0f, (float) it.t->hp / (float) it.t->hpMax));

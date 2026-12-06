@@ -635,7 +635,7 @@ static const Spikeout8LinkPatch s_spikeout8PlayersPatches[] =
   { 0x034DC, 0x00000000, 0x7C7790AE },  // cave: costume colour 0-7 (11/14 col8): lbzx r3, r23, r18
   { 0x034E0, 0x00000000, 0x2C0300FF },  // cave: costume colour 0-7 (11/14 col8): cmpwi r3, 0xff
   { 0x034E4, 0x00000000, 0x4182FFC4 },  // cave: costume colour 0-7 (11/14 col8): beq 0x34a8
-  { 0x034E8, 0x00000000, 0x5463077E },  // cave: costume colour 0-7 (11/14 col8): clrlwi r3, r3, 0x1d
+  { 0x034E8, 0x00000000, 0x48000048 },  // cave: costume colour 0-7 (12/06 order): b 0x3530 (count index = (colour & 7) ^ 4)
   { 0x034EC, 0x00000000, 0x7C8118AE },  // cave: costume colour 0-7 (11/14 col8): lbzx r4, r1, r3
   { 0x034F0, 0x00000000, 0x38840001 },  // cave: costume colour 0-7 (11/14 col8): addi r4, r4, 1
   { 0x034F4, 0x00000000, 0x7C8119AE },  // cave: costume colour 0-7 (11/14 col8): stbx r4, r1, r3
@@ -653,16 +653,18 @@ static const Spikeout8LinkPatch s_spikeout8PlayersPatches[] =
   { 0x03524, 0x00000000, 0x4180FFE0 },  // cave: costume colour 0-7 (11/14 col8): blt 0x3504
   { 0x03528, 0x00000000, 0x38A50001 },  // cave: costume colour 0-7 (11/14 col8): addi r5, r5, 1
   { 0x0352C, 0x00000000, 0x4BFFFFD4 },  // cave: costume colour 0-7 (11/14 col8): b 0x3500
-  { 0x03530, 0x00000000, 0x60000000 },  // cave: costume colour 0-7 (11/14 col8): nop
-  { 0x03534, 0x00000000, 0x60000000 },  // cave: costume colour 0-7 (11/14 col8): nop
-  { 0x03538, 0x00000000, 0x60000000 },  // cave: costume colour 0-7 (11/14 col8): nop
+  { 0x03530, 0x00000000, 0x5463077E },  // cave: costume colour 0-7 (12/06 order): clrlwi r3, r3, 0x1d
+  { 0x03534, 0x00000000, 0x68630004 },  // cave: costume colour 0-7 (12/06 order): xori r3, r3, 4
+  { 0x03538, 0x00000000, 0x4BFFFFB4 },  // cave: costume colour 0-7 (12/06 order): b 0x34ec
   // 11/14 (user) col8: same-character colours go 0-7 = red blue green orange pink purple black white in pick order, any slot.
+  // 12/06 (owner): the pick order is now pink violet black white red blue green orange - the cave walks its pick index
+  // 0-7 as before and stores colour = index ^ 4 (0x3DD4), counting the colours in use the same way (0x34E8 -> 0x3530).
   // The ROM costume table has 4 colours: it is read with colour & 3; the emulator swaps colours 4-7 to the new ones (Real3D).
   // A new pick clears LASTTEX[slot] (0x3C24) so the costume is sent again even when colour & 3 is unchanged.
   { 0x03DC8, 0x00000000, 0x38000000 },  // cave col8: li r0, 0
   { 0x03DCC, 0x00000000, 0x56C2103A },  // cave col8: slwi r2, r22, 2
   { 0x03DD0, 0x00000000, 0x90023C20 },  // cave col8: stw r0, 0x3c20(r2)
-  { 0x03DD4, 0x00000000, 0x38720000 },  // cave col8: addi r3, r18, 0
+  { 0x03DD4, 0x00000000, 0x6A430004 },  // cave col8 (12/06 order): xori r3, r18, 4
   { 0x03DD8, 0x00000000, 0x4806F838 },  // cave col8: b 0x73610
   { 0x5B3F0, 0x5463103A, 0x5463173A },  // col8: costume table index = colour & 3 (rlwinm r3,r3,2,28,29)
   { 0x7343C, 0x5463103A, 0x5463173A },  // col8: costume table index = colour & 3 (join)
