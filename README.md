@@ -7,7 +7,7 @@
 **Start a host in the launcher, pick a slot in the lobby, and play.**
 **StreamReceiver, XinputReceiver and ViGEmBus are no longer needed.**
 
-> Build 20261205 / PonLuncher 3.0.5
+> Build 20261206 / PonLuncher 3.0.5
 
 ---
 
