@@ -1095,7 +1095,7 @@ using New3D::g_spkEyeVp;
 // 12/05 (owner): name tags over the players' heads (Model3.cpp SpikeoutNameTagsUpdate fills g_spkNameTags each frame).
 // Drawn with ImGui into our window (F4 here) and into the stream picture (F4 on the stream client -> META_NAMES).
 // ini NameTags = 0: off at start; NameTagSelf = 0: not over our own player.
-struct SpkNameTag { float pos[3]; int slot; bool bot; char name[132]; int col; };   // col: costume colour 0-7 (12/05)
+struct SpkNameTag { float pos[3]; int slot; bool bot; char name[132]; int col; int hp, hpMax; int sp; };   // col: costume colour 0-7; hp / hpMax: Rob +0x3F02 / +0x3F04; sp: special stock +0x3F25 (12/05)
 struct SpkNameTags { uint32_t f; int n; int self; float cam[3], itr[3]; SpkNameTag t[8]; };
 extern SpkNameTags g_spkNameTags;
 extern SpkNameTags g_spkNameTagHist[4];
@@ -1165,12 +1165,35 @@ static void DrawNameTags()
     // 12/05 (owner: "just above the head, whatever the camera does"): it.y is the top of the head on the screen; the tag
     // sits the same few pixels above it at any camera angle / distance
     const float gap = size * 0.35f;
-    const ImVec2 p0(std::floor(it.x - ts.x * 0.5f), std::floor(it.y - ts.y - pad * 0.5f - gap));
+    // 12/05 (owner): a small HP bar under the name - green over 50 %, yellow over 25 %, red below; the name goes up by its height
+    const float barH = std::max(3.0f, std::floor(size * 0.18f)), barW = std::max(ts.x * 0.8f, size * 2.5f), barGap = std::max(2.0f, std::floor(size * 0.12f));
+    const ImVec2 p0(std::floor(it.x - ts.x * 0.5f), std::floor(it.y - ts.y - pad * 0.5f - gap - barH - barGap));
     dl->AddRectFilled(ImVec2(p0.x - pad, p0.y - pad * 0.5f), ImVec2(p0.x + ts.x + pad, p0.y + ts.y + pad * 0.5f), IM_COL32(0, 0, 0, 140), size * 0.25f);
     // 12/05 (owner: "the name in the costume's colour, black as grey"): red blue green orange pink purple black white
     static const ImU32 kTagCol[8] = { IM_COL32(240, 64, 64, 255), IM_COL32(80, 130, 255, 255), IM_COL32(64, 210, 90, 255), IM_COL32(255, 150, 40, 255),
                                       IM_COL32(255, 130, 200, 255), IM_COL32(175, 100, 240, 255), IM_COL32(150, 150, 150, 255), IM_COL32(255, 255, 255, 255) };
     dl->AddText(font, size, p0, kTagCol[it.t->col & 7], it.t->name);
+    if (it.t->hpMax > 0)
+    {
+      const float f = std::min(1.0f, std::max(0.0f, (float) it.t->hp / (float) it.t->hpMax));
+      const ImVec2 b0(std::floor(it.x - barW * 0.5f), std::floor(p0.y + ts.y + pad * 0.5f + barGap));
+      const ImVec2 b1(b0.x + std::floor(barW), b0.y + barH);
+      const ImU32 c = f > 0.5f ? IM_COL32(60, 220, 80, 255) : (f > 0.25f ? IM_COL32(250, 210, 40, 255) : IM_COL32(240, 50, 50, 255));
+      dl->AddRectFilled(ImVec2(b0.x - 1, b0.y - 1), ImVec2(b1.x + 1, b1.y + 1), IM_COL32(0, 0, 0, 170));
+      if (f > 0.0f) dl->AddRectFilled(b0, ImVec2(b0.x + std::max(1.0f, std::floor(barW * f)), b1.y), c);
+      // 12/05 (owner): the special stock as small yellow lightning marks right of the bar (3 = three marks; 0-5)
+      const int sp = std::min(5, std::max(0, it.t->sp));
+      const float bh = std::max(7.0f, std::floor(size * 0.5f)), bw = bh * 0.6f, cy = (b0.y + b1.y) * 0.5f;
+      static const float kBolt[6][2] = { { 0.62f, 0.0f }, { 0.08f, 0.56f }, { 0.44f, 0.56f }, { 0.30f, 1.0f }, { 0.92f, 0.42f }, { 0.54f, 0.42f } };
+      for (int k = 0; k < sp; k++)
+      {
+        const float x0 = b1.x + 3.0f + k * (bw + 1.0f), y0 = cy - bh * 0.5f;
+        ImVec2 pts[6];
+        for (int j = 0; j < 6; j++) pts[j] = ImVec2(x0 + kBolt[j][0] * bw, y0 + kBolt[j][1] * bh);
+        dl->AddConcavePolyFilled(pts, 6, IM_COL32(255, 220, 40, 255));
+        dl->AddPolyline(pts, 6, IM_COL32(0, 0, 0, 200), ImDrawFlags_Closed, 1.0f);
+      }
+    }
   }
   dl->PopClipRect();
 }

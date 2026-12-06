@@ -532,14 +532,30 @@ struct EnemyCloneState
 	INT32 oweA, oweB; UINT32 lastA, lastB;   // kills to take back (an enemy whose copy is still to come)
 	INT32 oweC; UINT32 lastC;               // the same for 0x104069 (script 01 01 05)
 	INT32 oweArea;                          // the area the kills above are owed in
+	INT32 holdQ;                            // 12/05: game frames the queue has been held (TOO MANY ROB OPEN)
 	INT32 give;                              // kills to add (a line whose next copy never came)
+	// 12/06 generator copies (SpikeoutGenCopyTick)
+	INT32 genN;                              // generators the area's list (02 28 00) set: 1..genN are the script's
+	UINT32 lastMask;                         // the generator mask (+0x19C) last frame
+	UINT8 copyOf[32];                        // copy generator c: its original + 1 (0 = not a copy)
+	UINT8 copyIdx[32];                       // original o: its copy generator (0 = none)
+	UINT8 paused[32];                        // copy c held back this frame (too few enemy slots)
+	UINT8 wasCopy[32];                       // index c was a copy in this area (its enemies' kills don't count)
+	UINT32 lastPtr[32];                      // copy c's list position last frame
 	UINT32 sync;                             // game frames seen (calls from 0x5ABB4)
+	// 12/06 (owner): a player opened a door (any door, any area) -> the copies go for the rest of the area visit
+	INT32 doorArea;                          // the area the snapshot below is of (-1 = none yet)
+	UINT32 doorAtEntry[5];                   // doors (1..128) already open / passed when the area began
+	INT32 doorStop;                          // a door was opened in this area: no copies, copy enemies beaten
 };
 static EnemyCloneState g_enemyClone;
 static void SpikeoutEnemyCloneReset()
 {
+	const INT32 genN = g_enemyClone.genN;   // 12/06: the area's generator list can be set while no one is in the game
 	memset(&g_enemyClone, 0, sizeof(g_enemyClone));
 	for (int s = 0; s < 16; s++) g_enemyClone.slotRem[s] = -1;
+	g_enemyClone.genN = genN;
+	g_enemyClone.doorArea = -1;
 }
 // 12/05 (owner: "bosses make no copies" - a boss came back several times, its "HERE COMES THE BOSS" frames ran the game
 // out of viewports: PMG ERROR TOO MANY VIEWPORT, 0xCD74, and the game stops there): a boss isn't always class 4+ - e.g.
@@ -560,7 +576,183 @@ static bool SpikeoutEnemyCloneIsBoss(UINT32 id, UINT32 cls)
 	return false;
 }
 static bool g_spikeoutEnemyClone = true;
+static bool g_queueHold = false;      // 12/05: the tick holds the spawn queue this frame (the hook gives the routine an empty head)
 static bool g_copyFreeKill = false;   // 12/05: the tick listed copies to beat at 0x0F80 (the hook runs the cave 0x0E5C)
+// 12/06 (owner: "copy the generators", 1 copy each, their enemies' kills don't count): the game's generators (read at
+// 0x5AC7C-0x5B0F4): fa_scenario +0x19C = the running mask (generator g = bit 31-g, g 1..31), +0x19C + 4g = its list
+// position (entries of 0x14: +0 HP, +2 type, +3 class, +4 id, +0xB spawn point (0xFF = near a player), +0xE player-count
+// mask; the word after an entry: -1 = the end (the generator clears its bit and its position), -2 = go on at the
+// pointer after it). A generator puts its next enemy in only when its last one is gone (no slot with fa_enemy +0x27C =
+// g, none queued with +0x1D = g) and the spawn point's timer is 0. The script's 02 28 00 fills positions 1..n from a
+// list (0x5DD04, hooked to note n), 02 28 01 / 02 sets / clears bits, 02 28 03 clears the mask (stop all).
+// A copy = a free generator (above n) given the original's position when the original starts (its bit comes on), with
+// any number of players (12/06 owner; first 5+ only); generators with a boss in their list (SpikeoutEnemyCloneIsBoss) get none. The game runs it as its own,
+// so its enemies come one at a time with the spawn point timers. The copy stops when the original is stopped by the
+// script (bit off, position kept), and ends by itself at its list's end. It is held back (bit off) while fewer than
+// 2 enemy slots stay free after the queue. The script's "generators done" check (0x5C448, hooked at 0x5C450) sees an
+// original as running while its copy runs or a copy's enemy is alive.
+static void SpikeoutGenCopyTick(UINT8 *ram, UINT32 scen, UINT32 head, UINT32 tail, UINT32 ring, UINT32 ringEnd, UINT32 used)
+{
+	EnemyCloneState &E = g_enemyClone;
+	auto w = [ram](UINT32 a) -> UINT32 { return *(const UINT32 *) &ram[a]; };
+	auto h = [ram](UINT32 a) -> UINT32 { return *(const UINT16 *) &ram[a ^ 2]; };
+	auto bit = [](int g) -> UINT32 { return 0x80000000u >> g; };
+	const UINT32 maskA = scen + 0x19C;
+	UINT32 mask = w(maskA);
+	const unsigned players = (unsigned) __builtin_popcount(w(0x140128));
+	if (E.genN <= 0)   // not seen the list being set (a state from before): the last position in use
+		for (int g = 31; g >= 1; g--) if (w(maskA + 4 * (UINT32) g) != 0 && !E.copyOf[g]) { E.genN = g; break; }
+	// 12/06 (owner: Door#1 / #11 / #12 opened -> no copies; "all door gates"): a door a player opened in this area (the
+	// door work entry *(0x10411C) + 0x7EC + id*0x18 gets 0x04000000 gone through / 0x00000400 held open - as
+	// SpikeoutDoorPassed; doors already so when the area began don't count) ends the copies for the rest of the visit
+	{
+		const int areaNow = ram[0x10402D ^ 3];
+		const UINT32 dw = w(0x10411C) & 0x7FFFFF;
+		unsigned cnt = (dw >= 0x10000 && dw < 0x700000) ? h(dw + 0x800) : 0;
+		if (cnt > 128) cnt = 0;
+		auto open = [&](unsigned id) { return (w(dw + 0x7EC + id * 0x18) & (0x04000000u | 0x00000400u)) != 0; };
+		if (E.doorArea != areaNow)
+		{
+			E.doorArea = areaNow; E.doorStop = 0;
+			// 12/06 (owner: area 29 stuck at 18 of 20 kills): a copy index from the area before is no copy here - the new area's
+			// script may use it for its own generator, whose enemies' kills must count. Only copies still running keep it.
+			for (int c = 1; c < 32; c++) if (!E.copyOf[c]) E.wasCopy[c] = 0;
+			memset(E.doorAtEntry, 0, sizeof(E.doorAtEntry));
+			for (unsigned id = 1; id <= cnt; id++) if (open(id)) E.doorAtEntry[id >> 5] |= 1u << (id & 31);
+		}
+		else if (!E.doorStop)
+			for (unsigned id = 1; id <= cnt; id++)
+				if (open(id) && !(E.doorAtEntry[id >> 5] & (1u << (id & 31))))
+				{
+					E.doorStop = 1;
+					printf("[GenCopy] area %d Door#%u opened: copies removed\n", areaNow, id);
+					break;
+				}
+	}
+	// copies the script took back (its list now reaches them) / that ended or were stopped
+	for (int c = 1; c < 32; c++)
+	{
+		if (!E.copyOf[c]) continue;
+		const int o = E.copyOf[c] - 1;
+		const UINT32 pc = w(maskA + 4 * (UINT32) c);
+		bool drop = false;
+		if (c <= E.genN) { drop = true; E.wasCopy[c] = 0; }   // the script's own generator now: leave it alone
+		else if (E.doorStop) drop = true;                       // a door was opened (12/06)
+		else if (pc == 0) drop = true;                          // its list ended
+		else if (!(mask & bit(o)) && w(maskA + 4 * (UINT32) o) != 0) drop = true;   // the original stopped by the script
+		if (drop)
+		{
+			if (c > E.genN) { mask &= ~bit(c); *(UINT32 *) &ram[maskA + 4 * (UINT32) c] = 0; }
+			E.copyOf[c] = 0; E.paused[c] = 0; if (E.copyIdx[o] == c) E.copyIdx[o] = 0;
+			continue;
+		}
+		// an entry the generator skipped (not for this player count, 0x5AD74): +0x2D4 / 0x104069 went up - taken back
+		if (pc != E.lastPtr[c])
+		{
+			const UINT32 e = E.lastPtr[c] & 0x7FFFFF;
+			const unsigned n = ram[0x106180 ^ 3];
+			if (e >= 0x10000 && e < 0x7FF000 && n >= 1 && n <= 8 && !((ram[(e + 0xE) ^ 3] >> (n - 1)) & 1)) { E.oweB++; E.oweC++; }
+			E.lastPtr[c] = pc;
+		}
+	}
+	// new originals: a bit that came on (1..genN), any player count, no copy yet
+	if (players >= 1 && !E.doorStop)   // 12/06 (owner): at any player count (was 5+); none once a door was opened (area 29 too, 12/06)
+		for (int o = 1; o < 32 && o <= E.genN; o++)
+		{
+			if (!(mask & bit(o)) || (E.lastMask & bit(o)) || E.copyIdx[o] || E.copyOf[o]) continue;
+			const UINT32 po = w(maskA + 4 * (UINT32) o);
+			if (po == 0) continue;
+			bool boss = false;
+			UINT32 e = po & 0x7FFFFF;
+			for (int k = 0; k < 64 && !boss; k++)
+			{
+				if (e < 0x10000 || e >= 0x7FF000) break;
+				if (SpikeoutEnemyCloneIsBoss(h(e + 4), ram[(e + 3) ^ 3])) boss = true;
+				const UINT32 nx = w(e + 0x14);
+				if (nx == 0xFFFFFFFFu) break;
+				e = (nx == 0xFFFFFFFEu) ? (w(e + 0x18) & 0x7FFFFF) : e + 0x14;
+			}
+			if (boss) continue;
+			int c = 31;
+			for (; c > E.genN; c--) if (!E.copyOf[c] && !(mask & bit(c)) && w(maskA + 4 * (UINT32) c) == 0) break;
+			if (c <= E.genN)   // no position that is 0: any free one above the list
+				for (c = 31; c > E.genN; c--) if (!E.copyOf[c] && !(mask & bit(c))) break;
+			if (c <= E.genN) continue;   // none free
+			*(UINT32 *) &ram[maskA + 4 * (UINT32) c] = po;
+			ram[(scen + 0x21F + (UINT32) c) ^ 3] = 0;
+			ram[(scen + 0x2B4 + (UINT32) c) ^ 3] = ram[(scen + 0x2B4 + (UINT32) o) ^ 3];
+			mask |= bit(c);
+			E.copyOf[c] = (UINT8) (o + 1); E.copyIdx[o] = (UINT8) c; E.wasCopy[c] = 1; E.paused[c] = 0; E.lastPtr[c] = po;
+			printf("[GenCopy] generator %d started: copy generator %d (%u players)\n", o, c, players);
+		}
+	// held back while there is no room for their enemy (below)
+	int queued = 0;
+	if (head >= ring && head < ringEnd && tail >= ring && tail < ringEnd)
+	{
+		queued = (int) (((tail + (ringEnd - ring) - head) % (ringEnd - ring)) / 0x28);
+		if (queued == 0) queued = (int) ((ringEnd - ring) / 0x28);
+	}
+	const int firstR = (w(0x5ABE4) == 0x4BFA849Cu) ? 4 : 0;
+	int freeR = 0;
+	for (int s = firstR; s < 16; s++) if (!(used >> (31 - s) & 1)) freeR++;
+	// 12/06 (test: area 84, 7 generators + 7 copies for 12 slots - the queue was held again and again): a slot is kept
+	// for every running original whose enemy isn't out yet (none in a slot with fa_enemy +0x27C = it, none queued with
+	// +0x1D = it), so the originals' enemies always find one
+	const UINT32 fe = w(0x104118) & 0x7FFFFF;
+	auto enemyOut = [&](int g) -> bool   // generator g's enemy is in a slot (fa_enemy +0x27C) or queued (+0x1D)
+	{
+		if (fe >= 0x10000 && fe < 0x7FF000)
+			for (int s = 0; s < 16; s++) if ((used >> (31 - s) & 1) && ram[(fe + 0x27C + (UINT32) s) ^ 3] == (UINT8) g) return true;
+		for (int k = 0; k < queued; k++)
+		{
+			UINT32 a = head + 0x28 * (UINT32) k; if (a >= ringEnd) a -= ringEnd - ring;
+			if (ram[(scen + (a - (w(0x10413C))) + 0x1D) ^ 3] == (UINT8) g) return true;
+		}
+		return false;
+	};
+	int waitOrig = 0;
+	for (int o = 1; o < 32 && o <= E.genN; o++)
+		if ((mask & bit(o)) && !E.copyOf[o] && w(maskA + 4 * (UINT32) o) != 0 && !enemyOut(o)) waitOrig++;
+	// 12/06 (owner, screen: "scenario error!! too many to open enemy (enemy_group_control)"): the generators write
+	// their enemies into the spawn queue (fa_scenario +0x58, 8 records of 0x28, head +0x48 / tail +0x198) all in one
+	// frame, one per generator whose last enemy is gone; when the tail would reach the head (an 8th record) the game
+	// prints that (0x5B0F8) and drops that frame's whole batch. So a copy that would put an enemy in (none of its own
+	// out) is let run only while there is room for it: 7 - queued - the originals waiting to put theirs in; the same
+	// for the enemy slots (free slots - queued - those originals). The rest wait (bit off) for a later frame.
+	const int qRoom = (int) ((ringEnd - ring) / 0x28) - 1 - queued - waitOrig;
+	const int sRoom = freeR - queued - waitOrig;
+	int room = qRoom < sRoom ? qRoom : sRoom;
+	for (int c = 1; c < 32; c++)
+	{
+		if (!E.copyOf[c]) continue;
+		bool on;
+		if (enemyOut(c)) on = true;   // its enemy is out: it puts nothing in this frame
+		else if (room > 0) { on = true; room--; }
+		else on = false;
+		if (on) { mask |= bit(c); E.paused[c] = 0; }
+		else { mask &= ~bit(c); E.paused[c] = 1; }
+	}
+	*(UINT32 *) &ram[maskA] = mask;
+	E.lastMask = mask;
+}
+// the script's "generators done" check reads the mask here: an original counts as running while its copy runs (or is
+// held back) or a copy's enemy is alive (12/06)
+static UINT32 SpikeoutGenCopyMaskForCheck(UINT8 *ram, UINT32 scen)
+{
+	EnemyCloneState &E = g_enemyClone;
+	UINT32 m = *(const UINT32 *) &ram[scen + 0x19C];
+	const UINT32 fe = *(const UINT32 *) &ram[0x104118] & 0x7FFFFF;
+	const UINT32 used = *(const UINT32 *) &ram[scen + 0x44];
+	for (int c = 1; c < 32; c++)
+	{
+		if (!E.copyOf[c]) continue;
+		bool on = (m & (0x80000000u >> c)) || E.paused[c];
+		if (!on && fe >= 0x10000 && fe < 0x7FF000)
+			for (int s = 0; s < 16 && !on; s++) if ((used >> (31 - s) & 1) && ram[(fe + 0x27C + (UINT32) s) ^ 3] == (UINT8) c) on = true;
+		if (on) m |= 0x80000000u >> (E.copyOf[c] - 1);
+	}
+	return m;
+}
 static void SpikeoutEnemyCloneTick(UINT8 *ram)
 {
 	EnemyCloneState &E = g_enemyClone;
@@ -593,13 +785,17 @@ static void SpikeoutEnemyCloneTick(UINT8 *ram)
 	}
 	const UINT32 used = w(scen + 0x44);
 	const unsigned players = (unsigned) __builtin_popcount(w(0x140128));
-	const int copies = players > 8 ? 4 : (players > 4 ? (int) players - 4 : 0);
+	// 12/06 (owner: "copy the generators"): enemies make no copies any more - the generators are copied instead
+	// (SpikeoutGenCopyTick, below); this part keeps the kill counts, picture places and queue for their enemies
+	const int copies = 0;
+	(void) players;
 	const int areaNow = ram[0x10402D ^ 3];
 	// a copy put in that never showed up in 900 frames (the game dropped its queue): its line ends here - the kill held
 	// back for it counts now (only in the same area; after the area changed the count is another one)
 	for (int i = 0; i < s_tagN; i++) if ((s_tag[i].age += step > 1000 ? 1000 : (int) step) > 900) { if (s_tag[i].area == areaNow) E.give++; s_tag[i] = s_tag[--s_tagN]; i--; }
 	// a copy kept waiting 900 frames (no picture place for it, below): its line ends there, the same way
 	for (int i = 0; i < s_pendN; i++) if (++s_pend[i].age > 900) { if (s_pend[i].area == areaNow) E.give++; for (int j = i + 1; j < s_pendN; j++) s_pend[j - 1] = s_pend[j]; s_pendN--; i--; }
+	SpikeoutGenCopyTick(ram, scen, head, tail, ring, ringEnd, used);
 	// 1. the enemy slots
 	for (int s = 0; s < 16; s++)
 	{
@@ -631,6 +827,9 @@ static void SpikeoutEnemyCloneTick(UINT8 *ram)
 			s_slotHp[s] = hp; s_slotCopy[s] = false;
 			const bool boss = SpikeoutEnemyCloneIsBoss(id, cls);
 			s_slotRem[s] = boss ? -2 : copies;
+			// 12/06: an enemy of a copy generator (fa_enemy +0x27C + slot = the generator it came from)
+			{ const UINT32 fe = w(0x104118) & 0x7FFFFF; const unsigned g = (fe >= 0x10000 && fe < 0x7FF000) ? ram[(fe + 0x27C + (UINT32) s) ^ 3] : 0;
+			  if (!boss && g >= 1 && g < 32 && (int) g > E.genN && E.wasCopy[g]) s_slotCopy[s] = true; }   // 12/06: never one of the script's own (1..genN)
 			if (!boss)
 				for (int i = 0; i < s_tagN; i++)
 					if (s_tag[i].w14 == s_slotWord[s]) { s_slotRem[s] = s_tag[i].rem; s_slotCopy[s] = true; s_tag[i] = s_tag[--s_tagN]; break; }
@@ -639,6 +838,8 @@ static void SpikeoutEnemyCloneTick(UINT8 *ram)
 		if (hp > s_slotHp[s]) s_slotHp[s] = hp;
 		if (hp > 0) continue;
 		s_slotDead[s] = true;
+		// 12/06 (owner: copy generators' enemies don't count): its kills are taken back (as below)
+		if (s_slotCopy[s] && s_slotRem[s] == 0) { s_oweA++; s_oweB++; E.oweC++; }
 		// 12/05 (owner: an area's "kills >= nn" = the nn enemies AND all their copies): a beaten enemy whose copy is still
 		// to come doesn't count yet (its kill is taken back); the last one of the line (no copy after it) counts - so the
 		// line counts once, when its last copy is beaten. Bosses / 4 or fewer players (no copies) count at once.
@@ -732,6 +933,73 @@ static void SpikeoutEnemyCloneTick(UINT8 *ram)
 			}
 		}
 	}
+	// 12/06 (owner): a door was opened in this area (SpikeoutGenCopyTick) - the copy generators' enemies still alive are
+	// beaten the same way (0x225B8 + the fall); their kills are taken back as usual. One still queued is beaten once it
+	// is in a slot and looked at.
+	if (E.doorStop)
+	{
+		int n = 0;
+		if (g_copyFreeKill) while (n < 16 && w(0x0F80 + 4 * n) != 0) n++;   // the list above goes on
+		for (int s2 = 0; s2 < 16 && n < 16; s2++)
+		{
+			if (!(used >> (31 - s2) & 1) || !E.slotCopy[s2] || s_slotRem[s2] == -1) continue;
+			const UINT32 rb = 0x1A0000 + (UINT32) (4 + s2) * 0x4000;
+			const UINT32 w0 = w(rb);
+			if ((w0 & 3) != 3 || (w0 & 0x04000000u) || (INT16) h(rb + 0x3F02) <= 0) continue;
+			bool listed = false; for (int j = 0; j < n; j++) if (w(0x0F80 + 4 * j) == rb) listed = true;
+			if (listed) continue;
+			*(UINT32 *) &ram[0x0F80 + 4 * n++] = rb;
+			if (s_slotRem[s2] > 0) s_slotRem[s2] = 0;
+		}
+		*(UINT32 *) &ram[0x0F80 + 4 * n] = 0;
+		if (n > 0) g_copyFreeKill = true;
+	}
+	// 12/05 (owner: TOO MANY ROB OPEN!!! - a boss wave came wrong): the queue routine puts each queued enemy in a free enemy
+	// slot (8-link: Rob 4-15) and, when they run out, prints "TOO MANY ROB OPEN!!! (enemy open control)" and DROPS the rest
+	// of the queue (0x5AC4C). Copies fill those slots. Now, when more enemies are queued than slots are free and copies are
+	// alive: the queue is held (the routine sees an empty queue this frame; at most 600 game frames, then as the game does)
+	// and as many copies as are missing are beaten (as above: 0x225B8 + the fall); enemies already falling count as free.
+	g_queueHold = false;
+	if (head >= ring && head < ringEnd && ((head - ring) % 0x28) == 0 && tail >= ring && tail < ringEnd)
+	{
+		int queued = (int) (((tail + (ringEnd - ring) - head) % (ringEnd - ring)) / 0x28);
+		if (queued == 0) queued = (int) ((ringEnd - ring) / 0x28);
+		const int firstR = (w(0x5ABE4) == 0x4BFA849Cu) ? 4 : 0;
+		int freeR = 0, dying = 0, liveCopies = 0;
+		for (int s2 = firstR; s2 < 16; s2++)
+		{
+			if (!(used >> (31 - s2) & 1)) { freeR++; continue; }
+			const UINT32 rb = 0x1A0000 + (UINT32) (4 + s2) * 0x4000;
+			const UINT32 w0 = w(rb);
+			if ((w0 & 0x04000000u) || (INT16) h(rb + 0x3F02) <= 0) { dying++; continue; }
+			if ((w0 & 3) == 3 && E.slotCopy[s2] && s_slotRem[s2] != -1) liveCopies++;
+		}
+		if (queued > freeR && (liveCopies > 0 || dying > 0) && E.holdQ < 600)
+		{
+			g_queueHold = true;
+			E.holdQ++;
+			int need = queued - freeR - dying;
+			int n = 0;
+			if (g_copyFreeKill) while (n < 16 && w(0x0F80 + 4 * n) != 0) n++;   // the list above goes on
+			for (int s2 = 15; s2 >= firstR && need > 0 && n < 16; s2--)
+			{
+				if (!(used >> (31 - s2) & 1) || !E.slotCopy[s2] || s_slotRem[s2] == -1) continue;
+				const UINT32 rb = 0x1A0000 + (UINT32) (4 + s2) * 0x4000;
+				const UINT32 w0 = w(rb);
+				if ((w0 & 3) != 3 || (w0 & 0x04000000u) || (INT16) h(rb + 0x3F02) <= 0) continue;
+				bool listed = false; for (int j = 0; j < n; j++) if (w(0x0F80 + 4 * j) == rb) listed = true;
+				if (listed) continue;
+				*(UINT32 *) &ram[0x0F80 + 4 * n++] = rb;
+				if (s_slotRem[s2] > 0) s_slotRem[s2] = 0;
+				need--;
+			}
+			*(UINT32 *) &ram[0x0F80 + 4 * n] = 0;
+			if (n > 0) g_copyFreeKill = true;
+			if (E.holdQ == 1) printf("[EnemyClone] %d enemies queued, %d slots free: the queue waits, copies are beaten\n", queued, freeR);
+		}
+		else if (queued <= freeR) E.holdQ = 0;
+	}
+	else E.holdQ = 0;
 	// 3. put a copy in
 	if (s_pendN == 0 || head != 0 || s_tagN >= 32) return;
 	const int first = (w(0x5ABE4) == 0x4BFA849Cu) ? 4 : 0;
@@ -776,6 +1044,47 @@ static void SpikeoutEnemyCloneTick(UINT8 *ram)
 			if (!held && freeP < 2) return;
 		}
 	}
+	// 12/05 (owner: a copy came where another copy stood, was pushed a little and went through the wall - the area could not
+	// be finished): a copy goes in only when nobody (enemy or player, Rob 0-19 in use) stands within 1.2 (x / z, height
+	// within 2) of its spawn point; else it waits (900 frames at most, above)
+	{
+		const Pend &pp = s_pend[0];
+		float sx = pp.x, sy = pp.y, sz = pp.z;
+		if (pp.hasRec) { memcpy(&sx, &pp.rec[1], 4); memcpy(&sy, &pp.rec[2], 4); memcpy(&sz, &pp.rec[3], 4); }
+		for (int r2 = 0; r2 < 20; r2++)
+		{
+			const UINT32 rb = 0x1A0000 + (UINT32) r2 * 0x4000;
+			if (!(w(rb) & 1)) continue;
+			const float rx = *(const float *) &ram[rb + 0x380], ry = *(const float *) &ram[rb + 0x384], rz = *(const float *) &ram[rb + 0x388];
+			const float dx = rx - sx, dz = rz - sz;
+			if (dx * dx + dz * dz < 1.2f * 1.2f && std::fabs(ry - sy) < 2.0f) return;
+		}
+	}
+	// 12/06 (owner: copies still came on top of one another): the generator (0x5AEF4-0x5AF54) puts an enemy at a spawn
+	// point only when that point's timer (fa_scenario +0x244 + point, 64 bytes, -1 each frame at 0x5B124) is 0, and sets
+	// it to 100 - so two enemies never come at one point within 100 frames. Copies do the same: the point = the entry of
+	// the area's point table (*(+0x21C), 16 bytes each: x / y / z, -1 = end) at the copy's spawn place (x / z within 0.5);
+	// a copy at a place that is no point (a queued-list enemy) doesn't wait.
+	int spawnPt = -1;
+	{
+		const Pend &pp = s_pend[0];
+		float sx = pp.x, sz = pp.z;
+		if (pp.hasRec) { memcpy(&sx, &pp.rec[1], 4); memcpy(&sz, &pp.rec[3], 4); }
+		const UINT32 pt = w(scen + 0x21C) & 0x7FFFFF;
+		if (pt >= 0x10000 && pt < 0x7FF000)
+		{
+			float best = 0.5f * 0.5f;
+			for (int i = 0; i < 64; i++)
+			{
+				const UINT32 e = pt + (UINT32) i * 0x10;
+				if (w(e) == 0xFFFFFFFFu) break;
+				const float dx = *(const float *) &ram[e] - sx, dz = *(const float *) &ram[e + 8] - sz;
+				if (dx * dx + dz * dz < best) { best = dx * dx + dz * dz; spawnPt = i; }
+			}
+		}
+		if (spawnPt >= 0 && ram[(scen + 0x244 + (UINT32) spawnPt) ^ 3] != 0) return;
+	}
+	if (spawnPt >= 0) ram[(scen + 0x244 + (UINT32) spawnPt) ^ 3] = 100;
 	const Pend p = s_pend[0];
 	for (int i = 1; i < s_pendN; i++) s_pend[i - 1] = s_pend[i];
 	s_pendN--;
@@ -832,16 +1141,36 @@ static void SpikeoutGenStopList(UINT8 *ram)
 static bool SpikeoutEnemyCloneHook(UINT32 pc)
 {
 	if (pc == 0x0E04 && g_genStopRam) { SpikeoutGenStopList(g_genStopRam); return true; }
+	// 12/06 generator copies: 02 28 00 (the area's generator list, r18 = list - its "addi r18,r18,-4" is the sc) - its length noted
+	if (pc == 0x5DD04 && g_enemyCloneRam)
+	{
+		const UINT32 r18 = ppc_get_gpr(18);
+		int n = 0;
+		for (UINT32 a = r18 & 0x7FFFFC; n < 31 && a + 4 * (UINT32) n < 0x7FFFFC; n++) if (*(const UINT32 *) &g_enemyCloneRam[a + 4 * (UINT32) n] == 0xFFFFFFFFu) break;
+		g_enemyClone.genN = n;
+		ppc_set_gpr(18, r18 - 4);
+		return true;
+	}
+	// the script's "generators done" check (0x5C448): its "lwz r4,0x19C(r12)" is the sc
+	if (pc == 0x5C450 && g_enemyCloneRam)
+	{
+		ppc_set_gpr(4, SpikeoutGenCopyMaskForCheck(g_enemyCloneRam, ppc_get_gpr(12) & 0x7FFFFF));
+		return true;
+	}
 	if (pc != 0x5ABB4 || !g_enemyCloneRam) return false;
-	g_copyFreeKill = false;
+	g_copyFreeKill = false; g_queueHold = false;
 	SpikeoutEnemyCloneTick(g_enemyCloneRam);
-	if (g_copyFreeKill) { g_copyFreeKill = false; ppc_jump(0x0E5C); return true; }   // the cave beats them, then does the lwz and goes back
-	ppc_set_gpr(3, *(const UINT32 *) &g_enemyCloneRam[(ppc_get_gpr(12) + 0x48) & 0x7FFFFC]);
+	// the queue's head (0 = empty: the routine returns at once) - 0 while the queue is held (12/05, TOO MANY ROB OPEN)
+	const UINT32 headv = g_queueHold ? 0 : *(const UINT32 *) &g_enemyCloneRam[(ppc_get_gpr(12) + 0x48) & 0x7FFFFC];
+	if (g_copyFreeKill) { g_copyFreeKill = false; *(UINT32 *) &g_enemyCloneRam[0x0F78] = headv; ppc_jump(0x0E5C); return true; }   // the cave beats them, then loads r3 from 0x0F78 and goes back
+	ppc_set_gpr(3, headv);
 	return true;
 }
 static const Spikeout8LinkPatch s_enemyClonePatch[] =
 {
 	{ 0x5ABB4, 0x806C0048, 0x44000002 },   // lwz r3,0x48(r12) -> sc
+	{ 0x5DD04, 0x3A52FFFC, 0x44000002 },   // 12/06: 02 28 00 "addi r18,r18,-4" -> sc (the list's length; the hook does the addi)
+	{ 0x5C450, 0x808C019C, 0x44000002 },   // 12/06: generators-done check "lwz r4,0x19C(r12)" -> sc (copies count as their original)
 	// 12/05: the copies holding a picture place an enemy waits for are beaten here (list at 0x0F80, 0 at its end; the
 	// hook jumps here instead of doing the lwz). 0x5ABB4 is a routine's entry (r12 / r13 / LR in use): r2-r31 / LR kept.
 	{ 0x00E5C, 0x00000000, 0x7C0802A6 },   // mflr r0
@@ -863,7 +1192,7 @@ static const Spikeout8LinkPatch s_enemyClonePatch[] =
 	{ 0x00E9C, 0x00000000, 0x80010004 },   // lwz r0,4(r1)
 	{ 0x00EA0, 0x00000000, 0x7C0803A6 },   // mtlr r0
 	{ 0x00EA4, 0x00000000, 0x38210080 },   // addi r1,r1,0x80
-	{ 0x00EA8, 0x00000000, 0x806C0048 },   // lwz r3,0x48(r12)     the instruction the sc took
+	{ 0x00EA8, 0x00000000, 0x80600F78 },   // lwz r3,0x0F78(0)     the queue's head the hook left there (0 = held)
 	{ 0x00EAC, 0x00000000, 0x48059D0C },   // b 0x5ABB8
 };
 static const Spikeout8LinkPatch s_genStopPatch[] =
@@ -3166,6 +3495,7 @@ static const bool kTestBB = false;
 // and the evade of the test stays in place of the older ones: those wait, hold outside or judge (cntMode 1-4, 6, the boss back-off 162, the
 // boss dash 140 / 141, the crowd evade 127) - see SpkFleeOnly.
 static const bool kNewEv = true;
+static bool g_a30GatePri = false;     // 12/06 (owner): area 30 (Route3 DIRECT) - the last marathon point reached: the gate first for the rest of the visit
 static const bool kMarathon = true;    // 12/03 (owner): off for a while; 12/05 (owner): back, in every area (false = off)
 // 12/05 (owner): an enemy within 1 of us on the marathon: attack it (the usual attacks), the marathon goes on. The slot being attacked
 // (-1 none); meanwhile g_marOn is off for the rest of the AI and is put back at the start of the next frame.
@@ -5432,7 +5762,18 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 				static unsigned mArea = 0;
 				const unsigned curAm = ram[0x10402D ^ 3];
 				const bool areaChanged = curAm != mArea; mArea = curAm;
-				const bool inA40 = kMarathon && (curAm == 40 || curAm == 27 || curAm == 29 || curAm == 43 || curAm == 6 || curAm == 47 || curAm == 41 || curAm == 38 || curAm == 20) && (pflags & 1) && !areaChanged;
+				const bool inA40 = kMarathon && (curAm == 40 || curAm == 27 || curAm == 29 || curAm == 43 || curAm == 6 || curAm == 47 || curAm == 41 || curAm == 38 || curAm == 20 || (curAm == 30 && g_spikeoutAIRoute3 == 1 && !g_a30GatePri)) && (pflags & 1) && !areaChanged;   // 12/06 (owner): + Opera area 30, only with Route3 DIRECT, until its last point
+				if (areaChanged) g_a30GatePri = false;
+				// 12/06 (owner): area 30 with Route3 DIRECT - once the gate is open (arflg 0x40 at fa_scenario +0x284; logs: 0207 -> 0260 when
+				// it opened) the marathon is forced: it starts at once and only death, leaving the area or the last point end it.
+				static bool mForced = false;
+				bool a30Force = false;
+				if (curAm == 30 && g_spikeoutAIRoute3 == 1 && !g_a30GatePri)
+				{
+					const UINT32 fs = *(const UINT32 *) &ram[0x10413C] & 0x7FFFFF;
+					a30Force = fs >= 0x10000 && fs < 0x700000 && (*(const UINT32 *) &ram[fs + 0x284] & 0x40u) != 0;
+				}
+				if (!a30Force) mForced = false;
 				const int hpMe = (short) *(const UINT16 *) &ram[(rob + 0x3F02) ^ 2];
 				const float myYm = *(const float *) &ram[rob + 0x384];
 				static UINT32 mNoTgtF = 0;                                                // 11/28: areas 47 / 41, the last frame with a target
@@ -5495,10 +5836,13 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 				static const std::pair<float, float> wp20[] = {
 					{  -9.005f,  11.107f }, {  -3.778f,   9.147f }, {  -4.163f,   3.257f }, { -11.047f,   4.579f }, {  -8.007f,   7.649f },
 				};
+				// 12/06 (owner): Opera area 30 - the area 30 lines of bin64\PonMi\waypoints.txt (12/06 12:32), in that order (y 1.1..7.1).
+				static const std::pair<float, float> wp30[] = { { 41.499f, -0.127f }, { 34.250f, 0.290f }, { 25.696f, -0.071f }, { 20.081f, -0.241f } };
+				static const float wp30y[] = { 1.156f, 1.117f, 3.717f, 7.098f };   // their heights (the last one is up on the landing)
 				// 11/28 (owner): area 41 = the same room as 47 - the same route.
 				const bool a47 = curAm == 47 || curAm == 41 || curAm == 38;   // 12/05 (owner): 38 too - map 0x12 is areas 38 / 41 / 47
-				const std::pair<float, float> *wp = curAm == 20 ? wp20 : curAm == 29 ? wp29 : curAm == 43 ? wp43 : curAm == 6 ? wp6 : a47 ? wp47 : curAm == 27 ? wp27 : wp40;
-				const int nWp = curAm == 20 ? (int) (sizeof(wp20) / sizeof(wp20[0])) : curAm == 29 ? (int) (sizeof(wp29) / sizeof(wp29[0])) : curAm == 43 ? 3
+				const std::pair<float, float> *wp = curAm == 30 ? wp30 : curAm == 20 ? wp20 : curAm == 29 ? wp29 : curAm == 43 ? wp43 : curAm == 6 ? wp6 : a47 ? wp47 : curAm == 27 ? wp27 : wp40;
+				const int nWp = curAm == 30 ? (int) (sizeof(wp30) / sizeof(wp30[0])) : curAm == 20 ? (int) (sizeof(wp20) / sizeof(wp20[0])) : curAm == 29 ? (int) (sizeof(wp29) / sizeof(wp29[0])) : curAm == 43 ? 3
 				                                                                                   : curAm == 6 ? 2 : a47 ? (int) (sizeof(wp47) / sizeof(wp47[0]))
 				                                                                                   : curAm == 27 ? (int) (sizeof(wp27) / sizeof(wp27[0])) : (int) (sizeof(wp40) / sizeof(wp40[0]));
 				// 12/05 (owner: "area 41 - it does not start, a small fry right above does not come down"): areas 47 / 41 / 38 count the time
@@ -5506,7 +5850,7 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 				// one" each started over when the other was true, and an enemy on another level is a target again for a moment every 10 s.
 				// The 15 s also end the stuck avoidance (10 s, it always came first).
 				// 12/05 (owner): areas 27 / 40 by the same rule.
-				const bool any15 = a47 || curAm == 27 || curAm == 40;
+				const bool any15 = a47 || curAm == 27 || curAm == 40 || curAm == 30;   // 12/06 (owner: area 30 never started): + area 30
 				if (!any15 || hurt || landed || ne == 0) mNoTgtF = g_ppcTraceFrame;
 				if (g_stkPh && inA40 && any15 && hpMe > kLowHp && g_ppcTraceFrame - mNoTgtF >= 863u) { g_stkPh = 0; g_marOn = false; }
 				if (g_stkPh && inA40)
@@ -5521,12 +5865,13 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 				}
 				else if (g_marOn)
 				{
-					if (mTimed && (hurt || g_ppcTraceFrame - mTimedF >= 345u))   // 12/02 (owner): the running way in - 6 s, or hit by an enemy
+					// 12/06: area 30 forced (mForced) - neither of these ends it; on to the last point (the arrival below)
+					if (!mForced && mTimed && (hurt || (g_ppcTraceFrame - mTimedF >= 345u && curAm != 30)))   // 12/02 (owner): the running way in - 6 s, or hit by an enemy (12/06: area 30 - no 6 s, on to the last point)
 					{
 						SpikeoutGateNote(g_ppcTraceFrame, "[MARATHON] node %u: over (%s) at (%.2f,%.2f)\n", node, hurt ? "hit by an enemy" : "6 s", px, pz);
 						g_marOn = false; mTimed = false; mStillF = g_ppcTraceFrame; mResume = !hurt;   // 6 s: the next run goes on from the next point
 					}
-					else if (!mTimed && (hurt || ne == 0 || hpMe <= kLowHp))   // 12/02 (owner, 19th): and at HP 100 or less
+					else if (!mForced && !mTimed && (hurt || ne == 0 || hpMe <= kLowHp))   // 12/02 (owner, 19th): and at HP 100 or less
 					{
 						SpikeoutGateNote(g_ppcTraceFrame, "[MARATHON] node %u: over (%s) at (%.2f,%.2f)\n", node, hurt ? "hit by an enemy" : ne == 0 ? "no live enemy left" : "HP 100 or less", px, pz);
 						g_marOn = false; mTimed = false; mStillF = g_ppcTraceFrame; mResume = false;
@@ -5540,13 +5885,20 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 							// 11/26 (owner, 2nd/3rd): the enemy search again at a point - but not at the first point of this run:
 							// from the 2nd point reached on (marathon over, the 15 s count starts over). The next marathon in this
 							// area goes on to the next point (mResume), not the nearest one.
+							// 12/06 (owner): area 30 - at the last point the marathon ends and the gate comes first (g_a30GatePri)
+							if (curAm == 30 && mIdx == nWp - 1)
+							{
+								SpikeoutGateNote(g_ppcTraceFrame, "[MARATHON] node %u: area 30 last point - over, the gate first\n", node);
+								g_a30GatePri = true; g_marOn = false; mTimed = false; mStillF = g_ppcTraceFrame; mResume = false;
+							}
+							else {
 							int nx = mIdx;
 							if (nWp > 1) { nx = mIdx + mDir; if (nx < 0 || nx >= nWp) { mDir = -mDir; nx = mIdx + mDir; } }
 							mArrived++;
 							// 11/28 (owner): areas 47 / 41 kept running without a search for a while (2nd: taken back; 3rd: back in -
 							// they run on from point to point; the other areas search again after 2 points).
 							// 12/05 (owner): areas 40 / 27 run on too.
-							if (mArrived >= 2 && !a47 && curAm != 40 && curAm != 27 && !mTimed)   // 12/02 (owner): the running way in does not stop at points
+							if (mArrived >= 2 && !a47 && curAm != 40 && curAm != 27 && curAm != 30 && !mTimed)   // 12/06: area 30 runs on to its last point   // 12/02 (owner): the running way in does not stop at points
 							{
 								SpikeoutGateNote(g_ppcTraceFrame, "[MARATHON] node %u: at point %d (%d reached) - searching again (next point %d)\n", node, mIdx + 1, mArrived, nx + 1);
 								mIdx = nx; mResume = true;
@@ -5557,6 +5909,7 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 								SpikeoutGateNote(g_ppcTraceFrame, "[MARATHON] node %u: at point %d (1st of this run) -> %d\n", node, mIdx + 1, nx + 1);
 								mIdx = nx;
 							}
+							}   // 12/06: area 30 last point
 						}
 					}
 				}
@@ -5569,7 +5922,7 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 					// target too, see above.
 					const bool noTgt15 = any15 && g_ppcTraceFrame - mNoTgtF >= 863u;
 					const bool run5 = g_ppcTraceFrame - mRunF >= 288u;   // 12/02 (owner): running 5 s (57.5 fps) -> a 6 s marathon
-					if ((still15 || noTgt15 || run5) && hpMe > kLowHp)   // 12/02 (owner, 19th): not started at HP 100 or less
+					if (a30Force || ((still15 || noTgt15 || run5) && hpMe > kLowHp))   // 12/02 (owner, 19th): not started at HP 100 or less (12/06: area 30 gate open - forced)
 					{
 						mNoTgtF = g_ppcTraceFrame;
 						if (noTgt15) SpikeoutGateNote(g_ppcTraceFrame, "[MARATHON] node %u: 15 s with no hit either way, target or not (area %u)\n", node, curAm);
@@ -5577,14 +5930,19 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 						if (!mResume || mIdx < 0 || mIdx >= nWp) { mResume = false; mIdx = 0; mDir = 1; }
 						for (int k = 0; k < nWp && !mResume; k++)
 						{
+							// 12/06 (owner: area 30 never ran - all picked the last point, up on the landing 4.5 above them): area 30 takes
+							// only points within 2 of our height, the first point if none; it always runs toward the last point
+							if (curAm == 30 && fabsf(wp30y[k] - myYm) > 2.0f) continue;
 							const float dx = wp[k].first - px, dz = wp[k].second - pz;
 							if (dx * dx + dz * dz < bd2) { bd2 = dx * dx + dz * dz; mIdx = k; }
 						}
+						if (curAm == 30) mDir = 1;
 						mResume = false; mArrived = 0;
 						g_marOn = true;
-						mTimed = run5 && !still15 && !noTgt15; mTimedF = g_ppcTraceFrame; mRunF = g_ppcTraceFrame;
+						mTimed = run5 && !still15 && !noTgt15 && !a30Force; mTimedF = g_ppcTraceFrame; mRunF = g_ppcTraceFrame;
+						mForced = a30Force;
 						SpikeoutGateNote(g_ppcTraceFrame, "[MARATHON] node %u: %s - running, point %d of %d first (me (%.2f,%.2f))\n", node,
-						                 mTimed ? "running for 5 s (6 s marathon)" : noTgt15 ? "15 s with nothing" : "15 s with no hit either way", mIdx + 1, nWp, px, pz);
+						                 a30Force ? "area 30 gate open (forced)" : mTimed ? "running for 5 s (6 s marathon)" : noTgt15 ? "15 s with nothing" : "15 s with no hit either way", mIdx + 1, nWp, px, pz);
 					}
 				}
 				if ((g_marOn && !g_stkPh && !mTimed) || !inA40) mNoTgtF = g_ppcTraceFrame;   // the no-target count starts over after a marathon / outside
@@ -6308,7 +6666,9 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 				SpikeoutGateNote(g_ppcTraceFrame, "[GATE] node %u: the gate wall at (%.1f,%.1f) in area %u is gone\n", node, tex, tez, navKey >> 8);
 			}
 			if (teOn && SpikeoutGatePassedCam(tex, tez)) teOn = false;   // went through it already (camera changed)
-			if (teOn && (teCond == 0 || !g_teLit) && (found || g_ppcTraceFrame - noEnemySince < 60)) teOn = false;
+			// 12/06 (owner): area 30 after the last marathon point (g_a30GatePri) - the gate comes first, enemies or not
+			const bool a30Pri = g_a30GatePri && (navKey >> 8) == 30;
+			if (teOn && !a30Pri && (teCond == 0 || !g_teLit) && (found || g_ppcTraceFrame - noEnemySince < 60)) teOn = false;
 			// Doors are gone THROUGH, not into: aiming at the doorway centre turned the bot round as soon as it crossed
 			// it (and dashed it back from 3 units on). The door's own normal (ROM def; else the way it came in, latched
 			// within 6 units) gives the far side: the target is 3 units past the centre. The door is done only when the
@@ -6393,7 +6753,8 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 			{
 				float sdx = tex - px, sdz = tez - pz;
 				bool atGate = sdx * sdx + sdz * sdz < 9.0f;
-				if (g_ppcTraceFrame < gFightUntil) { gStallF = g_ppcTraceFrame; if (found) teOn = false; }   // fighting a while
+				if (a30Pri) { gStallF = g_ppcTraceFrame; gFightUntil = 0; }   // 12/06: area 30 gate first - no fighting breaks
+				else if (g_ppcTraceFrame < gFightUntil) { gStallF = g_ppcTraceFrame; if (found) teOn = false; }   // fighting a while
 				else if (!atGate || arflg != gStallFlg || navKey != gStallKey) { gStallF = g_ppcTraceFrame; gStallFlg = arflg; gStallKey = navKey; }
 				else if (g_ppcTraceFrame - gStallF >= 600) { gFightUntil = g_ppcTraceFrame + 900; if (found) teOn = false; }
 			}
@@ -6417,6 +6778,19 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 				if (dl < 16.0f && (pz > 12.5f || (pz > 11.0f && fabsf(px - 18.9f) < 1.2f))) { tex = 18.2f; tez = 15.0f; a6d16Direct = true; }   // in the doorway / past it: down the steps
 				else if (dl < 1.0f) { tex = 18.2f; tez = 15.0f; a6d16Direct = true; }           // on the landing spot
 				else { tex = lx; tez = lz; a6d16Direct = dl < 6.25f; }                           // walk up to it (straight in the last 2.5)
+			}
+			// 12/06 (owner, log 12:57: after the last marathon point the bots went back down and ran between floor-path points
+			// below the landing, never reaching Door#42 at (16.2, 0) up on it): area 30, Route3 DIRECT, gate first (g_a30GatePri) -
+			// below: to marathon point 3 (25.70, -0.07; the foot of the way up), on the way up: to point 4 (20.08, -0.24), on the
+			// landing (height over 6, or within 1.5 of point 4): straight through Door#42 to (13.2, 0.0) - no path search.
+			bool a30Straight = false;
+			if (teOn && !teShutter && teDoor == 42 && (navKey >> 8) == 30 && g_spikeoutAIRoute3 == 1 && g_a30GatePri)
+			{
+				const float p3x = 25.696f, p3z = -0.071f, p4x = 20.081f, p4z = -0.241f;
+				const float d3 = (px - p3x) * (px - p3x) + (pz - p3z) * (pz - p3z), d4 = (px - p4x) * (px - p4x) + (pz - p4z) * (pz - p4z);
+				if (py > 6.0f || d4 < 2.25f) { tex = 13.2f; tez = 0.0f; a30Straight = true; }
+				else if (py > 3.2f || d3 < 2.25f) { tex = p4x; tez = p4z; }
+				else { tex = p3x; tez = p3z; }
 			}
 			if (teOn)
 			{
@@ -7527,7 +7901,7 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 				if (SpikeoutSwingDoorAhead(ram, px, py, pz, tx, tz, 2.5f, &sdx, &sdz, &sdnx, &sdnz))
 					SpikeoutDoorPassReq(sdx, sdz, sdnx, sdnz);
 			}
-			if (followMode && !gatePush && !wpClimb && !doorPass && !(a6d16Direct && tx == tex && tz == tez))
+			if (followMode && !gatePush && !wpClimb && !doorPass && !(a6d16Direct && tx == tex && tz == tez) && !(a30Straight && tx == tex && tz == tez))
 			{
 				float bdx = tx, bdz = tz; bool bPush = false;
 				if (SpikeoutBlockingDoor(ram, px, py, pz, tx, tz, &bdx, &bdz, &bPush))
@@ -9985,6 +10359,8 @@ static std::string g_ilBuf; static unsigned g_ilN = 0; static UINT32 g_ilLastF =
 struct SpikeoutAIProf
 {
 	unsigned frames = 0, calls = 0, callsThisF = 0, maxCallsF = 0, multiF = 0, over1 = 0, over4 = 0;
+	unsigned skipF = 0, win = 0, winLoops = 0, winMin = 999, lastSync = 0; UINT32 link0 = 0;   // 12/06: frames with no game loop, the fewest loops in 60 frames, sync counter 0x1000A8
+	unsigned gameF0 = 0, enSum = 0, enMax = 0;        // 12/06: game loops (EnemyClone sync at 0x5ABB4) at the start, live enemies per frame
 	unsigned kills = 0, dmgTaken = 0, specials = 0;   // strength: enemies gone, own HP lost, own SP spent (this period)
 	double sumUs = 0, maxUs = 0, maxFrameMs = 0;
 	bool started = false;
@@ -10001,7 +10377,7 @@ static void SpikeoutAIProfCall(double us)
 static void SpikeoutAIProfFrame(const UINT8 *ram)   // once per emulated frame
 {
 	auto now = std::chrono::steady_clock::now();
-	if (!g_aip.started) { g_aip = SpikeoutAIProf(); g_aip.started = true; g_aip.t0 = g_aip.lastF = now; g_aipFnSearch = g_aipWnSearch = g_aipFnPops = 0; return; }
+	if (!g_aip.started) { g_aip = SpikeoutAIProf(); g_aip.started = true; g_aip.t0 = g_aip.lastF = now; g_aip.gameF0 = g_aip.lastSync = g_enemyClone.sync; g_aip.link0 = *(const UINT32 *) &ram[0x1000A8]; g_aipFnSearch = g_aipWnSearch = g_aipFnPops = 0; return; }
 	double fms = std::chrono::duration<double, std::milli>(now - g_aip.lastF).count();
 	g_aip.lastF = now;
 	if (fms > g_aip.maxFrameMs) g_aip.maxFrameMs = fms;
@@ -10014,6 +10390,9 @@ static void SpikeoutAIProfFrame(const UINT8 *ram)   // once per emulated frame
 		UINT32 alive = 0;
 		for (unsigned e = pc; e < 20; e++) if (*(const UINT32 *) &ram[0x1A0000 + e * 0x4000] & 1u) alive |= 1u << e;
 		g_aip.kills += (unsigned) __builtin_popcount(prevAlive & ~alive);
+		{ const unsigned en = (unsigned) __builtin_popcount(alive); g_aip.enSum += en; if (en > g_aip.enMax) g_aip.enMax = en; }
+		{ const unsigned sy = g_enemyClone.sync; const unsigned d = sy - g_aip.lastSync; g_aip.lastSync = sy; if (d == 0) g_aip.skipF++;
+		  g_aip.winLoops += d; if (++g_aip.win == 60) { if (g_aip.winLoops < g_aip.winMin) g_aip.winMin = g_aip.winLoops; g_aip.win = 0; g_aip.winLoops = 0; } }
 		prevAlive = alive;
 		if (node >= 1 && node <= 8 && ram[0x10402D ^ 3])
 		{
@@ -10029,13 +10408,14 @@ static void SpikeoutAIProfFrame(const UINT8 *ram)   // once per emulated frame
 	double sec = std::chrono::duration<double>(now - g_aip.t0).count();
 	if (FILE *f = fopen("aiprof.txt", "a"))
 	{
-		fprintf(f, "f=%u node=%u area=%u fps=%.1f frameMax=%.1fms calls=%u callsPerF(max)=%u multiF=%u ai_avg=%.1fus ai_max=%.1fus >1ms=%u >4ms=%u fnSearch=%u fnPops=%u wnSearch=%u kills=%u dmg=%u sp=%u\n",
+		fprintf(f, "f=%u node=%u area=%u fps=%.1f frameMax=%.1fms calls=%u callsPerF(max)=%u multiF=%u ai_avg=%.1fus ai_max=%.1fus >1ms=%u >4ms=%u fnSearch=%u fnPops=%u wnSearch=%u kills=%u dmg=%u sp=%u gameF=%u en_avg=%.1f en_max=%u skipF=%u loops60min=%u link=%u\n",
 			g_ppcTraceFrame, ram[0x10065B ^ 3], ram[0x10402D ^ 3], sec > 0 ? g_aip.frames / sec : 0.0, g_aip.maxFrameMs,
 			g_aip.calls, g_aip.maxCallsF, g_aip.multiF, g_aip.calls ? g_aip.sumUs / g_aip.calls : 0.0, g_aip.maxUs,
-			g_aip.over1, g_aip.over4, g_aipFnSearch, g_aipFnPops, g_aipWnSearch, g_aip.kills, g_aip.dmgTaken, g_aip.specials);
+			g_aip.over1, g_aip.over4, g_aipFnSearch, g_aipFnPops, g_aipWnSearch, g_aip.kills, g_aip.dmgTaken, g_aip.specials,
+			g_enemyClone.sync - g_aip.gameF0, g_aip.enSum / 600.0, g_aip.enMax, g_aip.skipF, g_aip.winMin, *(const UINT32 *) &ram[0x1000A8] - g_aip.link0);
 		fclose(f);
 	}
-	g_aip = SpikeoutAIProf(); g_aip.started = true; g_aip.t0 = g_aip.lastF = now;
+	g_aip = SpikeoutAIProf(); g_aip.started = true; g_aip.t0 = g_aip.lastF = now; g_aip.gameF0 = g_aip.lastSync = g_enemyClone.sync; g_aip.link0 = *(const UINT32 *) &ram[0x1000A8];
 	g_aipFnSearch = g_aipWnSearch = g_aipFnPops = 0;
 }
 
@@ -12868,7 +13248,7 @@ static void SatelliteCamUpdate(const UINT8 *ram)
 // (into the stream picture too). A player: the name in its cabinet's link record (SpikeoutP1StateTick); a bot cabinet
 // (bot mark): "<character>_BOT". Players in this game only (own link state 4), alive. The camera the picture is drawn with
 // (the game's, or the satellite's own).
-struct SpkNameTag { float pos[3]; int slot; bool bot; char name[132]; int col; };   // col: costume colour 0-7 (12/05)
+struct SpkNameTag { float pos[3]; int slot; bool bot; char name[132]; int col; int hp, hpMax; int sp; };   // col: costume colour 0-7; hp / hpMax: Rob +0x3F02 / +0x3F04; sp: special stock +0x3F25 (12/05)
 struct SpkNameTags { uint32_t f; int n; int self; float cam[3], itr[3]; SpkNameTag t[8]; };
 SpkNameTags g_spkNameTags = {};
 struct SpkCloneRec { uint8_t b[0x300]; };   // 12/05: SimNetBoard.cpp - the "NAM1" records in a clone's followed node's segment
@@ -12940,6 +13320,8 @@ static void SpikeoutNameTagsUpdate(const UINT8 *ram)
 		t.slot = (int) node - 1;
 		{ const UINT32 fa = *(const UINT32 *) &ram[0x104114];   // 12/05 (owner: the tag in the costume's colour): fa_player +0xA0 + slot = colour 0-7
 		  t.col = (fa >= 0x100000 && fa < 0x7FFF00) ? (ram[(fa + 0xA0 + t.slot) ^ 3] & 7) : (t.slot & 7); }
+		t.hp = (INT16) *(const UINT16 *) &ram[(r + 0x3F02) ^ 2]; t.hpMax = (INT16) *(const UINT16 *) &ram[(r + 0x3F04) ^ 2];   // 12/05 (owner): the HP bar under the name
+		t.sp = ram[(r + 0x3F25) ^ 3];   // 12/05 (owner): the special stock (0-5) as lightning marks right of the bar
 		t.bot = *(const UINT32 *) &ram[rec + 0x2FC] == SPIKEOUT_BOT_MARK;
 		// 12/05 (owner): a clone (the satellite, a netlink client) - the followed node's own name / bot mark come from its
 		// segment (SimNetBoard.cpp SpkCloneOwnName), the clone's own record does not have them
@@ -14352,7 +14734,7 @@ Result CModel3::LoadGame(const Game &game, const ROMSet &rom_set)
   if (!testInputScript.empty())
     LoadTestInputScript(testInputScript);
   m_traceEnemyCreate = game.name == "spikeofe" && m_config["TraceEnemyCreate"].ValueAsDefault<bool>(false);
-  g_spikeoutEnemyClone = game.name == "spikeofe" && m_config["GreatTyphoon"].ValueAsDefault<bool>(true);   // 12/05 (owner): ini GreatTyphoon 0 / 1 (the copies, 5+ players)
+  g_spikeoutEnemyClone = game.name == "spikeofe" && m_config["GreatTyphoon"].ValueAsDefault<bool>(true);   // 12/05 (owner): ini GreatTyphoon 0 / 1 (12/06: generator copies, any player count)
   SpikeoutEnemyCloneReset();
   unsigned traceCall = 0;
   if (sscanf(m_config["TraceCall"].ValueAsDefault<std::string>("").c_str(), "%x", &traceCall) == 1)
