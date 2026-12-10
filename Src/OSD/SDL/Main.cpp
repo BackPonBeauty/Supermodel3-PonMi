@@ -1109,6 +1109,25 @@ extern volatile unsigned g_spkNameTagHi;
 void SpikeoutSetPlayerName(const std::string &name);
 void SpikeoutSetNetlinkClientName(const std::string &name);
 void SpikeoutSetPlayerAvatar(const uint8_t av[25]);   // 12/11: Model3.cpp
+// 12/11 (owner): our Discord icon for the tags (link record +0x2DC, Model3.cpp): ID, hash, flags - from the member check
+static void SpkBuildAvatar(const std::string &id, const std::string &avh, bool gav, uint8_t av[25])
+{
+  memset(av, 0, 25);
+  const unsigned long long uid = strtoull(id.c_str(), nullptr, 10);
+  for (int i = 0; i < 8; i++) av[i] = (uint8_t) (uid >> (56 - 8 * i));
+  av[24] = uid ? 1 : 0;
+  std::string hx = avh;
+  if (hx.size() == 34 && hx.compare(0, 2, "a_") == 0) { hx = hx.substr(2); av[24] |= 4; }
+  bool ok = hx.size() == 32;
+  for (int i = 0; ok && i < 16; i++)
+  {
+    unsigned v = 0;
+    ok = sscanf(hx.c_str() + 2 * i, "%2x", &v) == 1;
+    av[8 + i] = (uint8_t) v;
+  }
+  if (ok) av[24] |= 2 | (gav ? 8 : 0);
+  else { memset(av + 8, 0, 16); av[24] &= 1; }
+}
 // 12/07 (owner): F4 cycles the tags: 0 everyone + bosses + small fry, 1 all but our own player + bosses + small fry,
 // 2 bosses + small fry, 3 bosses only, 4 none
 static int s_tagModeLocal = 0, s_tagModeStream = 0;
@@ -2030,22 +2049,8 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
           {
             if (!nick.empty())
               name = nick;
-            // 12/11 (owner): our Discord icon for the tags (link record +0x2DC, Model3.cpp): ID, hash, flags
-            uint8_t av[25] = {};
-            const unsigned long long uid = strtoull(id.c_str(), nullptr, 10);
-            for (int i = 0; i < 8; i++) av[i] = (uint8_t) (uid >> (56 - 8 * i));
-            av[24] = uid ? 1 : 0;
-            std::string hx = avh;
-            if (hx.size() == 34 && hx.compare(0, 2, "a_") == 0) { hx = hx.substr(2); av[24] |= 4; }
-            bool ok = hx.size() == 32;
-            for (int i = 0; ok && i < 16; i++)
-            {
-              unsigned v = 0;
-              ok = sscanf(hx.c_str() + 2 * i, "%2x", &v) == 1;
-              av[8 + i] = (uint8_t) v;
-            }
-            if (ok) av[24] |= 2 | (gav ? 8 : 0);
-            else { memset(av + 8, 0, 16); av[24] &= 1; }
+            uint8_t av[25];
+            SpkBuildAvatar(id, avh, gav, av);
             if (!name.empty())
               SpikeoutSetPlayerName(name);
             SpikeoutSetPlayerAvatar(av);
@@ -4384,6 +4389,23 @@ int main(int argc, char **argv)
         {
           NetlinkClientSetSession(req.slot, req.name, req.password);   // the password stays in memory (not in the config / log)
           SpikeoutSetNetlinkClientName(req.name);   // 12/05: our own name tag
+          // 12/11 (owner: "joined from the lobby, no Discord icon on the tag"): our Discord icon to the host (Netlink.cpp
+          // sends it once the link socket is up), looked up in the background while the game loads
+          if (DiscordAuth::GetState() == DiscordAuth::State::LoggedIn)
+          {
+            std::thread([]() {
+              std::string token, nick, id, avh;
+              bool gav = false;
+              if (DiscordAuth::HostConfigured() && DiscordAuth::GetAccessToken(token) && !token.empty() &&
+                  DiscordAuth::CheckMember(token, nick, id, &avh, &gav) == DiscordAuth::Check::Member)
+              {
+                uint8_t av[25];
+                SpkBuildAvatar(id, avh, gav, av);
+                NetlinkClientSetAvatar(av);
+                printf("[NameTags] our Discord icon for the host: %s\n", (av[24] & 2) ? "set" : "the default");
+              }
+            }).detach();
+          }
         }
         s_netlinkFromLobby = true;
         s_slotChosenTick = GetTickCount64();
@@ -4551,7 +4573,8 @@ int main(int argc, char **argv)
   if (s_runtime_config["NetlinkServe"].ValueAsDefault<int>(0) == 1)   // 11/24: 2 = a REMOTE slot, set up below as a STREAM slot
   {
     selectedInputSystem = "none";
-    s_runtime_config.Set("AIPlayer", 0);
+    // 12/11 (owner: "the bots do not join" - LINKS 8, every slot NETLINK with BOT): AIPlayer stays as the launcher wrote
+    // it - with BOT on the slot the bot plays until a netlink player connects (Model3.cpp SpkHumanHere), as on a STREAM slot
     static const char *const kNetlinkMap[][2] = {
       { "InputStart1", "JOY1_BUTTON8" }, { "InputCoin1", "JOY1_BUTTON7" }, { "InputShift", "JOY1_BUTTON1" },
       { "InputBeat", "JOY1_BUTTON3" }, { "InputCharge", "JOY1_BUTTON4" }, { "InputJump", "JOY1_BUTTON6" },
@@ -4559,7 +4582,8 @@ int main(int argc, char **argv)
       { "InputJoyRight", "JOY1_POV1_RIGHT" } };
     for (const auto &kv : kNetlinkMap)
       s_runtime_config.Set(kv[0], std::string(kv[1]));
-    printf("[Netlink] Host node: input from the netlink client (input system NONE, no bot)\n");
+    printf("[Netlink] Host node: input from the netlink client (input system NONE)%s\n",
+           s_runtime_config["AIPlayer"].ValueAsDefault<bool>(false) ? ", a bot plays while no player is connected" : ", no bot");
   }
   // 11/24 (owner): the launcher no longer writes the controls; supermodel sets them for the node's role at run time
   // (the ini is not changed). A STREAM slot (Streaming = 1, not a netlink / satellite client): no local pads (input

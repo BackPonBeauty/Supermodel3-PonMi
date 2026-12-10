@@ -116,6 +116,9 @@ void NetlinkLatencyMarkInput(uint32_t buttons, uint8_t hat);
 void NetlinkLatencyInputPlayed(uint32_t sig);
 bool NetlinkClientOn();
 void NetlinkClientSendInput(const NetlinkInputMsg &m);
+// 12/11 (owner: "joined from the lobby, no Discord icon on the tag"): our Discord icon (25 bytes, as the link record
+// +0x2DC) - sent to the host once on the link socket ("NAV1"); the host puts it in its link record
+void NetlinkClientSetAvatar(const uint8_t av[25]);
 // 11/23: the client is the satellite (SatelliteConnect): it sends no inputs. Set before NetlinkClientStart.
 void NetlinkClientSetWatch(bool watch);
 // 12/05 (owner): a spectator from the lobby (WATCH): logs in with an entry ticket if the host asks, gives up after 10 s

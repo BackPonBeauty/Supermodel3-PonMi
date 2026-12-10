@@ -25,6 +25,12 @@
 #include <cstdarg>
 #include "OSD/Logger.h"
 
+// 12/11 (owner): a NETLINK slot with a bot - the bot stops while a player is connected (Stream/SessionServer.cpp sets
+// these for a client that came through the room session; a direct client sets them here)
+extern std::atomic<bool> g_streamHumanJoined;
+extern std::atomic<uint64_t> g_streamHumanLeftMs;
+void SpikeoutSetPlayerAvatar(const uint8_t av[25]);   // 12/11: Model3.cpp - a netlink client's Discord icon (NAV1)
+
 // 11/24 NetlinkTime: process start = static initialisation of this file (before main)
 static const std::chrono::steady_clock::time_point s_nltStart = std::chrono::steady_clock::now();
 
@@ -591,6 +597,11 @@ namespace
         PutMsg(head, &others, 1);
         ok = pk.ok && SendChunk(c, pk, head, prev, false);
         printf("[Netlink] Host: link of %d machines, we are node %d (%s)\n", s_hostN.load(), s_hostNode.load(), who);
+        if (ok && !ch.watch && !sessionMode)   // 12/11: a direct client - the bot (if any) stops
+        {
+          g_streamHumanLeftMs.store(0);
+          g_streamHumanJoined.store(true);
+        }
       }
       std::vector<char> in;
       uint64_t frames = 0;
@@ -652,6 +663,12 @@ namespace
             break;
           // inputs on this socket only without a room session (a home test); with one they come over UDP to the
           // SessionServer (idle kick and all)
+          // 12/11 (owner): the player's Discord icon for the name tags
+          if (!ch.watch && len == 4 + 25 && memcmp(in.data() + pos + 4, "NAV1", 4) == 0)
+          {
+            SpikeoutSetPlayerAvatar((const uint8_t *) in.data() + pos + 8);
+            printf("[Netlink] Host: the %s's Discord icon received\n", who);
+          }
           if (!ch.watch && !sessionMode && len == (int) sizeof(NetlinkInputMsg) && memcmp(in.data() + pos + 4, "NLI1", 4) == 0)
           {
             NetlinkInputMsg m;
@@ -668,7 +685,11 @@ namespace
         ch.queue.clear();
       }
       if (!ch.watch && !sessionMode)
+      {
         HostClear();                              // (with a session the SessionServer clears the input)
+        if (g_streamHumanJoined.load())           // 12/11: the bot (if any) plays again 3 s later
+          g_streamHumanLeftMs.store((uint64_t) std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+      }
       closesocket(c);
       printf("[Netlink] Host: %s %s gone after %llu frames\n", who, ip, (unsigned long long) frames);
     }
@@ -683,6 +704,7 @@ namespace
   std::atomic<bool> s_clientOn{ false };
   std::atomic<bool> s_clientEverOn{ false };    // phase 3: we were playing (the link data flowed) at some point
   std::mutex s_clientSendMutex;
+  bool s_clientAvSent = false;   // 12/11: our Discord icon went to this link socket (under s_clientSendMutex)
   SOCKET s_clientSock = INVALID_SOCKET;
   std::mutex s_clientStateMutex;
   std::condition_variable s_clientSettingsCv;
@@ -1151,6 +1173,7 @@ namespace
     {
       std::lock_guard<std::mutex> lk(s_clientSendMutex);
       s_clientSock = s;
+      s_clientAvSent = false;   // 12/11: our Discord icon to this host
     }
     s_clientOn.store(true);
     s_clientEverOn.store(true);
@@ -1583,10 +1606,35 @@ bool NetlinkClientIsWatch()
   return s_clientWatch.load();
 }
 
+// 12/11 (owner): our Discord icon, sent once on the link socket when both are there (from the input calls)
+static uint8_t s_clientAv[25];
+static std::atomic<bool> s_clientAvReady{false};
+void NetlinkClientSetAvatar(const uint8_t av[25])
+{
+  std::lock_guard<std::mutex> lk(s_clientSendMutex);
+  memcpy(s_clientAv, av, sizeof(s_clientAv));
+  s_clientAvSent = false;
+  s_clientAvReady.store(true);
+}
+
 void NetlinkClientSendInput(const NetlinkInputMsg &m)
 {
   if (s_clientWatch.load())
     return;                                     // a satellite only watches
+  if (s_clientAvReady.load())
+  {
+    std::lock_guard<std::mutex> lk(s_clientSendMutex);
+    if (!s_clientAvSent && s_clientSock != INVALID_SOCKET)
+    {
+      char out[4 + 4 + 25];
+      int len = 4 + 25;
+      memcpy(out, &len, 4);
+      memcpy(out + 4, "NAV1", 4);
+      memcpy(out + 8, s_clientAv, 25);
+      SendAll(s_clientSock, out, sizeof(out));
+      s_clientAvSent = true;
+    }
+  }
   // phase 3: in a room, the input goes to the SessionServer over UDP (as the video client's does)
   if (s_sess.want)
   {

@@ -293,6 +293,16 @@ static UINT8 g_spikeoutForceCharP1 = 0;     // 11/27 (owner, one test): ForceCha
 // 0x00FFFFFF with the 8-link patches (slots 8-31); the cave at 0x1420 adds 0x0F000000 (slots 4-7) for slots 0-3 and
 // 0xF0000000 (slots 0-3) for slots 4-7. The player-player pairs of the collision loop (0x272B8) went through 0x27384, which
 // passes only when one of the two has Rob +0x48 bit 0x10000000 - they go straight to the pair test 0x273A4 now
+// 12/11 (owner) GreatTyphoon=1: "more enemies whatever the link count" - the enemy lists as with a full cabinet. Each
+// enemy entry has a player-count mask (generator entries +0xE, list records +0x24; bit n-1 = n players); the game tests
+// it with its player count (r13-0x1E80, the popcount of the in-game mask, 0x6DA2C) and skips the entry when its bit is
+// off. These three reads become 4, so every count gets the 4-player enemies. (Boss HP and the rest keep the real count.)
+static const Spikeout8LinkPatch s_fullListPatch[] =
+{
+	{ 0x5AD6C, 0x886DE180, 0x38600004 },   // generator entry: lbz r3,-0x1e80(r13) -> li r3,4
+	{ 0x5CF6C, 0x88CDE180, 0x38C00004 },   // list record:     lbz r6,-0x1e80(r13) -> li r6,4
+	{ 0x5D11C, 0x88CDE180, 0x38C00004 },   // list record:     lbz r6,-0x1e80(r13) -> li r6,4
+};
 static const Spikeout8LinkPatch s_friendlyPatch[] =
 {
 	{ 0x01420, 0x00000000, 0x3CE00100 },   // lis r7,0x0100
@@ -15102,6 +15112,9 @@ Result CModel3::LoadGame(const Game &game, const ROMSet &rom_set)
       g_enemyCloneRam = ram;
       g_ppcScHook = SpikeoutEnemyCloneHook;
     }
+    // 12/11 (owner): GreatTyphoon = the 4-player enemy lists at any player count (s_fullListPatch)
+    if (linkApplied && g_spikeoutEnemyClone)
+      applyPatches("GreatTyphoonFullLists", s_fullListPatch, sizeof(s_fullListPatch) / sizeof(s_fullListPatch[0]));
     // 12/05 (owner): "stop all generators" beats the live enemies but the bosses (SpikeoutGenStopKill)
     if (linkApplied && applyPatches("GenStopKill", s_genStopPatch, sizeof(s_genStopPatch) / sizeof(s_genStopPatch[0])))
     {
