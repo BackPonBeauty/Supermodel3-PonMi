@@ -28,7 +28,7 @@
 #include "Stream/Protocol.h"
 #include "Netlink.h"
 #include <mutex>
-struct SpkSegName1 { bool ok, bot; char name[128]; };   // 12/05: the name tags (Model3.cpp reads these under g_spkSegNamesMx)
+struct SpkSegName1 { bool ok, bot; char name[128]; uint8_t av[25]; };   // 12/11: av = +0x2DC, the Discord avatar   // 12/05: the name tags (Model3.cpp reads these under g_spkSegNamesMx)
 struct SpkSegNames { unsigned seq; SpkSegName1 n[8]; };
 extern std::mutex g_spkSegNamesMx;
 extern SpkSegNames g_spkSegNames;
@@ -1164,6 +1164,8 @@ static void SpkSegName(const char *seg, size_t size, int node, SpkSegNames &out)
 		if (!c) break;
 		e.name[i] = c;
 	}
+	for (size_t i = 0; i < 25 && found + 0x2DC + i < sz; i++)
+		e.av[i] = at(found + 0x2DC + i);
 }
 static void SpkSegNamesPublish(const SpkSegNames &s)
 {

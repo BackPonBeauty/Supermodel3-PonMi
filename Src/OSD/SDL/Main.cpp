@@ -883,6 +883,12 @@ static unsigned s_saveSlot = 0;          // save state slot #
 #include "OSD/SDL/PonUI.h"
 #include "Network/SimNetBoard.h"
 #include "Stream/Satellite.h"
+#include "Stream/DiscordAuth.h"
+#include "Stream/Http.h"      // 12/11: the Discord icons on the name tags
+#include "Stream/Secrets.h"
+#include "Graphics/stb_image.h"
+#include <map>
+#include <thread>
 // 11/23 netlink phase 3: a NETLINK slot chosen in the lobby runs the ROM here as that slot's clone; when the game ends
 // (left, kicked, the host gone) this process starts itself again with the lobby and why (-netlink-lobby=<why>).
 static bool s_netlinkFromLobby = false;
@@ -1095,16 +1101,93 @@ using New3D::g_spkEyeVp;
 // 12/05 (owner): name tags over the players' heads (Model3.cpp SpikeoutNameTagsUpdate fills g_spkNameTags each frame).
 // Drawn with ImGui into our window (F4 here) and into the stream picture (F4 on the stream client -> META_NAMES).
 // ini NameTags = 0: off at start; NameTagSelf = 0: not over our own player.
-struct SpkNameTag { float pos[3]; int slot; bool bot; char name[132]; int col; int hp, hpMax; int sp; };   // col: costume colour 0-7; hp / hpMax: Rob +0x3F02 / +0x3F04; sp: special stock +0x3F25 (12/05)
-struct SpkNameTags { uint32_t f; int n; int self; float cam[3], itr[3]; SpkNameTag t[8]; };
+struct SpkNameTag { float pos[3]; int slot; bool bot; char name[132]; int col; int hp, hpMax; int sp; bool boss; bool mob; int chr; bool help; uint8_t av[25]; };   // 12/11: av = the player's Discord avatar (link record +0x2DC)   // 12/07: mob = small fry; chr = the player's character (Rob +0x3F00)   // col: costume colour 0-7; hp / hpMax: Rob +0x3F02 / +0x3F04; sp: special stock +0x3F25 (12/05)
+struct SpkNameTags { uint32_t f; int n; int self; float cam[3], itr[3]; SpkNameTag t[28]; };   // 12/07: 8 players + the enemies (slots up to 19)
 extern SpkNameTags g_spkNameTags;
 extern SpkNameTags g_spkNameTagHist[4];
 extern volatile unsigned g_spkNameTagHi;
 void SpikeoutSetPlayerName(const std::string &name);
 void SpikeoutSetNetlinkClientName(const std::string &name);
-static bool s_tagsLocal = true, s_tagsStream = true, s_tagSelf = true;
+void SpikeoutSetPlayerAvatar(const uint8_t av[25]);   // 12/11: Model3.cpp
+// 12/07 (owner): F4 cycles the tags: 0 everyone + bosses + small fry, 1 all but our own player + bosses + small fry,
+// 2 bosses + small fry, 3 bosses only, 4 none
+static int s_tagModeLocal = 0, s_tagModeStream = 0;
+static bool s_tagNamesLocal = true;   // 12/10 (owner): Tab = the names on our window on / off (the HP bar and the special marks stay)
+static const char *const kTagModeName[5] = { "everyone + bosses + small fry", "all but self + bosses + small fry", "bosses + small fry", "bosses only", "off" };
 static ImFont *s_tagFont = nullptr;
-static void DrawNameTags()
+// 12/11 (owner: "the Discord profile icon on the tag, left of the HP bar"): the avatar picture from Discord's CDN, fetched once
+// per picture in the background (64 px PNG), turned into a GL texture here (the drawing thread). av = link record +0x2DC
+// (Model3.cpp): user ID, hash, flags 1 set / 2 hash / 4 "a_" / 8 the server avatar; no hash = Discord's default picture
+struct SpkAvTex { int st; GLuint tex; std::vector<unsigned char> px; int w, h; };   // st: 0 fetching, 1 pixels, 2 texture, 3 none
+static std::mutex s_avMx;
+static std::map<std::string, SpkAvTex> s_avTex;
+static GLuint SpkAvatarTex(const uint8_t *av, int botSlot = -1)
+{
+  std::string path;
+  uint64_t id = 0;
+  if (botSlot >= 0)   // 12/11 (owner): a bot - Discord's default picture (the 6 colours by slot: 0 blue .. 5 pink)
+    path = "/embed/avatars/" + std::to_string(botSlot % 6) + ".png";
+  else
+  {
+  if (!(av[24] & 1)) return 0;
+  for (int i = 0; i < 8; i++) id = (id << 8) | av[i];
+  if (!id) return 0;
+  }
+  const std::string ids = std::to_string((unsigned long long) id);
+  if (!path.empty()) {}
+  else if (av[24] & 2)
+  {
+    char hx[33];
+    for (int i = 0; i < 16; i++) snprintf(hx + 2 * i, 3, "%02x", av[8 + i]);
+    const std::string h = std::string((av[24] & 4) ? "a_" : "") + hx;
+    if ((av[24] & 8) && !StreamSecrets::Get().discordGuildId.empty())
+      path = "/guilds/" + StreamSecrets::Get().discordGuildId + "/users/" + ids + "/avatars/" + h + ".png?size=64";
+    else
+      path = "/avatars/" + ids + "/" + h + ".png?size=64";
+  }
+  else
+    path = "/embed/avatars/" + std::to_string((unsigned) ((id >> 22) % 6)) + ".png";
+  std::lock_guard<std::mutex> lk(s_avMx);
+  auto it = s_avTex.find(path);
+  if (it == s_avTex.end())
+  {
+    if (s_avTex.size() >= 64) return 0;
+    s_avTex[path] = SpkAvTex{ 0, 0, {}, 0, 0 };
+    std::thread([path]() {
+      std::string body;
+      const int st = StreamHttp::Request(L"cdn.discordapp.com", L"GET", path, "", "", &body, 8000);
+      int w = 0, h = 0, n = 0;
+      unsigned char *px = st == 200 && !body.empty() ? stbi_load_from_memory((const unsigned char *) body.data(), (int) body.size(), &w, &h, &n, 4) : nullptr;
+      std::lock_guard<std::mutex> lk2(s_avMx);
+      SpkAvTex &e = s_avTex[path];
+      if (px && w > 0 && h > 0) { e.px.assign(px, px + (size_t) w * h * 4); e.w = w; e.h = h; e.st = 1; }
+      else e.st = 3;
+      if (px) stbi_image_free(px);
+      printf("[NameTags] Discord icon: HTTP %d%s\n", st, e.st == 1 ? "" : " (not shown)");
+    }).detach();
+    return 0;
+  }
+  SpkAvTex &e = it->second;
+  if (e.st == 1)
+  {
+    GLint prev = 0;
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev);
+    glGenTextures(1, &e.tex);
+    glBindTexture(GL_TEXTURE_2D, e.tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, e.w, e.h, 0, GL_RGBA, GL_UNSIGNED_BYTE, e.px.data());
+    glBindTexture(GL_TEXTURE_2D, (GLuint) prev);
+    std::vector<unsigned char>().swap(e.px);
+    e.st = 2;
+  }
+  return e.st == 2 ? e.tex : 0;
+}
+
+static void DrawNameTags(int mode, bool names = true)
 {
   // 12/05 (owner): the world -> eye matrix and frustum the 3D world of this picture was drawn with (New3D.cpp), not the
   // game's camera from RAM - the tags stay on the models. The game's RAM runs a frame (or so) ahead of the picture: of the
@@ -1133,24 +1216,44 @@ static void DrawNameTags()
   const ImVec2 disp = ImGui::GetIO().DisplaySize;
   ImFont *font = s_tagFont ? s_tagFont : ImGui::GetFont();
   const float size = std::min(34.0f, std::max(13.0f, disp.y * 0.032f));
-  struct Item { float x, y, z; const SpkNameTag *t; };
-  Item items[8];
+  struct Item { float x, y, z; const SpkNameTag *t; bool edge; };   // edge (12/11): an ally off the screen, at its edge
+  Item items[28];
   int ni = 0;
-  for (int i = 0; i < nt.n && i < 8; i++)
+  for (int i = 0; i < nt.n && i < 28; i++)
   {
     const SpkNameTag &t = nt.t[i];
-    if (!s_tagSelf && t.slot == nt.self) continue;
+    const bool player = !t.boss && !t.mob;
+    if (mode >= 4 || (mode == 3 && !t.boss) || (mode == 2 && player) || (mode == 1 && player && t.slot == nt.self)) continue;
     const float *p = t.pos;   // eye = E (p, 1); GL eye space looks down -z
     const float ex = E[0] * p[0] + E[4] * p[1] + E[8] * p[2] + E[12];
     const float ey = E[1] * p[0] + E[5] * p[1] + E[9] * p[2] + E[13];
     const float ez = -(E[2] * p[0] + E[6] * p[1] + E[10] * p[2] + E[14]);
-    if (ez < 0.2f) continue;                                    // behind us / at the lens
+    // 12/11 (owner): an ally (a player, not us) off the screen / behind us - only its Discord icon, held at the picture's
+    // edge in its direction (from the picture's centre)
+    const float scrL = vx, scrT = disp.y - (vy + vh), cxs = vx + vw * 0.5f, cys = scrT + vh * 0.5f;
+    const bool ally = player && t.slot != nt.self;
+    if (ez < 0.2f)                                              // behind us / at the lens
+    {
+      if (!ally) continue;
+      float dx = ex, dy = -ey;
+      if (std::fabs(dx) < 1e-4f && std::fabs(dy) < 1e-4f) dy = 1.0f;
+      const float k = std::min(std::fabs(dx) > 1e-6f ? vw * 0.5f / std::fabs(dx) : 1e30f, std::fabs(dy) > 1e-6f ? vh * 0.5f / std::fabs(dy) : 1e30f);
+      items[ni++] = { cxs + dx * k, cys + dy * k, std::fabs(ez) + 1.0f, &t, true };
+      continue;
+    }
     const float nx = (2.0f * (ex / ez) - (R + L)) / (R - L);
     const float ny = (2.0f * (ey / ez) - (T + B)) / (T - B);
     const float sx = vx + (nx + 1.0f) * 0.5f * vw;
     const float sy = disp.y - (vy + (ny + 1.0f) * 0.5f * vh);
+    if (ally && (sx < scrL || sx > scrL + vw || sy < scrT || sy > scrT + vh))
+    {
+      const float dx = sx - cxs, dy = sy - cys;
+      const float k = std::min(std::fabs(dx) > 1e-6f ? vw * 0.5f / std::fabs(dx) : 1e30f, std::fabs(dy) > 1e-6f ? vh * 0.5f / std::fabs(dy) : 1e30f);
+      items[ni++] = { cxs + dx * k, cys + dy * k, ez, &t, true };
+      continue;
+    }
     if (sx < -200.0f || sx > disp.x + 200.0f || sy < -50.0f || sy > disp.y + 50.0f) continue;
-    items[ni++] = { sx, sy, ez, &t };
+    items[ni++] = { sx, sy, ez, &t, false };
   }
   std::sort(items, items + ni, [](const Item &p, const Item &q) { return p.z > q.z; });   // the far ones first
   ImDrawList *dl = ImGui::GetForegroundDrawList();
@@ -1160,41 +1263,111 @@ static void DrawNameTags()
   for (int i = 0; i < ni; i++)
   {
     const Item &it = items[i];
-    const ImVec2 ts = font->CalcTextSizeA(size, FLT_MAX, 0.0f, it.t->name);
-    const float pad = size * 0.25f;
+    const float sz = it.t->boss ? size : it.t->mob ? std::floor(size * 0.85f * 0.5f) : std::floor(size * 0.85f * 0.75f);   // 12/07 (owner): the players' names a little smaller (85 %, later 75 % of that); small fry half of the 85 %
+    // 12/11 (owner): the name up to 11 characters (UTF-8: 11 code points)
+    char nm[132];
+    {
+      size_t o = 0; int cps = 0;
+      const char *s = it.t->name;
+      while (s[o] && o < sizeof(nm) - 1)
+      {
+        if ((s[o] & 0xC0) != 0x80 && ++cps > 11) break;
+        nm[o] = s[o]; o++;
+      }
+      nm[o] = 0;
+    }
+    // 12/11 (owner): HELP - the name and "HELP!!" by turns (16 frames each, as the game's HUD); the box keeps the wider one's size
+    const char *shown = (it.t->help && (nt.f & 16u)) ? "HELP!!" : nm;
+    const ImVec2 tsN = font->CalcTextSizeA(sz, FLT_MAX, 0.0f, nm), tsS = font->CalcTextSizeA(sz, FLT_MAX, 0.0f, shown);
+    const ImVec2 ts = it.t->help ? ImVec2(std::max(tsN.x, font->CalcTextSizeA(sz, FLT_MAX, 0.0f, "HELP!!").x), tsN.y) : tsN;
+    const float pad = sz * 0.25f;
     // 12/05 (owner: "just above the head, whatever the camera does"): it.y is the top of the head on the screen; the tag
     // sits the same few pixels above it at any camera angle / distance
-    const float gap = size * 0.35f;
-    // 12/05 (owner): a small HP bar under the name - green over 50 %, yellow over 25 %, red below; the name goes up by its height
-    const float barH = std::max(3.0f, std::floor(size * 0.18f)), barW = std::max(ts.x * 0.8f, size * 2.5f), barGap = std::max(2.0f, std::floor(size * 0.12f));
-    const ImVec2 p0(std::floor(it.x - ts.x * 0.5f), std::floor(it.y - ts.y - pad * 0.5f - gap - barH - barGap));
-    dl->AddRectFilled(ImVec2(p0.x - pad, p0.y - pad * 0.5f), ImVec2(p0.x + ts.x + pad, p0.y + ts.y + pad * 0.5f), IM_COL32(0, 0, 0, 140), size * 0.25f);
-    // 12/05 (owner: "the name in the costume's colour, black as grey"): red blue green orange pink purple black white
-    // 12/06 (owner, CostumeRandom): 16 looks - then yellow lime mint cyan navy brown maroon olive (dark ones lighter, to read)
-    static const ImU32 kTagCol[16] = { IM_COL32(240, 64, 64, 255), IM_COL32(80, 130, 255, 255), IM_COL32(64, 210, 90, 255), IM_COL32(255, 150, 40, 255),
-                                       IM_COL32(255, 130, 200, 255), IM_COL32(175, 100, 240, 255), IM_COL32(150, 150, 150, 255), IM_COL32(255, 255, 255, 255),
-                                       IM_COL32(250, 230, 50, 255), IM_COL32(150, 240, 60, 255), IM_COL32(60, 220, 170, 255), IM_COL32(60, 220, 240, 255),
-                                       IM_COL32(100, 120, 235, 255), IM_COL32(180, 120, 70, 255), IM_COL32(200, 70, 100, 255), IM_COL32(180, 180, 70, 255) };
-    dl->AddText(font, size, p0, kTagCol[it.t->col & 15], it.t->name);
-    if (it.t->hpMax > 0)
+    const float gap = sz * 0.35f;
+    const float th = std::max(1.0f, std::floor(sz * 0.08f));   // the frames' thickness (12/11)
+    // 12/05 (owner): a small HP bar under the name - green over 50 %, yellow over 25 %, red below
+    const float barH = std::max(4.0f, std::floor(sz * 0.27f)) * ((!it.t->boss && !it.t->mob) ? 2.0f : 1.0f)   /* 12/10 (owner): a little thicker (was 0.18, at least 3); 12/11 (owner): a player's twice that */, barGap = std::max(2.0f, std::floor(sz * 0.12f)) + th;
+    // 12/07 (owner): the background - a boss gold; a player by character (12/07 later: Spike dark blue, White dark yellow,
+    // Linda dark pink, Tenshin dark green); small fry black
+    static const ImU32 kChrBg[4] = { IM_COL32(15, 30, 110, 200), IM_COL32(110, 95, 0, 200), IM_COL32(120, 25, 75, 200), IM_COL32(15, 85, 25, 200) };
+    const ImU32 tagBg = it.t->boss ? IM_COL32(255, 200, 40, 235) : (!it.t->mob && it.t->chr >= 0 && it.t->chr < 4) ? kChrBg[it.t->chr] : IM_COL32(0, 0, 0, 140);
+    static const ImU32 kFlash[2] = { IM_COL32(240, 50, 50, 255), IM_COL32(60, 220, 80, 255) };
+    const ImU32 flashC = kFlash[(nt.f / 2u) % 2u];   // 12/10 (owner): the HELP state - red / green, 2 frames each
+    const ImU32 frameC = it.t->help ? flashC : IM_COL32(230, 230, 230, 220);   // 12/11 (owner): the frames light grey; HELP flashes them
+    // 12/11 later (owner, with a picture): the tag as one block -
+    //   [Discord icon, large] [ name box           ]
+    //                         [ HP bar ][ SP x5 box ]
+    // the name box and the HP bar + SP box are the same width; the icon is the block's height, left of both (a player only,
+    // hidden with the name by Tab); the SP box always has room for 5 marks
+    const bool player = !it.t->boss && !it.t->mob;
+    const bool hasBar = it.t->hpMax > 0, hasSp = player && hasBar;
+    // 12/11 later (owner): the SP box right against the HP bar's frame, 5 yellow squares the bar's height (no lightning marks)
+    // 12/11 later still (owner: "the count is hard to see"): back to the lightning marks, the box as tall as they are; the
+    // HP bar sits in the middle of that row
+    const float bh = std::max(11.0f, std::floor(sz * 0.75f)), bw = std::floor(bh * 0.6f);
+    const float spW = hasSp ? 5.0f * bw + 4.0f + 4.0f : 0.0f, spGap = hasSp ? th + 3.0f : 0.0f;   // 12/11 later (owner): a little gap after all
+    const float rowH = hasBar ? (hasSp ? bh + 2.0f : barH) : 0.0f;
+    const float nameH = names ? ts.y + pad : 0.0f;
+    const float W = std::floor(std::max(names ? ts.x + 2.0f * pad : 0.0f, hasBar ? sz * 2.5f + spGap + spW : 0.0f));
+    const float totalH = nameH + (names && hasBar ? barGap : 0.0f) + rowH;
+    const GLuint avTex = (names && player) ? SpkAvatarTex(it.t->av, it.t->bot ? it.t->slot : -1) : 0;
+    const float avSide = std::floor(totalH), avW = avTex ? avSide + th + 3.0f : 0.0f;
+    if (it.edge)   // 12/11 (owner): off the screen - the icon alone, kept inside the picture (also with Tab); its round frame
+    {              // flashes in HELP like the tag's
+      const GLuint eTex = avTex ? avTex : SpkAvatarTex(it.t->av, it.t->bot ? it.t->slot : -1);
+      if (eTex)
+      {
+        const float side = std::floor(tsN.y + pad + barGap + rowH);
+        const float scrT = disp.y - (vy + vh);
+        const float ax = std::floor(std::min(std::max(it.x - side * 0.5f, vx + 2.0f), vx + vw - side - 2.0f));
+        const float ay = std::floor(std::min(std::max(it.y - side * 0.5f, scrT + 2.0f), scrT + vh - side - 2.0f));
+        dl->AddImageRounded((ImTextureID) (intptr_t) eTex, ImVec2(ax, ay), ImVec2(ax + side, ay + side), ImVec2(1, 1), ImVec2(0, 0), IM_COL32(255, 255, 255, 255), side * 0.5f);
+        dl->AddCircle(ImVec2(ax + side * 0.5f, ay + side * 0.5f), side * 0.5f, frameC, 0, th);
+      }
+      continue;
+    }
+    const float x0 = std::floor(it.x - (avW + W) * 0.5f), bx = x0 + avW, top = std::floor(it.y - gap - totalH);
+    if (avTex)
+      dl->AddImageRounded((ImTextureID) (intptr_t) avTex, ImVec2(x0, top), ImVec2(x0 + avSide, top + avSide), ImVec2(1, 1), ImVec2(0, 0) /* 12/11 (owner): it came out upside down and mirrored */, IM_COL32(255, 255, 255, 255), avSide * 0.5f);
+    if (names)   // 12/10 (owner): Tab hides the name and its box; the bar stays
+    {
+      const ImVec2 n0(bx, top), n1(bx + W, top + nameH);
+      dl->AddRectFilled(n0, n1, tagBg, sz * 0.25f);
+      // 12/11 (owner): a frame round the name - a boss dark brown on the gold, the others light grey (HELP: flashing)
+      dl->AddRect(n0, n1, it.t->boss ? IM_COL32(70, 40, 0, 255) : frameC, sz * 0.25f, 0, th);
+      // the name: a boss black on gold, small fry red, a player white (12/11)
+      dl->AddText(font, sz, ImVec2(std::floor(bx + (W - tsS.x) * 0.5f), top + std::floor(pad * 0.5f)),
+                  it.t->boss ? IM_COL32(0, 0, 0, 255) : it.t->mob ? IM_COL32(240, 60, 60, 255) : IM_COL32(255, 255, 255, 255), shown);
+    }
+    if (hasBar)
     {
       const float f = std::min(1.0f, std::max(0.0f, (float) it.t->hp / (float) it.t->hpMax));
-      const ImVec2 b0(std::floor(it.x - barW * 0.5f), std::floor(p0.y + ts.y + pad * 0.5f + barGap));
+      const float rowTop = std::floor(top + totalH - rowH);   // 12/11 (owner: the SP box sat 1 px lower): whole pixels for both
+      const float barW = W - spGap - spW;
+      const ImVec2 b0(bx, std::floor(rowTop + (rowH - barH) * 0.5f));
       const ImVec2 b1(b0.x + std::floor(barW), b0.y + barH);
-      const ImU32 c = f > 0.5f ? IM_COL32(60, 220, 80, 255) : (f > 0.25f ? IM_COL32(250, 210, 40, 255) : IM_COL32(240, 50, 50, 255));
-      dl->AddRectFilled(ImVec2(b0.x - 1, b0.y - 1), ImVec2(b1.x + 1, b1.y + 1), IM_COL32(0, 0, 0, 170));
+      ImU32 c = f > 0.5f ? IM_COL32(60, 220, 80, 255) : (f > 0.25f ? IM_COL32(250, 210, 40, 255) : IM_COL32(240, 50, 50, 255));
+      if (it.t->help)
+        c = flashC;   // 12/10 (owner): HELP - red / green, 2 frames each
+      dl->AddRectFilled(b0, b1, IM_COL32(0, 0, 0, 170));
       if (f > 0.0f) dl->AddRectFilled(b0, ImVec2(b0.x + std::max(1.0f, std::floor(barW * f)), b1.y), c);
-      // 12/05 (owner): the special stock as small yellow lightning marks right of the bar (3 = three marks; 0-5)
-      const int sp = std::min(5, std::max(0, it.t->sp));
-      const float bh = std::max(7.0f, std::floor(size * 0.5f)), bw = bh * 0.6f, cy = (b0.y + b1.y) * 0.5f;
-      static const float kBolt[6][2] = { { 0.62f, 0.0f }, { 0.08f, 0.56f }, { 0.44f, 0.56f }, { 0.30f, 1.0f }, { 0.92f, 0.42f }, { 0.54f, 0.42f } };
-      for (int k = 0; k < sp; k++)
+      dl->AddRect(b0, b1, frameC, 0.0f, 0, th);   // 12/11 (owner): the HP bar's frame
+      // 12/05 (owner): the special stock as yellow lightning marks right of the bar (0-5); 12/11 later (owner): in a box
+      // with room for 5
+      if (hasSp)
       {
-        const float x0 = b1.x + 3.0f + k * (bw + 1.0f), y0 = cy - bh * 0.5f;
-        ImVec2 pts[6];
-        for (int j = 0; j < 6; j++) pts[j] = ImVec2(x0 + kBolt[j][0] * bw, y0 + kBolt[j][1] * bh);
-        dl->AddConcavePolyFilled(pts, 6, IM_COL32(255, 220, 40, 255));
-        dl->AddPolyline(pts, 6, IM_COL32(0, 0, 0, 200), ImDrawFlags_Closed, 1.0f);
+        const ImVec2 s0(bx + W - spW, rowTop), s1(bx + W, rowTop + rowH);
+        const int sp = std::min(5, std::max(0, it.t->sp));
+        static const float kBolt[6][2] = { { 0.62f, 0.0f }, { 0.08f, 0.56f }, { 0.44f, 0.56f }, { 0.30f, 1.0f }, { 0.92f, 0.42f }, { 0.54f, 0.42f } };
+        for (int k = 0; k < sp; k++)
+        {
+          const float px = s0.x + 2.0f + k * (bw + 1.0f), py = rowTop + 1.0f;
+          ImVec2 pts[6];
+          for (int j = 0; j < 6; j++) pts[j] = ImVec2(px + kBolt[j][0] * bw, py + kBolt[j][1] * bh);
+          dl->AddConcavePolyFilled(pts, 6, IM_COL32(255, 220, 40, 255));
+          dl->AddPolyline(pts, 6, IM_COL32(0, 0, 0, 200), ImDrawFlags_Closed, 1.0f);
+        }
+        (void) s1;   // 12/11 later (owner): no box round the SP marks
       }
     }
   }
@@ -1827,8 +2000,8 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
   if (ImGui::GetIO().Fonts->Fonts.empty())
     PonUI::AddWindowsFont(16.0f);   // 11/24 (owner): the overlay's text in a Windows font
   s_tagFont = PonUI::AddWindowsFont(24.0f, true);   // 12/05: the name tags (Japanese names: the glyphs load as needed)
-  s_tagsLocal = s_tagsStream = s_runtime_config["NameTags"].ValueAsDefault<bool>(true);
-  s_tagSelf = s_runtime_config["NameTagSelf"].ValueAsDefault<bool>(true);
+  s_tagModeLocal = !s_runtime_config["NameTags"].ValueAsDefault<bool>(true) ? 4 : !s_runtime_config["NameTagSelf"].ValueAsDefault<bool>(true) ? 1 : 0;
+  s_tagModeStream = s_tagModeLocal;
   // 12/05 (owner): our player's name for the others' tags - a LOCAL cabinet's ini PlayerName (or "P<slot>"); a stream /
   // netlink slot gets its player's Discord name when one connects (below)
   if (!streamingEnabled && !s_runtime_config["SatelliteClone"].ValueAsDefault<bool>(false))
@@ -1838,6 +2011,55 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
     if (pn.empty())
       pn = "P" + std::to_string(lp >= 1 && lp <= 8 ? lp : 1);
     SpikeoutSetPlayerName(pn);
+    // 12/07 (owner): the launcher's login, PonMi/Config/DiscordLogin.ini (one up from the cabinet folder), when it is there
+    if (std::ifstream("../Config/DiscordLogin.ini").good())
+      DiscordAuth::SetLoginFile("../Config/DiscordLogin.ini");
+    // 12/07 (owner: "on a LOCAL cabinet my tag = my Discord nickname"): logged in to Discord (the login file above)
+    // -> the server nickname (else the Discord display name), looked up in the background (network, a few seconds); until
+    // then / without a login: PlayerName / P<slot> as above
+    if (DiscordAuth::GetState() == DiscordAuth::State::LoggedIn)
+    {
+      std::thread([]() {
+        std::string name = DiscordAuth::UserName();
+        std::string token;
+        if (DiscordAuth::HostConfigured() && DiscordAuth::GetAccessToken(token) && !token.empty())
+        {
+          std::string nick, id, avh;
+          bool gav = false;
+          if (DiscordAuth::CheckMember(token, nick, id, &avh, &gav) == DiscordAuth::Check::Member)
+          {
+            if (!nick.empty())
+              name = nick;
+            // 12/11 (owner): our Discord icon for the tags (link record +0x2DC, Model3.cpp): ID, hash, flags
+            uint8_t av[25] = {};
+            const unsigned long long uid = strtoull(id.c_str(), nullptr, 10);
+            for (int i = 0; i < 8; i++) av[i] = (uint8_t) (uid >> (56 - 8 * i));
+            av[24] = uid ? 1 : 0;
+            std::string hx = avh;
+            if (hx.size() == 34 && hx.compare(0, 2, "a_") == 0) { hx = hx.substr(2); av[24] |= 4; }
+            bool ok = hx.size() == 32;
+            for (int i = 0; ok && i < 16; i++)
+            {
+              unsigned v = 0;
+              ok = sscanf(hx.c_str() + 2 * i, "%2x", &v) == 1;
+              av[8 + i] = (uint8_t) v;
+            }
+            if (ok) av[24] |= 2 | (gav ? 8 : 0);
+            else { memset(av + 8, 0, 16); av[24] &= 1; }
+            if (!name.empty())
+              SpikeoutSetPlayerName(name);
+            SpikeoutSetPlayerAvatar(av);
+            printf("[NameTags] our name: the Discord name, icon %s\n", (av[24] & 2) ? "set" : "the default");
+            return;
+          }
+        }
+        if (!name.empty())
+        {
+          SpikeoutSetPlayerName(name);
+          printf("[NameTags] our name: the Discord name\n");
+        }
+      }).detach();
+    }
   }
   ImGui_ImplSDL2_InitForOpenGL(s_window, SDL_GL_GetCurrentContext());
   ImGui_ImplOpenGL3_Init("#version 150");
@@ -1853,7 +2075,7 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
       return;
     NetlinkStats st = NetlinkClientStats();
     const bool hud = s_netlinkHud && st.on;
-    const bool tags = s_tagsLocal && g_spkNameTags.n > 0;   // 12/05 (owner): name tags on our window (F4)
+    const bool tags = s_tagModeLocal < 4 && g_spkNameTags.n > 0;   // 12/05 (owner): name tags on our window (F4)
     if (!hud && !tags)
       return;
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo);
@@ -1862,7 +2084,7 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
     ImGui_ImplSDL2_NewFrame();
     ImGui::NewFrame();
     if (tags)
-      DrawNameTags();
+      DrawNameTags(s_tagModeLocal, s_tagNamesLocal);
     if (!hud)
     {
       ImGui::Render();
@@ -1902,7 +2124,7 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
     bool hasBitrate = false;   // 11/24: the bitrate notice is the client's now (PushBitrateNotify sends a NOTICE)
     (void) now;
     // 12/05 (owner): the name tags in the stream picture (the stream client's F4 turns them off / on)
-    const bool tags = s_tagsStream && g_spkNameTags.n > 0 && superAA->IsStreamingEnabled() && superAA->IsEncodeOn();
+    const bool tags = s_tagModeStream < 4 && g_spkNameTags.n > 0 && superAA->IsStreamingEnabled() && superAA->IsEncodeOn();
     bool needDraw   = s_debugPanelVisible || hasBitrate || tags;
     if (!needDraw) return;
 
@@ -1924,7 +2146,7 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
     }
     ImGui::NewFrame();
     if (tags)
-      DrawNameTags();
+      DrawNameTags(s_tagModeStream);
 
     // Debug panel (Alt+D)
     if (s_debugPanelVisible)
@@ -2022,8 +2244,8 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
     cb.onMetaKeys = [](uint8_t risen) {
       if (risen & StreamProto::META_NAMES)   // 12/05 (owner): the stream client's F4
       {
-        s_tagsStream = !s_tagsStream;
-        printf("[NameTags] In the stream picture: %s\n", s_tagsStream ? "on" : "off");
+        s_tagModeStream = (s_tagModeStream + 1) % 5;
+        printf("[NameTags] In the stream picture: %s\n", kTagModeName[s_tagModeStream]);
       }
       // Bitrate ceiling up/down from the client's arrow keys (SV-15, same as the old XInput meta keys)
       if (risen & StreamProto::META_BITRATE_UP)
@@ -2718,13 +2940,22 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
         if (d && !kd) g_satKeyLock = 2;
         kl = l; kr = r; ku = u; kd = d;
       }
+      // 12/10 (owner): Tab = the names on the tags of our window on / off (the HP bars and the special marks stay)
+      static bool tab_prev = false;
+      const bool tab_now = ks[SDL_SCANCODE_TAB] != 0;
+      if (tab_now && !tab_prev)
+      {
+        s_tagNamesLocal = !s_tagNamesLocal;
+        printf("[NameTags] names %s\n", s_tagNamesLocal ? "on" : "off");
+      }
+      tab_prev = tab_now;
       // 12/05 (owner): F4 = the name tags on our window on / off
       static bool f4_prev = false;
       const bool f4_now = ks[SDL_SCANCODE_F4] != 0;
       if (f4_now && !f4_prev)
       {
-        s_tagsLocal = !s_tagsLocal;
-        printf("[NameTags] %s\n", s_tagsLocal ? "on" : "off");
+        s_tagModeLocal = (s_tagModeLocal + 1) % 5;
+        printf("[NameTags] %s\n", kTagModeName[s_tagModeLocal]);
       }
       f4_prev = f4_now;
       // 12/05 (owner): F12 = the next window size, F11 = the one before (see NextNetlinkWindowSize), on a netlink client from

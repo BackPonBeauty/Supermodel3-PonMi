@@ -34,6 +34,7 @@ namespace DiscordAuth
   void StartLogin();                 // opens the browser; finishes in the background (up to 3 minutes)
   void CancelLogin();
   void Logout();                     // forgets the saved tokens
+  void SetLoginFile(const std::string &path);   // 12/07: read / save the login there (default Config/DiscordLogin.ini)
 
   // A valid access token (refreshed if needed). Blocking (network) when a refresh is needed.
   // Returns false when not logged in or the refresh failed.
@@ -44,7 +45,9 @@ namespace DiscordAuth
 
   bool  HostConfigured();            // DiscordGuildId is set
   // Blocking (network, up to ~5 s). name: guild nick, else global name, else user name. userId: Discord ID.
-  Check CheckMember(const std::string &token, std::string &name, std::string &userId);
+  // 12/11: avatar (optional): the avatar hash - the server one when set (guildAvatar = true), else the user's; "" = none
+  Check CheckMember(const std::string &token, std::string &name, std::string &userId,
+                    std::string *avatar = nullptr, bool *guildAvatar = nullptr);
 }
 
 #endif // INCLUDED_STREAM_DISCORDAUTH_H

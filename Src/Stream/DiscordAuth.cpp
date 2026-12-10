@@ -31,7 +31,8 @@
 
 namespace DiscordAuth
 {
-  static const char *kLoginFile = "Config/DiscordLogin.ini";
+  static std::string s_loginFile = "Config/DiscordLogin.ini";   // 12/07: SetLoginFile (a LOCAL cabinet: the launcher's PonMi/Config)
+  #define kLoginFile s_loginFile.c_str()
   static const char *kScopes = "identify guilds.members.read";
 
   // ---------------------------------------------------------------------------------------------------------
@@ -433,6 +434,15 @@ namespace DiscordAuth
       s_loginThread.join();
   }
 
+  void SetLoginFile(const std::string &path)
+  {
+    std::lock_guard<std::mutex> lock(s_lock);
+    s_loginFile = path;
+    s_loaded = false;
+    s_saved = Saved();
+    s_state = State::LoggedOut;
+  }
+
   void Logout()
   {
     CancelLogin();
@@ -479,12 +489,12 @@ namespace DiscordAuth
     return !StreamSecrets::Get().discordGuildId.empty();
   }
 
-  Check CheckMember(const std::string &token, std::string &name, std::string &userId)
+  Check CheckMember(const std::string &token, std::string &name, std::string &userId, std::string *avatar, bool *guildAvatar)
   {
     if (!HostConfigured())
       return Check::Unavailable;
     // The same client re-sends HELLO every 500 ms while we wait; remember answers for a minute.
-    struct Cached { Check result; std::string name, id; DWORD at; };
+    struct Cached { Check result; std::string name, id; DWORD at; std::string av; bool gav; };
     static std::mutex cacheLock;
     static std::map<std::string, Cached> cache;
     {
@@ -494,6 +504,8 @@ namespace DiscordAuth
       {
         name = it->second.name;
         userId = it->second.id;
+        if (avatar) *avatar = it->second.av;
+        if (guildAvatar) *guildAvatar = it->second.gav;
         return it->second.result;
       }
     }
@@ -503,6 +515,8 @@ namespace DiscordAuth
                                  "/api/v10/users/@me/guilds/" + StreamSecrets::Get().discordGuildId + "/member",
                                  "Authorization: Bearer " + token + "\r\n", "", &body);
     Check result;
+    std::string av;
+    bool gav = false;
     MiniJson::Value v;
     if (st == 200 && MiniJson::Parse(body, v))
     {
@@ -511,6 +525,10 @@ namespace DiscordAuth
       std::string nick = v.GetString("nick");
       userId = user ? user->GetString("id") : "";
       name = !nick.empty() ? nick : (user ? DisplayName(*user) : "");
+      av = v.GetString("avatar");   // 12/11 (owner: the Discord icon on the name tag): the server avatar, else the user's
+      gav = !av.empty();
+      if (av.empty() && user)
+        av = user->GetString("avatar");
     }
     else if (st == 401)
       result = Check::InvalidToken;
@@ -527,8 +545,10 @@ namespace DiscordAuth
       std::lock_guard<std::mutex> lock(cacheLock);
       if (cache.size() > 64)
         cache.clear();
-      cache[token] = { result, name, userId, GetTickCount() };
+      cache[token] = { result, name, userId, GetTickCount(), av, gav };
     }
+    if (avatar) *avatar = av;
+    if (guildAvatar) *guildAvatar = gav;
     return result;
   }
 }

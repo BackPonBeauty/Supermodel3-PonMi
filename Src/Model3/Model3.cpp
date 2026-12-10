@@ -287,6 +287,30 @@ static float g_spikeoutJumpMul = 1.0f;       // 11/26 PlayerJumpMul=X (1.0-6.0):
 static bool g_spikeoutSpikeJr = false;      // 11/23 SpikeJr=1: players who picked Spike play Spike Jr (character 4; must be set on every cabinet)
 static UINT8 g_spikeoutJrChar = 4;          // 11/27 (owner, for one test): SpikeJrChar = the character Spike becomes (4 Jr, 33 NORAH)
 static UINT8 g_spikeoutForceCharP1 = 0;     // 11/27 (owner, one test): ForceCharP1 = N - the owner's cheat, player 1 Rob +0x3F00 word = (N << 24) | 450 every frame
+// 12/11 (owner) FriendlyAttack=1: players 0-3 and 4-7 are two sides - their attacks hit the other side's players, and the
+// bots take the other side's players as enemies. (8-link only; every cabinet must have the same setting.)
+// The game's attack target mask (Rob +0x1BDC, one bit per slot, slot 0 = the top bit; 0x26EB0) of a player is
+// 0x00FFFFFF with the 8-link patches (slots 8-31); the cave at 0x1420 adds 0x0F000000 (slots 4-7) for slots 0-3 and
+// 0xF0000000 (slots 0-3) for slots 4-7. The player-player pairs of the collision loop (0x272B8) went through 0x27384, which
+// passes only when one of the two has Rob +0x48 bit 0x10000000 - they go straight to the pair test 0x273A4 now
+static const Spikeout8LinkPatch s_friendlyPatch[] =
+{
+	{ 0x01420, 0x00000000, 0x3CE00100 },   // lis r7,0x0100
+	{ 0x01424, 0x00000000, 0x38E7FFFF },   // addi r7,r7,-1        0x00FFFFFF: slots 8-31 (as before)
+	{ 0x01428, 0x00000000, 0x880E0072 },   // lbz r0,0x72(r14)     the attacker's slot
+	{ 0x0142C, 0x00000000, 0x28000004 },   // cmplwi r0,4
+	{ 0x01430, 0x00000000, 0x41800014 },   // blt 0x1444
+	{ 0x01434, 0x00000000, 0x28000008 },   // cmplwi r0,8
+	{ 0x01438, 0x00000000, 0x40800010 },   // bge 0x1448
+	{ 0x0143C, 0x00000000, 0x64E7F000 },   // oris r7,r7,0xF000    slots 4-7: + slots 0-3
+	{ 0x01440, 0x00000000, 0x48000008 },   // b 0x1448
+	{ 0x01444, 0x00000000, 0x64E70F00 },   // oris r7,r7,0x0F00    slots 0-3: + slots 4-7
+	{ 0x01448, 0x00000000, 0x48025B34 },   // b 0x26F7C            (stw r7,0x1BDC(r14))
+	{ 0x26EF0, 0x3CE00100, 0x4BFDA530 },   // b 0x1420             the player's mask (was the 8-link lis r7,0x0100)
+	{ 0x26F28, 0x3CE00100, 0x4BFDA4F8 },   // b 0x1420             the player's special-attack mask
+	{ 0x272B8, 0x408200CD, 0x408200ED },   // bnel 0x273A4         player-player pairs: the pair test (was bnel 0x27384)
+};
+static bool g_spikeoutFriendly = false;
 static bool g_spikeoutTimerStop = false;    // 11/17 TimerStop=1: hold the countdown timers at 99 with 4 or fewer players too (5+ always hold; must be set on every cabinet)
 static bool g_spikeoutAI = false;
 #include <atomic>
@@ -312,10 +336,20 @@ static bool SpkHumanHere()
 static std::mutex s_linkNameMx;
 static std::string s_linkName;
 static std::atomic<bool> s_linkNameClient{ false };   // 12/05: a netlink client (lobby NETLINK slot) writes its own name too
+// 12/11 (owner: the Discord icon on the name tag): our player's Discord avatar in our own link record +0x2DC..+0x2F4 (25
+// bytes: +0 user ID, 8 bytes big-endian; +8 avatar hash, 16 bytes; +24 flags: 1 set, 2 has a hash, 4 animated "a_", 8 the
+// server avatar). Main.cpp builds it; a new name clears it (a stream player is somebody else)
+static uint8_t s_linkAv[25];
 void SpikeoutSetPlayerName(const std::string &name)
 {
 	std::lock_guard<std::mutex> lk(s_linkNameMx);
 	s_linkName = name.substr(0, 127);
+	memset(s_linkAv, 0, sizeof(s_linkAv));
+}
+void SpikeoutSetPlayerAvatar(const uint8_t av[25])
+{
+	std::lock_guard<std::mutex> lk(s_linkNameMx);
+	memcpy(s_linkAv, av, sizeof(s_linkAv));
 }
 void SpikeoutSetNetlinkClientName(const std::string &name)
 {
@@ -3248,28 +3282,34 @@ static void SpikeoutP1StateTick(UINT8 *ram)   // every frame: mark (bot) or unma
 	// the same name there from the session, so both stay alike)
 	if (g_spikeofe8task && g_satClone.on && s_linkNameClient)
 	{
-		std::string nm;
+		std::string nm; uint8_t av[25];
 		{
 			std::lock_guard<std::mutex> lk(s_linkNameMx);
 			nm = s_linkName;
+			memcpy(av, s_linkAv, sizeof(av));
 		}
 		*(UINT32 *) &ram[0x140100 + 0x23C] = 0x4E414D31u;   // "NAM1"
 		for (unsigned i = 0; i < 128; i++)
 			ram[(0x140100 + 0x240 + i) ^ 3] = i < nm.size() ? (UINT8) nm[i] : 0;
+		for (unsigned i = 0; i < 25; i++)
+			ram[(0x140100 + 0x2DC + i) ^ 3] = av[i];   // 12/11: the Discord avatar
 	}
 	if (!g_spikeofe8task || g_satClone.on) return;   // 11/20: the satellite clone keeps the followed node's mark
 	bool bot = g_spikeoutAI && !SpkHumanHere();   // a streaming client that took this slot is a human
 	*(UINT32 *) &ram[0x140100 + 0x2FC] = bot ? SPIKEOUT_BOT_MARK : 0;
 	// 12/05: our player's name (a bot: none - the others show "<character>_BOT")
-	std::string nm;
+	std::string nm; uint8_t av[25] = {};
 	if (!bot)
 	{
 		std::lock_guard<std::mutex> lk(s_linkNameMx);
 		nm = s_linkName;
+		memcpy(av, s_linkAv, sizeof(av));
 	}
 	*(UINT32 *) &ram[0x140100 + 0x23C] = 0x4E414D31u;   // "NAM1"
 	for (unsigned i = 0; i < 128; i++)
 		ram[(0x140100 + 0x240 + i) ^ 3] = i < nm.size() ? (UINT8) nm[i] : 0;
+	for (unsigned i = 0; i < 25; i++)
+		ram[(0x140100 + 0x2DC + i) ^ 3] = av[i];   // 12/11: the Discord avatar (a bot: none)
 }
 static bool SpikeoutP1Started(const UINT8 *ram)   // a human on another linked cabinet has started
 {
@@ -3730,6 +3770,24 @@ static int SpkComboPick(int chr, int kind, UINT32 rnd)
 	int idx[32]; unsigned n = 0;
 	for (unsigned i = 0; i < kCbN && n < 32; i++) if ((s_cbTab[i].chars & (1u << chr)) && s_cbTab[i].kind == kind) idx[n++] = (int) i;
 	if (!n) return -1;
+	return kCbBase + idx[rnd % n];
+}
+// 12/10 (owner: "surrounded, the bots only do B+C - B: make it 50 % and other moves too"): with 2+ enemies near - 50 % B+C - B
+// (the sweep), else one of this character's other combos (the grouped and the usual lists, none that starts with B+C - B)
+static int SpkComboPickCrowd(int chr, UINT32 rnd)
+{
+	if (chr < 0 || chr > 4) chr = 0;
+	if (((rnd >> 7) % 100u) < 50u) return kCbBase + 0;   // "B+C_B (sweep)"
+	int idx[32]; unsigned n = 0;
+	for (unsigned i = 1; i < kCbN && n < 32; i++)
+	{
+		const SpkCombo &c = s_cbTab[i];
+		if (!(c.chars & (1u << chr)) || (c.kind != 0 && c.kind != 2)) continue;
+		const char *nm = c.name; if (nm[0] && nm[1] == ' ') nm += 2;   // "W ", "S " ...
+		if (strncmp(nm, "B+C_B", 5) == 0) continue;
+		idx[n++] = (int) i;
+	}
+	if (!n) return kCbBase + 0;
 	return kCbBase + idx[rnd % n];
 }
 static UINT8 SpkComboButtons(int p, unsigned e)
@@ -5784,6 +5842,24 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 			bestd = bd; found = 1;
 			g_aiTgtOnMe = (*(const UINT32 *) &ram[er + 0x32E4] & 0x7FFFFF) == (rob & 0x7FFFFF);
 		}
+		// 12/11 (owner) FriendlyAttack=1: a live player of the other side (slots 0-3 / 4-7) is an enemy too - the nearest one is
+		// our target when it is nearer than the enemy chosen above
+		if (g_spikeoutFriendly)
+		{
+			const int mySl = (int) ((rob - 0x1A0000) / 0x4000);
+			for (int i = 0; i < np; i++)
+			{
+				const int p = plist[i];
+				if (p == mySl || (p < 4) == (mySl < 4) || hExcl(p)) continue;
+				const float qx = ppx[i] - px, qz = ppz[i] - pz, d = qx * qx + qz * qz;
+				if (mine < 0 || d < bd)
+				{
+					bd = d; mine = p;
+					ex = ppx[i]; ez = ppz[i]; bestd = d; found = 1;
+					g_aiTgtOnMe = (*(const UINT32 *) &ram[0x1A0000 + (unsigned) p * 0x4000 + 0x32E4] & 0x7FFFFF) == (rob & 0x7FFFFF);
+				}
+			}
+		}
 		tSlot = mine;
 		g_aiLogTarget = mine;
 		// 11/26 (owner): area 40 only (2nd-4th: and areas 27 / 29 / 43, each its own route) - marathon mode. Neither our HP going down nor one of our attacks landing for 15 s while
@@ -5810,11 +5886,21 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 				// it opened) the marathon is forced: it starts at once and only death, leaving the area or the last point end it.
 				static bool mForced = false;
 				bool a30Force = false;
+				// 12/10 (owner: "it does not start - make it start in save slot 0's state"): that state is area 30 with no enemy left and
+				// arflg 0x207 (no 0x40 yet). So also: the area's exit condition (0x04, as the exit table's row) on and no live enemy
+				// for 3 s (180 frames - not a gap between enemies coming in).
+				static UINT32 a30NoEnF = 0; static bool a30NoEnOn = false;
 				if (curAm == 30 && g_spikeoutAIRoute3 == 1 && !g_a30GatePri)
 				{
 					const UINT32 fs = *(const UINT32 *) &ram[0x10413C] & 0x7FFFFF;
-					a30Force = fs >= 0x10000 && fs < 0x700000 && (*(const UINT32 *) &ram[fs + 0x284] & 0x40u) != 0;
+					const UINT32 af = (fs >= 0x10000 && fs < 0x700000) ? *(const UINT32 *) &ram[fs + 0x284] : 0;
+					bool anyEn = false;
+					for (unsigned e = estart; e < 20 && !anyEn; e++) anyEn = SpkEnemyLive(ram, 0x1A0000 + e * 0x4000);
+					if (anyEn || areaChanged) a30NoEnOn = false;
+					else if (!a30NoEnOn) { a30NoEnOn = true; a30NoEnF = g_ppcTraceFrame; }
+					a30Force = (af & 0x40u) != 0 || ((af & 0x04u) && a30NoEnOn && g_ppcTraceFrame - a30NoEnF >= 180u);
 				}
+				else a30NoEnOn = false;
 				if (!a30Force) mForced = false;
 				const int hpMe = (short) *(const UINT16 *) &ram[(rob + 0x3F02) ^ 2];
 				const float myYm = *(const float *) &ram[rob + 0x384];
@@ -5964,7 +6050,9 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 					// target too, see above.
 					const bool noTgt15 = any15 && g_ppcTraceFrame - mNoTgtF >= 863u;
 					const bool run5 = g_ppcTraceFrame - mRunF >= 288u;   // 12/02 (owner): running 5 s (57.5 fps) -> a 6 s marathon
-					if (a30Force || ((still15 || noTgt15 || run5) && hpMe > kLowHp))   // 12/02 (owner, 19th): not started at HP 100 or less (12/06: area 30 gate open - forced)
+					// 12/10 (owner: "area 30 has two marathons - the one up starts with the gate not open, 3 bosses still there"): area 30's
+					// marathon only once the gate is open (the forced one); the 15 s / 5 s run ways in are off there
+					if (a30Force || (curAm != 30 && (still15 || noTgt15 || run5) && hpMe > kLowHp))   // 12/02 (owner, 19th): not started at HP 100 or less (12/06: area 30 gate open - forced)
 					{
 						mNoTgtF = g_ppcTraceFrame;
 						if (noTgt15) SpikeoutGateNote(g_ppcTraceFrame, "[MARATHON] node %u: 15 s with no hit either way, target or not (area %u)\n", node, curAm);
@@ -8241,7 +8329,7 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 					const float qx = *(const float *) &ram[er + 0x380] - px, qz = *(const float *) &ram[er + 0x388] - pz;
 					if (qx * qx + qz * qz < 9.0f) nNear++;
 				}
-				return SpkComboPick(chr, nNear >= 2 ? 2 : 0, rnd); };
+				return nNear >= 2 ? SpkComboPickCrowd(chr, rnd) : SpkComboPick(chr, 0, rnd); };   // 12/10: grouped = 50 % B+C - B
 			// 12/03 (owner, "evade by a hair, then hit"): cntMode -
 			// 2 back: an enemy after us attacks or is about to (SpkEnemyAtkSoon) and we are inside that attack's reach (from where it
 			//   began, s_atkTab, + 0.1) - Shift + the lever away from it, only until outside (a75 = 193). 4 hold: outside our target's reach by
@@ -8446,7 +8534,7 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 							if (ox * ox + oz * oz < 4.0f) onMe2 = true;
 						}
 						st2Step = 1;
-						if (onMe2) cbPat = 2;
+						if (onMe2 && ((cbRng >> 9) % 100u) < 50u) cbPat = 2;   // 12/10 (owner): another enemy on us - B+C - B 50 % (was always); else the list below
 					}
 					if (cbPat < 0 && st2Step == 1)
 					{
@@ -13300,14 +13388,14 @@ static void SatelliteCamUpdate(const UINT8 *ram)
 // (into the stream picture too). A player: the name in its cabinet's link record (SpikeoutP1StateTick); a bot cabinet
 // (bot mark): "<character>_BOT". Players in this game only (own link state 4), alive. The camera the picture is drawn with
 // (the game's, or the satellite's own).
-struct SpkNameTag { float pos[3]; int slot; bool bot; char name[132]; int col; int hp, hpMax; int sp; };   // col: costume colour 0-7; hp / hpMax: Rob +0x3F02 / +0x3F04; sp: special stock +0x3F25 (12/05)
-struct SpkNameTags { uint32_t f; int n; int self; float cam[3], itr[3]; SpkNameTag t[8]; };
+struct SpkNameTag { float pos[3]; int slot; bool bot; char name[132]; int col; int hp, hpMax; int sp; bool boss; bool mob; int chr; bool help; uint8_t av[25]; };   // 12/11: av = the player's Discord avatar (link record +0x2DC)   // 12/07: mob = small fry; chr = the player's character (Rob +0x3F00)   // col: costume colour 0-7; hp / hpMax: Rob +0x3F02 / +0x3F04; sp: special stock +0x3F25 (12/05)
+struct SpkNameTags { uint32_t f; int n; int self; float cam[3], itr[3]; SpkNameTag t[28]; };   // 12/07: 8 players + the enemies (slots up to 19)
 SpkNameTags g_spkNameTags = {};
 struct SpkCloneRec { uint8_t b[0x300]; };   // 12/05: SimNetBoard.cpp - the "NAM1" records in a clone's followed node's segment
 extern SpkCloneRec g_spkCloneRecs[4];
 extern volatile int g_spkCloneRecN;
 extern volatile unsigned g_spkCloneOwnSeq;
-struct SpkSegName1 { bool ok, bot; char name[128]; };   // 12/05: SimNetBoard.cpp - every node's name / bot mark from its segment
+struct SpkSegName1 { bool ok, bot; char name[128]; uint8_t av[25]; };   // 12/05: SimNetBoard.cpp - every node's name / bot mark from its segment
 struct SpkSegNames { unsigned seq; SpkSegName1 n[8]; };
 extern SpkSegNames g_spkSegNames;
 extern std::mutex g_spkSegNamesMx;
@@ -13315,7 +13403,7 @@ SpkNameTags g_spkNameTagHist[4] = {};   // 12/05: the last 4 (the picture is dra
 volatile unsigned g_spkNameTagHi = 0;
 static int g_nameTagDelay = 0;
 static float g_nameTagSmooth = 0.0f;   // ini NameTagSmooth: 0 = the raw position; 1 = steadied (12/05, owner: "it sways - keep it fixed")   // ini NameTagDelay: frames (0-3) - the picture is drawn from the frame before (12/05: the tags swayed)
-static void SpikeoutNameTagsUpdate(const UINT8 *ram)
+static void SpikeoutNameTagsUpdate(const UINT8 *ram, const UINT8 *crom)
 {
 	SpkNameTags nt = {};
 	nt.f = g_ppcTraceFrame;
@@ -13370,10 +13458,19 @@ static void SpikeoutNameTagsUpdate(const UINT8 *ram)
 		if (!(*(const UINT32 *) &ram[r] & 1) || (INT16) *(const UINT16 *) &ram[(r + 0x3F04) ^ 2] <= 0) continue;
 		SpkNameTag &t = nt.t[nt.n];
 		t.slot = (int) node - 1;
+		memset(t.av, 0, sizeof(t.av));
 		{ const UINT32 fa = *(const UINT32 *) &ram[0x104114];   // 12/05 (owner: the tag in the costume's colour): fa_player +0xA0 + slot = colour 0-7
 		  t.col = (fa >= 0x100000 && fa < 0x7FFF00) ? (ram[(fa + 0xA0 + t.slot) ^ 3] & 7) : (t.slot & 7);
 		  const UINT8 lk = g_costumeRandRam ? ram[(0x0FE0 + (t.slot & 7)) ^ 3] : 0; if (lk >= 1 && lk <= 16) t.col = lk - 1; }   // 12/06 CostumeRandom: the costume's look 0-15
 		t.hp = (INT16) *(const UINT16 *) &ram[(r + 0x3F02) ^ 2]; t.hpMax = (INT16) *(const UINT16 *) &ram[(r + 0x3F04) ^ 2];   // 12/05 (owner): the HP bar under the name
+		t.chr = ram[(r + 0x3F00) ^ 3];   // 12/07 (owner): the tag's background by character
+		// 12/10 (owner): the HELP state, the game's own test (ally HUD 0x1ABC8): Rob +0x3F06 not 0 and under 150, Rob +0 bit
+		// 0x08000000 off (the HUD then shows HELP every other 16 frames). 12/10 later (owner): no HELP text on the tag - the
+		// HP bar flashes red / yellow / green, a colour a frame (Main.cpp)
+		{
+			const unsigned h6 = *(const UINT16 *) &ram[(r + 0x3F06) ^ 2];
+			t.help = h6 != 0 && h6 < 150 && !(*(const UINT32 *) &ram[r] & 0x08000000u);
+		}
 		t.sp = ram[(r + 0x3F25) ^ 3];   // 12/05 (owner): the special stock (0-5) as lightning marks right of the bar
 		t.bot = *(const UINT32 *) &ram[rec + 0x2FC] == SPIKEOUT_BOT_MARK;
 		// 12/05 (owner): a clone (the satellite, a netlink client) - the followed node's own name / bot mark come from its
@@ -13393,7 +13490,7 @@ static void SpikeoutNameTagsUpdate(const UINT8 *ram)
 			}
 		}
 		const bool cloneOwn = cr != nullptr;
-		char cloneName[132] = {};
+		char cloneName[132] = {}; uint8_t cloneAv[25] = {};
 		if (cloneOwn)
 		{
 			const uint8_t *b = cr->b;
@@ -13401,6 +13498,7 @@ static void SpikeoutNameTagsUpdate(const UINT8 *ram)
 				t.bot = (((uint32_t) b[0x2FC] << 24) | ((uint32_t) b[0x2FD] << 16) | ((uint32_t) b[0x2FE] << 8) | b[0x2FF]) == SPIKEOUT_BOT_MARK;
 			for (unsigned i = 0; i < 127 && b[0x240 + i]; i++)
 				cloneName[i] = (char) b[0x240 + i];
+			memcpy(cloneAv, b + 0x2DC, sizeof(cloneAv));
 		}
 		const SpkSegName1 &sg = seg.n[(node - 1) & 7];
 		const bool useSeg = segFresh && sg.ok;
@@ -13412,11 +13510,19 @@ static void SpikeoutNameTagsUpdate(const UINT8 *ram)
 			snprintf(t.name, sizeof(t.name), "%s_BOT", ch < 5 ? kChar[ch] : "PLAYER");
 		}
 		else if (useSeg)
+		{
 			memcpy(t.name, sg.name, sizeof(sg.name));
+			memcpy(t.av, sg.av, sizeof(t.av));
+		}
 		else if (cloneOwn && cloneName[0])
+		{
 			memcpy(t.name, cloneName, sizeof(t.name));
+			memcpy(t.av, cloneAv, sizeof(t.av));
+		}
 		else if (*(const UINT32 *) &ram[rec + 0x23C] == 0x4E414D31u)
 		{
+			for (unsigned i = 0; i < 25; i++)
+				t.av[i] = ram[(rec + 0x2DC + i) ^ 3];
 			unsigned i = 0;
 			for (; i < 127; i++)
 			{
@@ -13431,8 +13537,52 @@ static void SpikeoutNameTagsUpdate(const UINT8 *ram)
 		// 12/05 (owner: the tag swayed): the Rob's position moves with every punch / grab / step of the body, not with the head
 		// alone - the tag follows it smoothly (side 35 %, height 12 % a frame) and jumps only on a big move (warp, knock-away)
 		{
-			static float sm[8][3]; static UINT32 seen[8]; static bool have[8];
-			const int k = t.slot & 7;
+			static float sm[28][3]; static UINT32 seen[28]; static bool have[28];
+			const int k = t.slot & 7;   // (bosses: 8 + slot, below)
+			const float dx = t.pos[0] - sm[k][0], dy = t.pos[1] - sm[k][1], dz = t.pos[2] - sm[k][2];
+			if (!have[k] || g_nameTagSmooth <= 0.0f || g_ppcTraceFrame - seen[k] > 10 || dx * dx + dy * dy + dz * dz > 2.5f * 2.5f)
+				memcpy(sm[k], t.pos, sizeof(t.pos));
+			else
+			{
+				const float ks = std::min(1.0f, 0.35f / g_nameTagSmooth), ky = std::min(1.0f, 0.12f / g_nameTagSmooth);
+				sm[k][0] += dx * ks; sm[k][1] += dy * ky; sm[k][2] += dz * ks;
+			}
+			have[k] = true;
+			seen[k] = g_ppcTraceFrame;
+			memcpy(t.pos, sm[k], sizeof(t.pos));
+		}
+		nt.n++;
+	}
+	// 12/07 (owner: "the class 4 bosses: a name and an HP bar over the head, as the players"): enemy slots from the player
+	// count to 19, live, class (Rob +0x73) 4+, not 0x26 (+0x3F00), HP > 0 - as the satellite's boss bars. The name from the
+	// game's name table (CROM 0xFFF80A60 + (Rob +0x15C) * 4, the HUD's enemy name). No special stock marks.
+	// 12/07 (owner: "the small fry too, at 50 % of a player's tag"): the other live enemies (class 0-3) the same way (mob)
+	for (unsigned slot = total; slot < 20 && nt.n < 28; slot++)
+	{
+		const UINT32 r = 0x1A0000 + slot * 0x4000;
+		if (!(*(const UINT32 *) &ram[r] & 1) || ram[(r + 0x3F00) ^ 3] == 0x26) continue;
+		const bool isBoss = ram[(r + 0x73) ^ 3] >= 4;
+		const int hp = (INT16) *(const UINT16 *) &ram[(r + 0x3F02) ^ 2], hpMax = (INT16) *(const UINT16 *) &ram[(r + 0x3F04) ^ 2];
+		if (hp <= 0 || hpMax <= 0) continue;
+		SpkNameTag &t = nt.t[nt.n];
+		t = SpkNameTag{};
+		t.slot = (int) slot; t.boss = isBoss; t.mob = !isBoss; t.help = false; t.hp = hp; t.hpMax = hpMax; t.sp = 0; t.col = 0;
+		{
+			const unsigned idx = *(const UINT16 *) &ram[(r + 0x15C) ^ 2];
+			const UINT32 p = (crom && idx < 2000) ? *(const UINT32 *) &crom[0x780A60 + idx * 4] : 0;
+			if (p >= 0xFF800000u && p < 0xFFFFFFF0u)
+			{
+				const UINT32 o = p - 0xFF800000u;
+				int n = 0;
+				for (; n < 31; n++) { const UINT8 ch = crom[(o + n) ^ 3]; if (ch < 0x20 || ch >= 0x7F) break; t.name[n] = (char) ch; }
+				t.name[n] = 0;
+			}
+		}
+		if (!t.name[0]) snprintf(t.name, sizeof(t.name), isBoss ? "BOSS" : "ENEMY");
+		t.pos[0] = rf(r + 0x380); t.pos[1] = rf(r + 0x384) + g_nameTagHeight; t.pos[2] = rf(r + 0x388);
+		{
+			static float sm[20][3]; static UINT32 seen[20]; static bool have[20];
+			const int k = (int) slot;
 			const float dx = t.pos[0] - sm[k][0], dy = t.pos[1] - sm[k][1], dz = t.pos[2] - sm[k][2];
 			if (!have[k] || g_nameTagSmooth <= 0.0f || g_ppcTraceFrame - seen[k] > 10 || dx * dx + dy * dy + dz * dz > 2.5f * 2.5f)
 				memcpy(sm[k], t.pos, sizeof(t.pos));
@@ -13911,7 +14061,7 @@ void CModel3::SyncGPUs(void)
   }
   if (g_satView.on) SatelliteCamUpdate(ram);
   if (g_satView.on) SatelliteHudUpdate(ram, crom);
-  if (g_spikeofe8task) SpikeoutNameTagsUpdate(ram);   // 12/05 (owner): name tags (Main.cpp draws them)
+  if (g_spikeofe8task) SpikeoutNameTagsUpdate(ram, crom);   // 12/05 (owner): name tags (Main.cpp draws them)
   if (g_enemyHudOn) EnemyHudUpdate(ram, crom);
   if (g_downLogOn) DownLogUpdate(ram);
   if (g_dmgLogOn) DamageLogUpdate(ram);
@@ -14958,9 +15108,15 @@ Result CModel3::LoadGame(const Game &game, const ROMSet &rom_set)
       g_genStopRam = ram;
       g_ppcScHook = SpikeoutEnemyCloneHook;
     }
+    g_spikeoutFriendly = false;
     if (linkApplied && m_config["Spikeout8Players"].ValueAsDefault<bool>(false))
     {
-      applyPatches("Spikeout8Players", s_spikeout8PlayersPatches, sizeof(s_spikeout8PlayersPatches) / sizeof(s_spikeout8PlayersPatches[0]));
+      const bool p8 = applyPatches("Spikeout8Players", s_spikeout8PlayersPatches, sizeof(s_spikeout8PlayersPatches) / sizeof(s_spikeout8PlayersPatches[0]));
+      // 12/11 (owner) FriendlyAttack=1: players 0-3 against 4-7 (s_friendlyPatch) - on top of the 8-player patches (it
+      // replaces their target masks; 12/11 later: before them it never went in - "unexpected value")
+      if (p8 && m_config["FriendlyAttack"].ValueAsDefault<bool>(false))
+        g_spikeoutFriendly = applyPatches("FriendlyAttack", s_friendlyPatch, sizeof(s_friendlyPatch) / sizeof(s_friendlyPatch[0]));
+      printf("FriendlyAttack: %s\n", g_spikeoutFriendly ? "on (players 1-4 against 5-8)" : "off");
       // 12/06 CostumeRandom (see SpikeoutCostumeRandom): the col8 cave's "li r0,0" -> sc
       static const Spikeout8LinkPatch s_costumeRandPatch[] = { { 0x03DC8, 0x38000000, 0x44000002 }, { 0x03DD4, 0x6A430004, 0x44000002 } };
       g_costumeRandRam = nullptr;
