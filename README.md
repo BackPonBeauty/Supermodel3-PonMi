@@ -7,7 +7,7 @@
 **Start a host in the launcher, pick a slot in the lobby, and play.**
 **StreamReceiver, XinputReceiver and ViGEmBus are no longer needed.**
 
-> Build 20261206 / PonLuncher 3.0.5
+> Build 20261211 / PonLuncher 3.0.6
 
 ---
 
@@ -211,7 +211,7 @@ Allow `supermodel.exe` on both private and public networks.
 
 Put the ROM file (`spikeofe.zip` etc.) in `PonMi/Roms/`.
 
-### 3. Start PonLuncher (3.0.5)
+### 3. Start PonLuncher (3.0.6)
 
 PonLuncher opens full screen. Its tabs (CONTROLS, GRAPHICS and AUDIO are greyed out for now):
 
