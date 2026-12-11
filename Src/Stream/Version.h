@@ -17,7 +17,7 @@
 
 namespace StreamVersion
 {
-  constexpr long long kBuild = 20261213;   // 11/23: release 20261123 (netlink); 11/23 night: release 20261124 (bots); 11/24: 20261125; 11/26: 20261126; 11/28: 20261127; 11/29: 20261129; 11/30: 20261130; 12/05: 20261205; 12/06: 20261206; 12/06 later: 20261207; 12/11: 20261211; 12/11 later: 20261212; 12/11 night: 20261213
+  constexpr long long kBuild = 20261214;   // 11/23: release 20261123 (netlink); 11/23 night: release 20261124 (bots); 11/24: 20261125; 11/26: 20261126; 11/28: 20261127; 11/29: 20261129; 11/30: 20261130; 12/05: 20261205; 12/06: 20261206; 12/06 later: 20261207; 12/11: 20261211; 12/11 later: 20261212; 12/11 night: 20261213; 12/12: 20261214 (upstream merge)
   constexpr const char *kDefaultDownloadUrl = "https://github.com/BackPonBeauty/Supermodel3-PonMi/releases";
 }
 
