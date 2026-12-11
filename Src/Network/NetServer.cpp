@@ -34,6 +34,51 @@
 #include <chrono>
 #include <cstdarg>
 #include <cstdio>
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#endif
+
+// PonMi: TCP_NODELAY on every connection (accepted and opened), so that the small link messages are not held
+// back by Nagle's algorithm. SDL_net keeps the real socket private in struct _TCPsocket { int ready; SOCKET
+// channel; ... } (SDL2_net 2.x): mirror the head of the struct, check it really is a stream socket, then set
+// the option.
+namespace
+{
+  struct SdlTcpHead
+  {
+    int ready;
+#ifdef _WIN32
+    SOCKET channel;
+#else
+    int channel;
+#endif
+  };
+
+  bool SetNoDelay(TCPsocket s)
+  {
+    if (!s)
+      return false;
+    auto ch = reinterpret_cast<SdlTcpHead *>(s)->channel;
+    int type = 0;
+    int one = 1;
+#ifdef _WIN32
+    int len = sizeof(type);
+    if (getsockopt(ch, SOL_SOCKET, SO_TYPE, (char *)&type, &len) != 0 || type != SOCK_STREAM)
+      return false;
+    return setsockopt(ch, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof(one)) == 0;
+#else
+    socklen_t len = sizeof(type);
+    if (getsockopt(ch, SOL_SOCKET, SO_TYPE, &type, &len) != 0 || type != SOCK_STREAM)
+      return false;
+    return setsockopt(ch, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)) == 0;
+#endif
+  }
+}
 
 // Time to wait for socket activity before the thread checks for other work
 static constexpr int POLL_MILLISECONDS = 10;
@@ -198,6 +243,8 @@ void CNetServer::Accept(void)
   TCPsocket socket = SDLNet_TCP_Accept(static_cast<TCPsocket>(m_listenSocket));
   if (!socket)
     return;
+  if (!SetNoDelay(socket))
+    InfoLog("Network: TCP_NODELAY could not be set on an accepted connection.");
   std::shared_ptr<CTCPConnection> connection(new CTCPConnection(socket, false, m_helloText));
   if (!AddConnection(connection))
     connection->Shutdown();
@@ -213,6 +260,8 @@ std::shared_ptr<CTCPConnection> CNetServer::Connect(const std::string &host, uin
   TCPsocket socket = SDLNet_TCP_Open(&address);
   if (!socket)
     return nullptr;
+  if (!SetNoDelay(socket))
+    InfoLog("Network: TCP_NODELAY could not be set on the connection to %s:%u.", host.c_str(), unsigned(port));
   std::shared_ptr<CTCPConnection> connection(new CTCPConnection(socket, true, m_helloText));
   std::lock_guard<std::mutex> lock(m_pendingMutex);
   m_pending.push_back(connection);
