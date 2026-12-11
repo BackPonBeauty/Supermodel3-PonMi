@@ -1340,14 +1340,14 @@ static void DrawNameTags(int mode, bool names = true)
         const float scrT = disp.y - (vy + vh);
         const float ax = std::floor(std::min(std::max(it.x - side * 0.5f, vx + 2.0f), vx + vw - side - 2.0f));
         const float ay = std::floor(std::min(std::max(it.y - side * 0.5f, scrT + 2.0f), scrT + vh - side - 2.0f));
-        dl->AddImageRounded((ImTextureID) (intptr_t) eTex, ImVec2(ax, ay), ImVec2(ax + side, ay + side), ImVec2(1, 1), ImVec2(0, 0), IM_COL32(255, 255, 255, 255), side * 0.5f);
+        dl->AddImageRounded((ImTextureID) (intptr_t) eTex, ImVec2(ax, ay), ImVec2(ax + side, ay + side), ImVec2(0, 1), ImVec2(1, 0), IM_COL32(255, 255, 255, 255), side * 0.5f);
         dl->AddCircle(ImVec2(ax + side * 0.5f, ay + side * 0.5f), side * 0.5f, frameC, 0, th);
       }
       continue;
     }
     const float x0 = std::floor(it.x - (avW + W) * 0.5f), bx = x0 + avW, top = std::floor(it.y - gap - totalH);
     if (avTex)
-      dl->AddImageRounded((ImTextureID) (intptr_t) avTex, ImVec2(x0, top), ImVec2(x0 + avSide, top + avSide), ImVec2(1, 1), ImVec2(0, 0) /* 12/11 (owner): it came out upside down and mirrored */, IM_COL32(255, 255, 255, 255), avSide * 0.5f);
+      dl->AddImageRounded((ImTextureID) (intptr_t) avTex, ImVec2(x0, top), ImVec2(x0 + avSide, top + avSide), ImVec2(0, 1), ImVec2(1, 0) /* 12/11 (owner): it came out upside down; later (owner): mirrored - only the up-down flip */, IM_COL32(255, 255, 255, 255), avSide * 0.5f);
     if (names)   // 12/10 (owner): Tab hides the name and its box; the bar stays
     {
       const ImVec2 n0(bx, top), n1(bx + W, top + nameH);

@@ -620,6 +620,10 @@ static bool SpikeoutEnemyCloneIsBoss(UINT32 id, UINT32 cls)
 	return false;
 }
 static bool g_spikeoutEnemyClone = true;
+// 12/11 (owner: "one player: no more enemies from here"): GreatTyphoonFullLists makes the game test the entries with 4,
+// so the copies' "skipped entry" check must use 4 too (it used the real count, took back kills of enemies that did come,
+// and the area's kill count never got to the script's number)
+static bool g_fullListsOn = false;
 static bool g_queueHold = false;      // 12/05: the tick holds the spawn queue this frame (the hook gives the routine an empty head)
 static bool g_copyFreeKill = false;   // 12/05: the tick listed copies to beat at 0x0F80 (the hook runs the cave 0x0E5C)
 // 12/06 (owner: "copy the generators", 1 copy each, their enemies' kills don't count): the game's generators (read at
@@ -694,7 +698,7 @@ static void SpikeoutGenCopyTick(UINT8 *ram, UINT32 scen, UINT32 head, UINT32 tai
 		if (pc != E.lastPtr[c])
 		{
 			const UINT32 e = E.lastPtr[c] & 0x7FFFFF;
-			const unsigned n = ram[0x106180 ^ 3];
+			const unsigned n = g_fullListsOn ? 4u : ram[0x106180 ^ 3];   // the count the game tests the entry with
 			if (e >= 0x10000 && e < 0x7FF000 && n >= 1 && n <= 8 && !((ram[(e + 0xE) ^ 3] >> (n - 1)) & 1)) { E.oweB++; E.oweC++; }
 			E.lastPtr[c] = pc;
 		}
@@ -1243,6 +1247,28 @@ static bool SpikeoutEnemyCloneHook(UINT32 pc)
 		ppc_set_gpr(4, SpikeoutGenCopyMaskForCheck(g_enemyCloneRam, ppc_get_gpr(12) & 0x7FFFFF));
 		return true;
 	}
+	// 12/11 (owner: "the link goes out of step"): the game's join sync (0x5A388, called from 0x59DD0 on every cabinet at
+	// once: the joiners take the host's fa_scenario - generator mask, list positions, kill count) - its "lwz r0,4(r1)"
+	// before the return is the sc. Our copy bookkeeping is not in that data: a joiner had none and took every running
+	// generator for one just started (4 new copies only there, 01 / 02-04 out of step 12/11 18:46). So every cabinet
+	// starts it again here from the synced RAM alone: the running generators (copies too) are the area's own now, none
+	// of them gets a copy, nothing owed - the same on every cabinet. New generators the script starts later get copies.
+	if (pc == 0x5A810 && g_enemyCloneRam)
+	{
+		ppc_set_gpr(0, *(const UINT32 *) &g_enemyCloneRam[(ppc_get_gpr(1) + 4) & 0x7FFFFC]);
+		UINT8 *ram = g_enemyCloneRam;
+		const UINT32 scen = *(const UINT32 *) &ram[0x10413C] & 0x7FFFFF;
+		SpikeoutEnemyCloneReset();
+		if (scen >= 0x10000 && scen < 0x7FF000)
+		{
+			int n = 0;
+			for (int g = 31; g >= 1; g--) if (*(const UINT32 *) &ram[scen + 0x19C + 4 * (UINT32) g] != 0) { n = g; break; }
+			g_enemyClone.genN = n;
+			g_enemyClone.lastMask = *(const UINT32 *) &ram[scen + 0x19C];
+		}
+		printf("[GenCopy] join sync: copy bookkeeping started again (generators 1..%d, mask %08X)\n", g_enemyClone.genN, g_enemyClone.lastMask);
+		return true;
+	}
 	if (pc != 0x5ABB4 || !g_enemyCloneRam) return false;
 	g_copyFreeKill = false; g_queueHold = false;
 	SpikeoutEnemyCloneTick(g_enemyCloneRam);
@@ -1257,6 +1283,7 @@ static const Spikeout8LinkPatch s_enemyClonePatch[] =
 	{ 0x5ABB4, 0x806C0048, 0x44000002 },   // lwz r3,0x48(r12) -> sc
 	{ 0x5DD04, 0x3A52FFFC, 0x44000002 },   // 12/06: 02 28 00 "addi r18,r18,-4" -> sc (the list's length; the hook does the addi)
 	{ 0x5C450, 0x808C019C, 0x44000002 },   // 12/06: generators-done check "lwz r4,0x19C(r12)" -> sc (copies count as their original)
+	{ 0x5A810, 0x80010004, 0x44000002 },   // 12/11: the join sync's "lwz r0,4(r1)" before its return -> sc (the bookkeeping starts again)
 	// 12/05: the copies holding a picture place an enemy waits for are beaten here (list at 0x0F80, 0 at its end; the
 	// hook jumps here instead of doing the lwz). 0x5ABB4 is a routine's entry (r12 / r13 / LR in use): r2-r31 / LR kept.
 	{ 0x00E5C, 0x00000000, 0x7C0802A6 },   // mflr r0
@@ -15113,7 +15140,7 @@ Result CModel3::LoadGame(const Game &game, const ROMSet &rom_set)
       g_ppcScHook = SpikeoutEnemyCloneHook;
     }
     // 12/11 (owner): GreatTyphoon = the 4-player enemy lists at any player count (s_fullListPatch)
-    if (linkApplied && g_spikeoutEnemyClone)
+    g_fullListsOn = linkApplied && g_spikeoutEnemyClone &&
       applyPatches("GreatTyphoonFullLists", s_fullListPatch, sizeof(s_fullListPatch) / sizeof(s_fullListPatch[0]));
     // 12/05 (owner): "stop all generators" beats the live enemies but the bosses (SpikeoutGenStopKill)
     if (linkApplied && applyPatches("GenStopKill", s_genStopPatch, sizeof(s_genStopPatch) / sizeof(s_genStopPatch[0])))
