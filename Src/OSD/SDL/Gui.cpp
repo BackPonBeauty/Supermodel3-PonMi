@@ -1422,7 +1422,7 @@ void GUI(ImGuiIO &io, Util::Config::Node &config,
                     ImGui::Text(title);
 
                     // --- 2. Center Version ---
-                    const char *ver = "ver. 2026.07.31";
+                    const char *ver = "ver. 2026.12.12";
                     float verWidth = ImGui::CalcTextSize(ver).x;
                     ImGui::SetCursorPosX((windowWidth - verWidth) * 0.5f);
                     ImGui::TextColored(ImVec4(0.7f, 0.7f, 0.7f, 1.0f), ver);
