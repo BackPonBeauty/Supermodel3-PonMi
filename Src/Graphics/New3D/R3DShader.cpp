@@ -1,3 +1,23 @@
+/**
+ ** Supermodel
+ ** A Sega Model Series Arcade Emulator.
+ **
+ ** This file is part of Supermodel.
+ **
+ ** Supermodel is free software: you can redistribute it and/or modify it under
+ ** the terms of the GNU General Public License as published by the Free
+ ** Software Foundation, either version 3 of the License, or (at your option)
+ ** any later version.
+ **
+ ** Supermodel is distributed in the hope that it will be useful, but WITHOUT
+ ** ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ ** FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License for
+ ** more details.
+ **
+ ** You should have received a copy of the GNU General Public License along
+ ** with Supermodel.  If not, see <http://www.gnu.org/licenses/>.
+ **/
+
 #include "R3DShader.h"
 #include "R3DShaderQuads.h"
 #include "R3DShaderTriangles.h"
@@ -135,14 +155,14 @@ bool R3DShader::LoadShader(const char* vertexShader, const char* fragmentShader)
 	m_locTexture2Enabled	= glGetUniformLocation(m_shaderProgram, "microTexture");
 	m_locTextureAlpha		= glGetUniformLocation(m_shaderProgram, "textureAlpha");
 	m_locAlphaTest			= glGetUniformLocation(m_shaderProgram, "alphaTest");
+	m_locTransEdge			= glGetUniformLocation(m_shaderProgram, "transEdge");
 	m_locMicroTexMinLOD		= glGetUniformLocation(m_shaderProgram, "microTextureMinLOD");
 	m_locMicroTexID			= glGetUniformLocation(m_shaderProgram, "microTextureID");
 	m_locBaseTexInfo		= glGetUniformLocation(m_shaderProgram, "baseTexInfo");
 	m_locBaseTexType		= glGetUniformLocation(m_shaderProgram, "baseTexType");
 	m_locTextureInverted	= glGetUniformLocation(m_shaderProgram, "textureInverted");
 	m_locTexWrapMode		= glGetUniformLocation(m_shaderProgram, "textureWrapMode");
-	m_locColourLayer		= glGetUniformLocation(m_shaderProgram, "colourLayer");
-	m_locPolyAlpha			= glGetUniformLocation(m_shaderProgram, "polyAlpha");
+	m_locLayerDepthBias		= glGetUniformLocation(m_shaderProgram, "layerDepthBias");
 
 	m_locFogIntensity		= glGetUniformLocation(m_shaderProgram, "fogIntensity");
 	m_locFogDensity			= glGetUniformLocation(m_shaderProgram, "fogDensity");
@@ -172,8 +192,8 @@ bool R3DShader::LoadShader(const char* vertexShader, const char* fragmentShader)
 	m_locProjMat			= glGetUniformLocation(m_shaderProgram, "projMat");
 	m_locModelMat			= glGetUniformLocation(m_shaderProgram, "modelMat");
 
-	m_locHardwareStep		= glGetUniformLocation(m_shaderProgram, "hardwareStep");
-	m_locDiscardAlpha		= glGetUniformLocation(m_shaderProgram, "discardAlpha");
+	m_locStep15Luminous		= glGetUniformLocation(m_shaderProgram, "step15Luminous");
+	m_locTransLayer			= glGetUniformLocation(m_shaderProgram, "transLayer");
 
 	m_locCota				= glGetUniformLocation(m_shaderProgram, "cota");
 
@@ -221,7 +241,6 @@ void R3DShader::SetShader(bool enable)
 	if (enable) {
 		glUseProgram(m_shaderProgram);
 		Start();
-		DiscardAlpha(false);	// need some default
 	}
 	else {
 		glUseProgram(0);
@@ -298,6 +317,11 @@ void R3DShader::SetMeshUniforms(const Mesh* m)
 		m_alphaTest = m->alphaTest;
 	}
 
+	if (m_dirtyMesh || m->transEdge != m_transEdge) {
+		glUniform1i(m_locTransEdge, m->transEdge);
+		m_transEdge = m->transEdge;
+	}
+
 	if (m_dirtyMesh || m->textureAlpha != m_textureAlpha) {
 		glUniform1i(m_locTextureAlpha, m->textureAlpha);
 		m_textureAlpha = m->textureAlpha;
@@ -343,15 +367,15 @@ void R3DShader::SetMeshUniforms(const Mesh* m)
 		m_translatorMap = m->translatorMap;
 	}
 
-	if (m_dirtyMesh || m->polyAlpha != m_polyAlpha) {
-		glUniform1i(m_locPolyAlpha, m->polyAlpha);
-		m_polyAlpha = m->polyAlpha;
-	}
-
 	if (m_dirtyMesh || m->wrapModeU != m_texWrapMode[0] || m->wrapModeV != m_texWrapMode[1]) {
 		m_texWrapMode[0] = m->wrapModeU;
 		m_texWrapMode[1] = m->wrapModeV;
 		glUniform2iv(m_locTexWrapMode, 1, m_texWrapMode);
+	}
+
+	if (m_dirtyMesh || m->transLSelect != m_transLayer) {
+		m_transLayer = m->transLSelect;
+		glUniform1i(m_locTransLayer, m_transLayer);
 	}
 
 	if (m_dirtyMesh || m->noLosReturn != m_noLosReturn) {
@@ -366,14 +390,25 @@ void R3DShader::SetMeshUniforms(const Mesh* m)
 		// i think it should just disable z write, but the polys I think must be written first
 		if (m_layered) {
 			glStencilFunc(GL_EQUAL, 0, 0b01111111);			// basically stencil test passes if the value is zero
-			glStencilOp(GL_KEEP, GL_INCR, GL_INCR);			// if the stencil test passes, we increment the value
+			glStencilOp(GL_KEEP, GL_KEEP, GL_INCR);			// if the stencil test passes, we increment the value
 			glStencilMask(0b01111111);
+
+			// only a decal that is actually written marks the pixel. Incrementing on depth fail let hidden
+			// decals (e.g. on a tile behind a rise) block visible ones drawn later (Digital Bayou road).
+
 		}
 		else {
 			glStencilFunc(GL_ALWAYS, m_noLosReturn << 7, 0b10000000);
 			glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
 			glStencilMask(0b10000000);
 		}
+
+		// PRO-1000 layered polygons are decals that must win against coplanar non-layered polygons regardless
+		// of draw order. Depth is reverse z (larger = closer), so scale it up slightly for layered polys.
+		// Decal vertices are 17.7 fixed point, so they can sit ~1/128 unit off their base plane; at grazing
+		// angles that is ~0.1% of depth, often on the losing side. 1/512 (~0.2%) covers it with margin.
+		const float layerDepthBias = 1.0f + 1.0f / 512.0f;
+		glUniform1f(m_locLayerDepthBias, m_layered ? layerDepthBias : 1.0f);
 	}
 
 	m_dirtyMesh = false;
@@ -398,7 +433,7 @@ void R3DShader::SetViewportUniforms(const Viewport *vp)
 
 	glUniformMatrix4fv(m_locProjMat, 1, GL_FALSE, vp->projectionMatrix);
 
-	glUniform1i(m_locHardwareStep, vp->hardwareStep);
+	glUniform1i(m_locStep15Luminous, vp->step15Luminous);
 
 	glUniform1f(m_locCota, vp->cota);
 }
@@ -425,16 +460,6 @@ void R3DShader::SetModelStates(const Model* model)
 	glUniformMatrix4fv(m_locModelMat, 1, GL_FALSE, model->modelMat);
 
 	m_dirtyModel = false;
-}
-
-void R3DShader::DiscardAlpha(bool discard)
-{
-	glUniform1i(m_locDiscardAlpha, discard);
-}
-
-void R3DShader::SetLayer(Layer layer)
-{
-	glUniform1i(m_locColourLayer, (GLint)layer);
 }
 
 void R3DShader::PrintShaderResult(GLuint shader)

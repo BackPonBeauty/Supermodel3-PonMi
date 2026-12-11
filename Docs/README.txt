@@ -9,7 +9,7 @@
   ####    ### ##  ##      ####   ####    ##   ##  ####    ### ##  ####    ####
                  ####
 
-                       A Sega Model 3 Arcade Emulator.
+                     A Sega Model Series Arcade Emulator.
                    Copyright 2003-2026 The Supermodel Team
 
 
@@ -182,7 +182,6 @@ below:
 |  lostwsgp  | The Lost World Aracde (Location Test)   |                       |
 +------------+-----------------------------------------+-----------------------+
 | magtruck   | Magical Truck Adventure (Japan)         |                       |
-|  mgtrkbad  | Magical Truck Adventure (bit rot dump)  |                       |
 +------------+-----------------------------------------+-----------------------+
 | oceanhun   | The Ocean Hunter (Japan, Revision A)    |                       |
 |  oceanhuna | The Ocean Hunter (Japan)                |                       |
@@ -620,9 +619,11 @@ Force feedback can be enabled and tuned in the configuration file.  Setting
     ForceFeedback = 1
 
 There are four DirectInput effects: constant force, self centering, friction,
-and vibration.  The strength of each can be tuned with the following settings:
+and vibration.  The strength of each can be tuned with the following settings
+(constant force separately for each direction):
 
-    DirectInputConstForceMax = 100
+    DirectInputConstForceLeftMax = 100
+    DirectInputConstForceRightMax = 100
     DirectInputSelfCenterMax = 100
     DirectInputFrictionMax = 100
     DirectInputVibrateMax = 100
@@ -782,6 +783,12 @@ logo).
 To change the region, enter Test mode and perform the following series of short
 (press and release) and long (press and hold for 4-5 seconds) Service button
 presses: 4 short, 2 long, 2 short, 1 long.
+
+
+Sega Water Ski
+--------------
+
+To change the region, enter the Test mode and press Up, Up, Down, Down, Service, Test.
 
 
 Ski Champ
@@ -1064,9 +1071,11 @@ controllers.
 Keyboard Settings:
 
 The rate at which analog controls' values increase or decrease when controlled
-by a key can be set with the InputyKeySensitivity option.  It takes a value in
+by a key can be set with the InputKeySensitivity option.  It takes a value in
 the range 1-100, with 100 being the most sensitive (fastest response) and 1
-being the least sensitive (slowest response).  The default value is 25.
+being the least sensitive (slowest response).  The value is the percentage of
+the full range that the control moves in each frame, and can have decimals.
+The default value is 25.
 
 The speed with which analog controls return to their rest or 'off' values after
 a key has been released is configured with InputKeyDecaySpeed.  This takes a
@@ -1169,10 +1178,27 @@ not.  All options are case sensitive.
 
     ----------------
 
+    Option:         -version
+                    --version
+
+    Description:    Prints the version and quits.
+
+    ----------------
+
     Option:         -print-games
 
     Description:    Lists all supported ROM sets.  Not all supported ROM sets
                     are playable yet.
+
+    ----------------
+
+    Option:         -output-dat=<file>
+
+    Description:    Writes a DAT file of all supported ROM sets and quits.
+                    ROM auditing tools such as ClrMamePro and RomVault use the
+                    DAT file to check ROM sets and to rebuild them as merged,
+                    split, or non-merged sets.  The file is in the Logiqx XML
+                    format.
 
     ----------------
 
@@ -1190,7 +1216,9 @@ not.  All options are case sensitive.
 
     Option:         -ppc-frequency=<f>
 
-    Description:    Sets the PowerPC frequency in MHz.  The default is 50.
+    Description:    Sets the PowerPC frequency in MHz.  By default (or if set
+                    to 0) it matches the game's hardware: 66 MHz for Step 1.0,
+                    100 MHz for Step 1.5 and 166 MHz for Step 2.x games.
                     Higher frequencies will allow games to do more processing
                     per frame, making them run faster in 'virtual' time, but
                     may slow down Supermodel on weaker computers.  Supermodel's
@@ -1200,6 +1228,16 @@ not.  All options are case sensitive.
                     performance.  The optimum frequency will vary from game to
                     game and system to system.  Valid values for <f> are 1 to
                     1000.
+
+    ----------------
+
+    Option:         -no-idle-skip
+
+    Description:    Executes PowerPC idle loops (loops that only wait for an
+                    interrupt to change memory) in full.  By default they are
+                    detected and skipped up to the next event, which saves host
+                    CPU time without changing emulated timing.  Use this option
+                    if a game behaves differently with idle skipping enabled.
 
     ----------------
 
@@ -1372,11 +1410,33 @@ All settings are case sensitive.
 
     ----------------
 
+    Name:           IdleSkip
+
+    Argument:       Integer.
+
+    Description:    If set to 1 (the default), PowerPC idle loops are skipped;
+                    if set to 0, they are executed in full.  Equivalent to the
+                    '-idle-skip' and '-no-idle-skip' command line options.
+
+    ----------------
+
+    Name:           ROMDirectory
+
+    Argument:       String.
+
+    Description:    Directory in which the settings GUI looks for ROM sets
+                    (<romset>.zip) when a game is loaded from it.  The default
+                    is 'ROMs', relative to the working directory.  Not used
+                    when a ROM set is given on the command line.
+
+    ----------------
+
     Name:           PowerPCFrequency
 
     Argument:       Integer.
 
-    Description:    The PowerPC frequency in MHz.  The default is 50.
+    Description:    The PowerPC frequency in MHz, or 0 (the default) to match
+                    the game's hardware.
                     Equivalent to the '-ppc-frequency' command line option.
 
     ----------------
@@ -1493,7 +1553,8 @@ All settings are case sensitive.
 
     ----------------
 
-    Name:           DirectInputConstForceMax
+    Name:           DirectInputConstForceLeftMax
+                    DirectInputConstForceRightMax
                     DirectInputFrictionMax
                     DirectInputSelfCenterMax
                     DirectInputVibrateMax
@@ -1501,9 +1562,10 @@ All settings are case sensitive.
     Argument:       Integer value.
 
     Description:    Sets strength of the four DirectInput force feedback
-                    effects in percent.  Default is 100, indicating full
-                    strength.  Values exceeding 100% will distort the effects.
-                    Available only on Windows.
+                    effects in percent, the constant force separately for
+                    leftward and rightward forces.  Default is 100, indicating
+                    full strength.  Values exceeding 100% will distort the
+                    effects.  Available only on Windows.
 
     ----------------
 
@@ -1637,6 +1699,16 @@ All settings are case sensitive.
 
     Description:    Mappings for 'Spikeout' and 'Spikeout Final Edition'
                     buttons.  Can only be set in the 'Global' section.
+
+    ----------------
+
+    Names:          InputDesertTankMachineGun
+                    InputDesertTankCannon
+
+    Argument:       String.
+
+    Description:    Mappings for the 'Desert Tank' gun buttons.  Can only be
+                    set in the 'Global' section.
 
     ----------------
 
@@ -1830,6 +1902,64 @@ All settings are case sensitive.
 
     ----------------
 
+    Name:           InputThrottle
+                    InputThrottleUp
+                    InputThrottleDown
+
+    Argument:       String.
+
+    Description:    Mappings for the throttle lever in the Model 1 flight games
+                    'Wing War' and 'Star Wars Arcade'.  InputThrottle is an
+                    analog axis; the up and down buttons move the lever and
+                    leave it where it is (the axis takes over when moved).
+                    The lever starts at its minimum.  Can only be set in the
+                    'Global' section.
+
+    ----------------
+
+    Name:           InputHeightLever
+                    InputHeightLeverUp
+                    InputHeightLeverDown
+
+    Argument:       String.
+
+    Description:    Mappings for the height lever in 'Air Rescue', which
+                    also raises and lowers the gun barrel in 'Desert Tank'.
+                    It works like the throttle lever, but starts at the
+                    centre, and InputHeightLever is a full analog axis.  Can
+                    only be set in the 'Global' section.
+
+    ----------------
+
+    Name:           InputFlightView1
+                    InputFlightView2
+                    InputFlightView3
+                    InputFlightView4
+
+    Argument:       String.
+
+    Description:    Mappings for the four view buttons in 'Wing War'.  Can
+                    only be set in the 'Global' section.
+
+    ----------------
+
+    Name:           InputAnalogJoy2Down
+                    InputAnalogJoy2Left
+                    InputAnalogJoy2Right
+                    InputAnalogJoy2Up
+                    InputAnalogJoy2X
+                    InputAnalogJoy2Y
+                    InputAnalogJoy2Trigger
+                    InputAnalogJoy2Trigger2
+
+    Argument:       String.
+
+    Description:    Mappings for the second (gunner's) analog joystick and its
+                    two buttons in 'Star Wars Arcade'.  Can only be set in the
+                    'Global' section.
+
+    ----------------
+
     Name:           InputGunDown
                     InputGunDown2
                     InputGunLeft
@@ -1887,18 +2017,19 @@ All settings are case sensitive.
 
     Name:           InputKeySensitivity
 
-    Argument:       Integer.
+    Argument:       Number.
 
     Description:    The rate at which analog control values increase/decrease
-                    when controlled by a key.  Valid range is 1-100, with 1
-                    being the least sensitive (slowest response).  The default
-                    is 25.  Can only be set in the 'Global' section.
+                    when controlled by a key, as a percentage of the full range
+                    per frame.  Valid range is 1-100, with 1 being the least
+                    sensitive (slowest response).  The default is 25.  Can only
+                    be set in the 'Global' section.
 
     ----------------
 
     Name:           InputKeyDecaySpeed
 
-    Argument:       Integer.
+    Argument:       Number.
 
     Description:    The rate at which analog control values return to their
                     rest or 'off' position after a key has been released.  The
@@ -1907,6 +2038,20 @@ All settings are case sensitive.
                     controls take twice as long to return to their rest state
                     as they do to reach their minimum/maximum values.  Can only
                     be set in the 'Global' section.
+
+    ----------------
+
+    Name:           InputLeverSpeed
+
+    Argument:       Number.
+
+    Description:    The rate at which a lever (the throttle in 'Wing War' and
+                    'Star Wars Arcade', and the height lever in 'Air Rescue'
+                    and 'Desert Tank') moves while its up or down button is
+                    held, as a percentage of its full range per frame.  Valid
+                    range is 0.1-100.  The default is 2, which moves the lever
+                    through its full range in about a second.  Can only be set
+                    in the 'Global' section.
 
     ----------------
 
@@ -2061,6 +2206,7 @@ Supermodel includes code from the following projects:
     - Amp by Tomislav Uzalec
     - The OpenGL Extension Wrangler Library (GLEW):
                                 http://glew.sourceforge.net
+    - MAME:                     https://www.mamedev.org
 
 The OpenGL Extension Wrangler Library
 Copyright (C) 2002-2008, Milan Ikits <milan ikits[]ieee org>
@@ -2090,3 +2236,54 @@ INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
 CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
 ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF
 THE POSSIBILITY OF SUCH DAMAGE.
+
+Parts of Supermodel, mainly its Sega Model 1 and Model 2 support, are based on
+code from MAME.  The files concerned say so in the comment at the top of each
+file.  Supermodel as a whole, including those files, is distributed under the
+GNU General Public License (see LICENSE.txt).  The authors of that code made it
+available under the following license:
+
+Copyright (c) Aaron Giles
+Copyright (c) Andreas Naive
+Copyright (c) Angelo Salese
+Copyright (c) Ariane Fugmann
+Copyright (c) David Haywood
+Copyright (c) ElSemi
+Copyright (c) Ernesto Corvi
+Copyright (c) Farfetch'd
+Copyright (c) Matthew Daniels
+Copyright (c) Miguel Angel Horna
+Copyright (c) Morten Shearman Kirkegaard
+Copyright (c) Olivier Galibert
+Copyright (c) Peter Wilhelmsen
+Copyright (c) R. Belmont
+Copyright (c) Robbbert
+Copyright (c) Samuel Neves
+Copyright (c) smf
+Copyright (c) Ville Linde
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its
+   contributors may be used to endorse or promote products derived from
+   this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.

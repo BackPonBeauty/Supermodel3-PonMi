@@ -357,6 +357,7 @@ extern UINT32 g_ppcTraceFrame;   // set by Model3 each frame, logged with trace-
 extern bool g_ppcStateTrace;     // StateTrace: log bcctr jumps into the spikeofe state-handler range
 extern void ppc_set_irq_line(int irqline);
 extern int ppc_execute(int cycles);
+extern void ppc_add_cycles(int cycles);		// extra cycles taken by the current instruction (memory wait states)
 extern void ppc_reset(void);
 extern void ppc_shutdown(void);
 extern void ppc_init(const PPC_CONFIG *config);		// must be called second!
@@ -366,12 +367,13 @@ extern int ppc_get_cycles_per_sec(void);
 extern int ppc_get_bus_freq_multipler(void);
 extern int ppc_get_timer_ratio(void);
 extern void ppc_set_timer_ratio(int ratio);
-extern void ppc_set_idle_skip(bool on);			// Spikeout frame-wait idle skip (ppc.cpp)
+extern void ppc_set_spikeout_idle_skip(bool on);			// Spikeout frame-wait idle skip (ppc.cpp)
 extern UINT64 ppc_get_idle_skipped(void);		// total cycles skipped so far
 extern bool (*g_ppcScHook)(UINT32 pc);			// 12/05: an "sc" the emulator put over a game instruction (Model3.cpp)
 
 // These have been added to support the new Supermodel
 extern void ppc_attach_bus(class IBus *BusPtr);		// must be called first!
+extern void ppc_set_idle_skip(UINT32 ramSize);		// skip idle loops polling RAM below ramSize (0 = off)
 extern void ppc_save_state(class CBlockFile *SaveState);
 extern void ppc_load_state(class CBlockFile *SaveState);
 extern UINT32 ppc_get_gpr(unsigned num);

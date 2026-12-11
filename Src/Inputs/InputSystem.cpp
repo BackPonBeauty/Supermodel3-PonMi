@@ -36,7 +36,8 @@
 
 #include "Supermodel.h"
 #include "Input.h"
-#include "OSD/Thread.h"
+#include <chrono>
+#include <thread>
 #include <cmath>
 #include <string>
 #include <algorithm>
@@ -368,7 +369,7 @@ const JoyPartsStruct CInputSystem::s_joyParts[] =
   { "POV4_LEFT",     JoyPOV3Left },
   { "POV4_RIGHT",    JoyPOV3Right },
 
-  // Buttons 1-32
+  // Buttons 1-128
   { "BUTTON1",       JoyButton0 },
   { "BUTTON2",       JoyButton1 },
   { "BUTTON3",       JoyButton2 },
@@ -401,6 +402,102 @@ const JoyPartsStruct CInputSystem::s_joyParts[] =
   { "BUTTON30",      JoyButton29 },
   { "BUTTON31",      JoyButton30 },
   { "BUTTON32",      JoyButton31 },
+  { "BUTTON33",      JoyButton32 },
+  { "BUTTON34",      JoyButton33 },
+  { "BUTTON35",      JoyButton34 },
+  { "BUTTON36",      JoyButton35 },
+  { "BUTTON37",      JoyButton36 },
+  { "BUTTON38",      JoyButton37 },
+  { "BUTTON39",      JoyButton38 },
+  { "BUTTON40",      JoyButton39 },
+  { "BUTTON41",      JoyButton40 },
+  { "BUTTON42",      JoyButton41 },
+  { "BUTTON43",      JoyButton42 },
+  { "BUTTON44",      JoyButton43 },
+  { "BUTTON45",      JoyButton44 },
+  { "BUTTON46",      JoyButton45 },
+  { "BUTTON47",      JoyButton46 },
+  { "BUTTON48",      JoyButton47 },
+  { "BUTTON49",      JoyButton48 },
+  { "BUTTON50",      JoyButton49 },
+  { "BUTTON51",      JoyButton50 },
+  { "BUTTON52",      JoyButton51 },
+  { "BUTTON53",      JoyButton52 },
+  { "BUTTON54",      JoyButton53 },
+  { "BUTTON55",      JoyButton54 },
+  { "BUTTON56",      JoyButton55 },
+  { "BUTTON57",      JoyButton56 },
+  { "BUTTON58",      JoyButton57 },
+  { "BUTTON59",      JoyButton58 },
+  { "BUTTON60",      JoyButton59 },
+  { "BUTTON61",      JoyButton60 },
+  { "BUTTON62",      JoyButton61 },
+  { "BUTTON63",      JoyButton62 },
+  { "BUTTON64",      JoyButton63 },
+  { "BUTTON65",      JoyButton64 },
+  { "BUTTON66",      JoyButton65 },
+  { "BUTTON67",      JoyButton66 },
+  { "BUTTON68",      JoyButton67 },
+  { "BUTTON69",      JoyButton68 },
+  { "BUTTON70",      JoyButton69 },
+  { "BUTTON71",      JoyButton70 },
+  { "BUTTON72",      JoyButton71 },
+  { "BUTTON73",      JoyButton72 },
+  { "BUTTON74",      JoyButton73 },
+  { "BUTTON75",      JoyButton74 },
+  { "BUTTON76",      JoyButton75 },
+  { "BUTTON77",      JoyButton76 },
+  { "BUTTON78",      JoyButton77 },
+  { "BUTTON79",      JoyButton78 },
+  { "BUTTON80",      JoyButton79 },
+  { "BUTTON81",      JoyButton80 },
+  { "BUTTON82",      JoyButton81 },
+  { "BUTTON83",      JoyButton82 },
+  { "BUTTON84",      JoyButton83 },
+  { "BUTTON85",      JoyButton84 },
+  { "BUTTON86",      JoyButton85 },
+  { "BUTTON87",      JoyButton86 },
+  { "BUTTON88",      JoyButton87 },
+  { "BUTTON89",      JoyButton88 },
+  { "BUTTON90",      JoyButton89 },
+  { "BUTTON91",      JoyButton90 },
+  { "BUTTON92",      JoyButton91 },
+  { "BUTTON93",      JoyButton92 },
+  { "BUTTON94",      JoyButton93 },
+  { "BUTTON95",      JoyButton94 },
+  { "BUTTON96",      JoyButton95 },
+  { "BUTTON97",      JoyButton96 },
+  { "BUTTON98",      JoyButton97 },
+  { "BUTTON99",      JoyButton98 },
+  { "BUTTON100",     JoyButton99 },
+  { "BUTTON101",     JoyButton100 },
+  { "BUTTON102",     JoyButton101 },
+  { "BUTTON103",     JoyButton102 },
+  { "BUTTON104",     JoyButton103 },
+  { "BUTTON105",     JoyButton104 },
+  { "BUTTON106",     JoyButton105 },
+  { "BUTTON107",     JoyButton106 },
+  { "BUTTON108",     JoyButton107 },
+  { "BUTTON109",     JoyButton108 },
+  { "BUTTON110",     JoyButton109 },
+  { "BUTTON111",     JoyButton110 },
+  { "BUTTON112",     JoyButton111 },
+  { "BUTTON113",     JoyButton112 },
+  { "BUTTON114",     JoyButton113 },
+  { "BUTTON115",     JoyButton114 },
+  { "BUTTON116",     JoyButton115 },
+  { "BUTTON117",     JoyButton116 },
+  { "BUTTON118",     JoyButton117 },
+  { "BUTTON119",     JoyButton118 },
+  { "BUTTON120",     JoyButton119 },
+  { "BUTTON121",     JoyButton120 },
+  { "BUTTON122",     JoyButton121 },
+  { "BUTTON123",     JoyButton122 },
+  { "BUTTON124",     JoyButton123 },
+  { "BUTTON125",     JoyButton124 },
+  { "BUTTON126",     JoyButton125 },
+  { "BUTTON127",     JoyButton126 },
+  { "BUTTON128",     JoyButton127 },
 
   // List terminator
   { NULL,            JoyUnknown }
@@ -430,6 +527,7 @@ CInputSystem::CInputSystem(const char *systemName)
     m_defJoySettings(),
     m_digitalSensitivity(DEFAULT_DIGITAL_SENSITIVITY),
     m_digitalDecaySpeed(DEFAULT_DIGITAL_DECAYSPEED),
+    m_leverSpeed(DEFAULT_LEVER_SPEED),
     m_dispX(0),
     m_dispY(0),
     m_dispW(0),
@@ -1081,15 +1179,17 @@ CInputSource *CInputSystem::ParseSingleSource(string str)
 
 void CInputSystem::PrintCommonSettings() const
 {
-  printf(" Sensitivity = %u %%\n", m_digitalSensitivity);
-  printf(" Decay Speed = %u %%\n", m_digitalDecaySpeed);
+  printf(" Sensitivity = %g %%\n", m_digitalSensitivity);
+  printf(" Decay Speed = %g %%\n", m_digitalDecaySpeed);
+  printf(" Lever Speed = %g %%\n", m_leverSpeed);
 }
 
 void CInputSystem::LoadCommonSettings(const Util::Config::Node &config)
 {
   // Read from ini file
-  m_digitalSensitivity = config["InputDigitalSensitivity"].ValueAsDefault<unsigned>(DEFAULT_DIGITAL_SENSITIVITY);
-  m_digitalDecaySpeed = config["InputDigitalDecaySpeed"].ValueAsDefault<unsigned>(DEFAULT_DIGITAL_DECAYSPEED);
+  m_digitalSensitivity = config["InputDigitalSensitivity"].ValueAsDefault<float>(DEFAULT_DIGITAL_SENSITIVITY);
+  m_digitalDecaySpeed = config["InputDigitalDecaySpeed"].ValueAsDefault<float>(DEFAULT_DIGITAL_DECAYSPEED);
+  m_leverSpeed = config["InputLeverSpeed"].ValueAsDefault<float>(DEFAULT_LEVER_SPEED);
 }
 
 void CInputSystem::StoreCommonSettings(Util::Config::Node *config)
@@ -1097,12 +1197,13 @@ void CInputSystem::StoreCommonSettings(Util::Config::Node *config)
   // Always write these (no reason not to)
   config->Set("InputDigitalSensitivity", m_digitalSensitivity);
   config->Set("InputDigitalDecaySpeed", m_digitalDecaySpeed);
+  config->Set("InputLeverSpeed", m_leverSpeed);
 }
 
 void CInputSystem::PrintKeySettings(int kbdNum, KeySettings *settings)
 {
-  printf(" Sensitivity = %u %%\n", settings->sensitivity);
-  printf(" Decay Speed = %u %%\n", settings->decaySpeed);
+  printf(" Sensitivity = %g %%\n", settings->sensitivity);
+  printf(" Decay Speed = %g %%\n", settings->decaySpeed);
 }
 
 KeySettings *CInputSystem::LoadKeySettings(const Util::Config::Node &config, int kbdNum)
@@ -1120,7 +1221,7 @@ KeySettings *CInputSystem::LoadKeySettings(const Util::Config::Node &config, int
   auto *node = config.TryGet(baseKey + "Sensitivity");
   if (node)
   {
-    settings->sensitivity = node->ValueAs<unsigned>();
+    settings->sensitivity = node->ValueAs<float>();
     read |= true;
   }
   else
@@ -1132,7 +1233,7 @@ KeySettings *CInputSystem::LoadKeySettings(const Util::Config::Node &config, int
   node = config.TryGet(baseKey + "DecaySpeed");
   if (node)
   {
-    settings->decaySpeed = node->ValueAs<unsigned>();
+    settings->decaySpeed = node->ValueAs<float>();
     read |= true;
   }
   else
@@ -1435,7 +1536,7 @@ bool CInputSystem::GetPOVDetails(EJoyPart joyPart, int &povNum, int &povDir)
 
 bool CInputSystem::IsButton(EJoyPart joyPart)
 {
-  return joyPart >= JoyButton0 && joyPart <= JoyButton31;
+  return joyPart >= JoyButton0 && joyPart <= JoyButton127;
 }
 
 int CInputSystem::GetButtonNumber(EJoyPart joyPart)
@@ -1627,6 +1728,34 @@ CInputSource* CInputSystem::ParseSource(const char *mapping, bool fullAxisOnly)
   return ParseMultiSource(mapping, fullAxisOnly, true);
 }
 
+bool CInputSystem::ToggleAxisInversion(const string& mapping, bool &inverted, string &toggled)
+{
+  int devNum, axisNum, axisDir;
+  const char *name = NULL;
+
+  size_t partIndex = ParseDevMapping(mapping, "MOUSE", devNum);
+  if (partIndex != (size_t)-1)
+  {
+    EMousePart msePart = LookupMousePart(mapping.substr(partIndex));
+    if (!IsFullAxis(msePart) || !GetAxisDetails(msePart, axisNum, axisDir))
+      return false;
+    name = LookupName(GetMouseAxis(axisNum, axisDir == AXIS_FULL ? AXIS_INVERTED : AXIS_FULL));
+  }
+  else if ((partIndex = ParseDevMapping(mapping, "JOY", devNum)) != (size_t)-1)
+  {
+    EJoyPart joyPart = LookupJoyPart(mapping.substr(partIndex));
+    if (!IsFullAxis(joyPart) || !GetAxisDetails(joyPart, axisNum, axisDir))
+      return false;
+    name = LookupName(GetJoyAxis(axisNum, axisDir == AXIS_FULL ? AXIS_INVERTED : AXIS_FULL));
+  }
+  if (name == NULL)
+    return false;
+
+  inverted = axisDir == AXIS_INVERTED;
+  toggled = mapping.substr(0, partIndex) + name;  // keeps the device, eg JOY1_
+  return true;
+}
+
 void CInputSystem::ClearSettings()
 {
   // Delete all key settings
@@ -1816,7 +1945,7 @@ bool CInputSystem::ReadMapping(char* buffer, unsigned bufSize, bool fullAxisOnly
             {
                 if (!Poll())
                     goto Cancelled;
-                CThread::Sleep(1000 / 60);
+                std::this_thread::sleep_for(std::chrono::milliseconds(1000 / 60));
             }
             goto Cancelled;
         }
@@ -1851,7 +1980,7 @@ bool CInputSystem::ReadMapping(char* buffer, unsigned bufSize, bool fullAxisOnly
         }
 
         // Don't poll continuously
-        CThread::Sleep(1000 / 60);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1000 / 60));
     }
 
     // Copy mapping to buffer and return
@@ -1940,7 +2069,7 @@ bool CInputSystem::DetectJoystickAxis(unsigned joyNum, unsigned &axisNum, const 
       {
         if (!Poll())
           goto Cancelled;
-        CThread::Sleep(1000/60);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1000 / 60));
       }
       goto Cancelled;
     }
@@ -1953,7 +2082,7 @@ bool CInputSystem::DetectJoystickAxis(unsigned joyNum, unsigned &axisNum, const 
       {
         if (!Poll())
           goto Cancelled;
-        CThread::Sleep(1000/60);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1000 / 60));
       }
       break;
     }
@@ -1985,7 +2114,7 @@ bool CInputSystem::DetectJoystickAxis(unsigned joyNum, unsigned &axisNum, const 
     }
 
     // Don't poll continuously
-    CThread::Sleep(1000/60);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1000 / 60));
   }
 
   maxRange = 0;
@@ -2025,6 +2154,115 @@ Finish:
   return !cancelled;
 }
 
+std::string CInputSystem::GetJoystickAxisCalibrationInstructions(unsigned axisNum, unsigned step)
+{
+  std::string s;
+  switch (step)
+  {
+    case 0:
+      s = " Move axis now to its furthest positive/'on' position and hold, i.e.:\n";
+      if (axisNum == AXIS_X || axisNum == AXIS_RX || axisNum == AXIS_Z || axisNum == AXIS_RZ)
+        s += " - for a horizontal joystick axis, push it all the way to the right.\n";
+      if (axisNum == AXIS_Y || axisNum == AXIS_RY || axisNum == AXIS_Z || axisNum == AXIS_RZ)
+        s += " - for a vertical joystick axis, push it all the way downwards.\n";
+      if (axisNum == AXIS_S1 || axisNum == AXIS_S2)
+        s += " - for a joystick slider, push it all the way to its extreme.\n";
+      s += " - for a steering wheel, turn it all the way to the right.\n";
+      s += " - for a pedal, press it all the way to the floor.\n";
+      break;
+    case 1:
+      s = " Move axis the other way to its furthest negative position and hold, i.e.:\n";
+      if (axisNum == AXIS_X || axisNum == AXIS_RX || axisNum == AXIS_Z || axisNum == AXIS_RZ)
+        s += " - for a horizontal joystick axis, push it all the way to the left.\n";
+      if (axisNum == AXIS_Y || axisNum == AXIS_RY || axisNum == AXIS_Z || axisNum == AXIS_RZ)
+        s += " - for a vertical joystick axis, push it all the way upwards.\n";
+      if (axisNum == AXIS_S1 || axisNum == AXIS_S2)
+        s += " - for a joystick slider, return it to its off position.\n";
+      s += " - for a steering wheel, turn it all the way to the left.\n";
+      s += " - for a pedal, let go of the pedal completely.  If there is another pedal\n";
+      s += "   that shares the same axis then press that one all the way to the floor.\n";
+      break;
+    case 2:
+      s = " Return axis to its central/'off' position and hold, i.e.:\n";
+      if (axisNum == AXIS_X || axisNum == AXIS_RX || axisNum == AXIS_Y || axisNum == AXIS_RY || axisNum == AXIS_Z || axisNum == AXIS_RZ)
+        s += " - for a joystick axis, let it return to the middle.\n";
+      else if (axisNum == AXIS_S1 || axisNum == AXIS_S2)
+        s += " - for a joystick slider, keep it at its off position.\n";
+      s += " - for a steering wheel, turn it back to the center.\n";
+      s += " - for a pedal, let go of pedal completely.  Likewise for any other pedal\n";
+      s += "   that shares the same axis.\n";
+      break;
+  }
+  return s;
+}
+
+bool CInputSystem::CalculateJoystickAxisCalibration(int posVal, int &negVal, int offMinVal, int offMaxVal, int &offVal, unsigned &deadZone)
+{
+  if (offMinVal <= 0 && offMaxVal >= 0)
+    offVal = 0;
+  else if (offMinVal == DEFAULT_JOY_AXISMINVAL)
+    offVal = DEFAULT_JOY_AXISMINVAL;
+  else if (offMaxVal == DEFAULT_JOY_AXISMAXVAL)
+    offVal = DEFAULT_JOY_AXISMAXVAL;
+  else
+    offVal = (offMinVal + offMaxVal) / 2;
+
+  unsigned posRange = abs(posVal - offVal);
+  unsigned negRange = abs(negVal - offVal);
+
+  // A pedal on its own axis rests at one end, so steps 2 and 3 both record the released position and the
+  // axis has no negative side.  Use the released position (the one furthest from the pressed value) as
+  // both the min and off values, with a dead zone that just covers the jitter seen while released.
+  if (posRange > 0 && negRange * 10 < posRange)
+  {
+    int restVal = negVal;
+    if (abs(offMinVal - posVal) > abs(restVal - posVal))
+      restVal = offMinVal;
+    if (abs(offMaxVal - posVal) > abs(restVal - posVal))
+      restVal = offMaxVal;
+    negVal = restVal;
+    offVal = restVal;
+    unsigned pedalRange = abs(posVal - restVal);
+    unsigned jitter = max<unsigned>(abs(offMinVal - restVal), abs(offMaxVal - restVal));
+    deadZone = max<unsigned>(1, (unsigned)ceil(100.0 * (double)jitter / (double)pedalRange));
+    return pedalRange > 3000 && deadZone < 90;
+  }
+
+  if (posRange == 0 || negRange == 0)
+    return false;
+  unsigned posOffRange = (unsigned)(posVal > offVal ? offMaxVal - offVal : offVal - offMinVal);
+  unsigned negOffRange = (unsigned)(posVal > offVal ? offVal - offMinVal : offMaxVal - offVal);
+
+  unsigned totalRange = posRange + negRange;
+  unsigned posDeadZone = (unsigned)ceil(100.0 * (double)posOffRange / (double)posRange);
+  unsigned negDeadZone = (unsigned)ceil(100.0 * (double)negOffRange / (double)negRange);
+  deadZone = max<unsigned>(1, max<unsigned>(negDeadZone, posDeadZone));
+
+  if (posVal > negVal)
+    return negVal <= offVal && offVal <= posVal && totalRange > 3000 && deadZone < 90;
+  else
+    return posVal <= offVal && offVal <= negVal && totalRange > 3000 && deadZone < 90;
+}
+
+void CInputSystem::SetJoystickAxisCalibration(unsigned joyNum, unsigned axisNum, int minVal, int offVal, int maxVal, unsigned deadZone)
+{
+  JoySettings *joySettings = GetJoySettings(joyNum, false);
+  if (joySettings == NULL)
+  {
+    JoySettings *commonSettings = GetJoySettings(ANY_JOYSTICK, true);
+    joySettings = new JoySettings(*commonSettings);
+    m_joySettings.push_back(joySettings);
+    joySettings->joyNum = joyNum;
+  }
+
+  joySettings->axisMinVals[axisNum] = minVal;
+  joySettings->axisMaxVals[axisNum] = maxVal;
+  joySettings->axisOffVals[axisNum] = offVal;
+  joySettings->deadZones[axisNum] = deadZone;
+
+  ClearSourceCache();
+}
+
 bool CInputSystem::CalibrateJoystickAxis(unsigned joyNum, unsigned axisNum, const char *escapeMapping, const char *confirmMapping)
 {
   const JoyDetails *joyDetails = GetJoyDetails(joyNum);
@@ -2046,60 +2284,17 @@ bool CInputSystem::CalibrateJoystickAxis(unsigned joyNum, unsigned axisNum, cons
 Repeat:
   printf("Calibrating %s of joystick '%s'.\n\n", joyDetails->axisName[axisNum], joyDetails->name);
 
-  unsigned totalRange;
-  unsigned posDeadZone;
-  unsigned negDeadZone;
-  unsigned deadZone;
+  unsigned deadZone = 0;
 
   int posVal = 0;
   int negVal = 0;
   int offVal = 0;
-  unsigned posRange = 0;
-  unsigned negRange = 0;
-  unsigned posOffRange = 0;
-  unsigned negOffRange = 0;
+  int offMinVal = 0;
+  int offMaxVal = 0;
   char mapping[50];
   for (unsigned step = 0; step < 3; step++)
   {
-    switch (step)
-    {
-      case 0:
-        puts("Step 1:");
-        puts(" Move axis now to its furthest positive/'on' position and hold, ie:");
-        if (axisNum == AXIS_X || axisNum == AXIS_RX || axisNum == AXIS_Z || axisNum == AXIS_RZ)
-          puts(" - for a horizontal joystick axis, push it all the way to the right.");
-        if (axisNum == AXIS_Y || axisNum == AXIS_RY || axisNum == AXIS_Z || axisNum == AXIS_RZ)
-          puts(" - for a vertical joystick axis, push it all the way downwards.");
-        if (axisNum == AXIS_S1 || axisNum == AXIS_S2)
-          puts(" - for a joystick slider, push it all the way to its extreme.");
-        puts(" - for a steering wheel, turn it all the way to the right.");
-        puts(" - for a pedal, press it all the way to the floor.");
-        break;
-      case 1:
-        puts("Step 2:");
-        puts(" Move axis the other way to its furthest negative position and hold, ie:");
-        if (axisNum == AXIS_X || axisNum == AXIS_RX || axisNum == AXIS_Z || axisNum == AXIS_RZ)
-          puts(" - for a horizontal joystick axis, push it all the way to the left.");
-        if (axisNum == AXIS_Y || axisNum == AXIS_RY || axisNum == AXIS_Z || axisNum == AXIS_RZ)
-          puts(" - for a vertical joystick axis, push it all the way updwards.");
-        if (axisNum == AXIS_S1 || axisNum == AXIS_S2)
-          puts(" - for a joystick slider, return it to its off position.");
-        puts(" - for a steering wheel, turn it all the way to the left.");
-        puts(" - for a pedal, let go of the pedal completely.  If there is another pedal");
-        puts("   that shares the same axis then press that one all the way to the floor.");
-        break;
-      case 2:
-        puts("Step 3:");
-        puts(" Return axis to its central/'off' position and hold, ie:");
-        if (axisNum == AXIS_X || axisNum == AXIS_RX || axisNum == AXIS_Y || axisNum == AXIS_RY || axisNum == AXIS_Z || axisNum == AXIS_RZ)
-           puts(" - for a joystick axis, let it return to the middle.");
-        else if (axisNum == AXIS_S1 || axisNum == AXIS_S2)
-          puts(" - for a joystick slider, keep it at its off position.");
-        puts(" - for a steering weel, turn it back to the center.");
-        puts(" - for a pedal, let go of pedal completely.  Likewise for any other pedal");
-        puts("   that shares the same axis.");
-        break;
-    }
+    printf("Step %u:\n%s", step + 1, GetJoystickAxisCalibrationInstructions(axisNum, step).c_str());
     printf("\nPress Return when done (or press Esc to cancel): ");
     fflush(stdout); // required on terminals that use buffering
 
@@ -2133,7 +2328,7 @@ Repeat:
         {
           if (!Poll())
             goto Cancelled;
-          CThread::Sleep(1000/60);
+          std::this_thread::sleep_for(std::chrono::milliseconds(1000 / 60));
         }
         goto Cancelled;
       }
@@ -2152,7 +2347,7 @@ Repeat:
       }
 
       // Don't poll continuously
-      CThread::Sleep(1000/60);
+      std::this_thread::sleep_for(std::chrono::milliseconds(1000 / 60));
     }
 
     printf("Done\n\n");
@@ -2161,44 +2356,12 @@ Repeat:
     {
       case 0: posVal = (abs(maxVal) >= abs(minVal) ? maxVal : minVal); break;
       case 1: negVal = (abs(minVal) >= abs(maxVal) ? minVal : maxVal); break;
-      case 2:
-        if (minVal <= 0 && maxVal >= 0)
-          offVal = 0;
-        else if (minVal == DEFAULT_JOY_AXISMINVAL)
-          offVal = DEFAULT_JOY_AXISMINVAL;
-        else if (maxVal == DEFAULT_JOY_AXISMAXVAL)
-          offVal = DEFAULT_JOY_AXISMAXVAL;
-        else
-          offVal = (minVal + maxVal) / 2;
-        posRange = abs(posVal - offVal);
-        negRange = abs(negVal - offVal);
-        posOffRange = (unsigned)(posVal > offVal ? maxVal - offVal : offVal - minVal);
-        negOffRange = (unsigned)(posVal > offVal ? offVal - minVal : maxVal - offVal);
-        break;
+      case 2: offMinVal = minVal; offMaxVal = maxVal; break;
     }
   }
 
-  totalRange = posRange + negRange;
-  posDeadZone = (unsigned)ceil(100.0 * (double)posOffRange / (double)posRange);
-  negDeadZone = (unsigned)ceil(100.0 * (double)negOffRange / (double)negRange);
-  deadZone = max<unsigned>(1, max<unsigned>(negDeadZone, posDeadZone));
-
-  bool okay;
-  if (posVal > negVal)
-    okay = negVal <= offVal && offVal <= posVal && totalRange > 3000 && deadZone < 90;
-  else
-    okay = posVal <= offVal && offVal <= negVal && totalRange > 3000 && deadZone < 90;
-  if (okay)
+  if (CalculateJoystickAxisCalibration(posVal, negVal, offMinVal, offMaxVal, offVal, deadZone))
   {
-    JoySettings *commonSettings = GetJoySettings(ANY_JOYSTICK, true);
-    JoySettings *joySettings = GetJoySettings(joyNum, false);
-    if (joySettings == NULL)
-    {
-      joySettings = new JoySettings(*commonSettings);
-      m_joySettings.push_back(joySettings);
-      joySettings->joyNum = joyNum;
-    }
-
     printf("Calibrated Axis Settings:\n\n");
     printf(" Min Value        = %d\n", negVal);
     printf(" Center/Off Value = %d\n", offVal);
@@ -2214,12 +2377,7 @@ Repeat:
         break;
       else if (stricmp(mapping, "KEY_Y") == 0)
       {
-        joySettings->axisMinVals[axisNum] = negVal;
-        joySettings->axisMaxVals[axisNum] = posVal;
-        joySettings->axisOffVals[axisNum] = offVal;
-        joySettings->deadZones[axisNum] = deadZone;
-
-        ClearSourceCache();
+        SetJoystickAxisCalibration(joyNum, axisNum, negVal, offVal, posVal, deadZone);
 
         puts("Accepted");
         goto Finish;
@@ -2308,18 +2466,23 @@ void CInputSystem::PrintDevices()
   }
 }
 
+// Sets the per-frame increment and decrement of a digital source's analog value (0-10000) from its sensitivity
+// (percentage 1-100 of full range per frame) and decay speed (percentage 1-200 of the increment).
+static void DigitalRates(float sensitivity, float decaySpeed, int &incr, int &decr)
+{
+  float s = std::clamp(sensitivity, 1.0f, 100.0f);
+  float d = std::clamp(decaySpeed, 1.0f, 200.0f);
+  incr = std::max(1, (int)std::lround(100.0f * s));
+  decr = std::max(1, (int)std::lround(d * s));
+}
+
 /*
  * CInputSystem::CKeyInputSource
  */
-CInputSystem::CKeyInputSource::CKeyInputSource(CInputSystem *system, int kbdNum, int keyIndex, unsigned sensitivity, unsigned decaySpeed) :
+CInputSystem::CKeyInputSource::CKeyInputSource(CInputSystem *system, int kbdNum, int keyIndex, float sensitivity, float decaySpeed) :
   CInputSource(SourceSwitch), m_system(system), m_kbdNum(kbdNum), m_keyIndex(keyIndex), m_val(0)
 {
-  // Calculate max value and incr and decr values (sensitivity is given as percentage 1-100, with 100 being most sensitive, and
-  // decay speed given as percentage 1-200 of attack speed)
-  int s = Clamp((int)sensitivity, 1, 100);
-  int d = Clamp((int)decaySpeed, 1, 200);
-  m_incr = 100 * s;
-  m_decr = d * s;
+  DigitalRates(sensitivity, decaySpeed, m_incr, m_decr);
 }
 
 bool CInputSystem::CKeyInputSource::GetValueAsSwitch(bool &val) const
@@ -2431,15 +2594,10 @@ bool CInputSystem::CMseAxisInputSource::GetValueAsAnalog(int &val, int minVal, i
 /*
  * CInputSystem::CMseButInputSource
  */
-CInputSystem::CMseButInputSource::CMseButInputSource(CInputSystem *system, int mseNum, int butNum, unsigned sensitivity, unsigned decaySpeed) :
+CInputSystem::CMseButInputSource::CMseButInputSource(CInputSystem *system, int mseNum, int butNum, float sensitivity, float decaySpeed) :
   CInputSource(SourceSwitch), m_system(system), m_mseNum(mseNum), m_butNum(butNum), m_val(0)
 {
-  // Calculate max value and incr and decr values (sensitivity is given as percentage 1-100, with 100 being most sensitive, and
-  // decay speed given as percentage 1-200 of attack speed)
-  int s = Clamp((int)sensitivity, 1, 100);
-  int d = Clamp((int)decaySpeed, 1, 200);
-  m_incr = 100 * s;
-  m_decr = d * s;
+  DigitalRates(sensitivity, decaySpeed, m_incr, m_decr);
 }
 
 bool CInputSystem::CMseButInputSource::GetValueAsSwitch(bool &val) const
@@ -2534,15 +2692,10 @@ bool CInputSystem::CJoyAxisInputSource::SendForceFeedbackCmd(ForceFeedbackCmd ff
 /*
  * CInputSystem::CJoyPOVInputSource
  */
-CInputSystem::CJoyPOVInputSource::CJoyPOVInputSource(CInputSystem *system, int joyNum, int povNum, int povDir, unsigned sensitivity, unsigned decaySpeed) :
+CInputSystem::CJoyPOVInputSource::CJoyPOVInputSource(CInputSystem *system, int joyNum, int povNum, int povDir, float sensitivity, float decaySpeed) :
   CInputSource(SourceSwitch), m_system(system), m_joyNum(joyNum), m_povNum(povNum), m_povDir(povDir), m_val(0)
 {
-  // Calculate max value and incr and decr values (sensitivity is given as percentage 1-100, with 100 being most sensitive, and
-  // decay speed given as percentage 1-200 of attack speed)
-  int s = Clamp((int)sensitivity, 1, 100);
-  int d = Clamp((int)decaySpeed, 1, 200);
-  m_incr = 100 * s;
-  m_decr = d * s;
+  DigitalRates(sensitivity, decaySpeed, m_incr, m_decr);
 }
 
 bool CInputSystem::CJoyPOVInputSource::GetValueAsSwitch(bool &val) const
@@ -2568,15 +2721,10 @@ bool CInputSystem::CJoyPOVInputSource::GetValueAsAnalog(int &val, int minVal, in
 /*
  * CInputSystem::CJoyButInputSource
  */
-CInputSystem::CJoyButInputSource::CJoyButInputSource(CInputSystem *system, int joyNum, int butNum, unsigned sensitivity, unsigned decaySpeed) :
+CInputSystem::CJoyButInputSource::CJoyButInputSource(CInputSystem *system, int joyNum, int butNum, float sensitivity, float decaySpeed) :
   CInputSource(SourceSwitch), m_system(system), m_joyNum(joyNum), m_butNum(butNum), m_val(0)
 {
-  // Calculate max value and incr and decr values (sensitivity is given as percentage 1-100, with 100 being most sensitive, and
-  // decay speed given as percentage 1-200 of attack speed)
-  int s = Clamp((int)sensitivity, 1, 100);
-  int d = Clamp((int)decaySpeed, 1, 200);
-  m_incr = 100 * s;
-  m_decr = d * s;
+  DigitalRates(sensitivity, decaySpeed, m_incr, m_decr);
 }
 
 bool CInputSystem::CJoyButInputSource::GetValueAsSwitch(bool &val) const

@@ -31,6 +31,10 @@
 #include "ppc.h"
 
 #include <cstring>	// memset()
+#include <climits>
+#include <algorithm>	// std::min()
+
+#define DEC_TRIGGER_NONE	INT_MIN		// the decrementer does not pass zero in this time slice
 #include "Supermodel.h"
 #include "CPU/Bus.h"
 
@@ -257,12 +261,13 @@ typedef struct {
 	UINT32 timer_frac;
 	int tb_base_icount;
 	int dec_base_icount;
-	int dec_trigger_cycle;
+	int dec_trigger_cycle;		// icount at which the decrementer passes zero, DEC_TRIGGER_NONE if not in this time slice
 	
 	// Cycle related
 	UINT64 total_cycles;
 	int icount;
 	int cur_cycles;
+	int overrun;				// cycles the last time slice ran past its end (see ppc_add_cycles), taken from the next one
 	int bus_freq_multiplier;
 	int cycles_per_second;
 
@@ -504,7 +509,7 @@ static inline void write_decrementer(UINT32 value)
 	if ((UINT32)(ppc.dec_base_icount / ppc.timer_ratio) > DEC)
 		ppc.dec_trigger_cycle = ppc.dec_base_icount - ((1 + DEC) * ppc.timer_ratio);
 	else
-		ppc.dec_trigger_cycle = 0x7fffffff;
+		ppc.dec_trigger_cycle = DEC_TRIGGER_NONE;
 }
 
 /*********************************************************************/
@@ -693,7 +698,7 @@ bool (*g_ppcScHook)(UINT32 pc) = nullptr;
 static bool   s_idleSkipOn = false;
 static UINT64 s_idleSkipped = 0;
 
-void ppc_set_idle_skip(bool on) { s_idleSkipOn = on; }
+void ppc_set_spikeout_idle_skip(bool on) { s_idleSkipOn = on; }
 UINT64 ppc_get_idle_skipped(void) { return s_idleSkipped; }
 
 static inline void ppc_idle_check(UINT32 opcode)
@@ -729,7 +734,7 @@ static inline void ppc_idle_check(UINT32 opcode)
 
 void ppc_base_init(void)
 {
-	size_t i,j;
+	int i,j;
 
 	memset(&ppc, 0, sizeof(ppc));
 
@@ -973,6 +978,13 @@ void ppc_attach_bus(IBus *BusPtr)
 	Bus = BusPtr;
 }
 
+void ppc_set_idle_skip(UINT32 ramSize)
+{
+	idleRAMSize = idleRAMSizeSaved = ramSize;
+	idleLoopPC = 0;
+	idleLoopPasses = 0;
+}
+
 void ppc_save_state(CBlockFile *SaveState)
 {
 	SaveState->NewBlock("PowerPC", __FILE__);
@@ -1121,6 +1133,7 @@ void ppc_load_state(CBlockFile *SaveState)
 	
 	SaveState->Read(&ppc.dec, sizeof(ppc.dec));
 	SaveState->Read(&ppc.timer_frac, sizeof(ppc.timer_frac));
+	ppc.overrun = 0;	// not saved: at most a few hundred cycles, and older states stay compatible
 	SaveState->Read(&ppc.fpscr, sizeof(ppc.fpscr));
 	
 	SaveState->Read(ppc.fpr, sizeof(ppc.fpr));
@@ -1163,6 +1176,7 @@ void ppc_attach_debugger(Debugger::CPPCDebug *PPCDebugPtr)
 		ppc_detach_debugger();
 	PPCDebug = PPCDebugPtr;
 	Bus = PPCDebug->AttachBus(Bus);
+	idleRAMSize = 0;	// breakpoints and stepping need every instruction executed
 }
 
 void ppc_detach_debugger()
@@ -1171,6 +1185,7 @@ void ppc_detach_debugger()
 		return;
 	Bus = PPCDebug->DetachBus(); 
 	PPCDebug = NULL;
+	idleRAMSize = idleRAMSizeSaved;
 }
 
 void ppc_break()

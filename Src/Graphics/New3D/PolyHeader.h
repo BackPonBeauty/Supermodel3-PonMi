@@ -1,4 +1,24 @@
-﻿#ifndef _POLY_HEADER_H_
+﻿/**
+ ** Supermodel
+ ** A Sega Model Series Arcade Emulator.
+ **
+ ** This file is part of Supermodel.
+ **
+ ** Supermodel is free software: you can redistribute it and/or modify it under
+ ** the terms of the GNU General Public License as published by the Free
+ ** Software Foundation, either version 3 of the License, or (at your option)
+ ** any later version.
+ **
+ ** Supermodel is distributed in the hope that it will be useful, but WITHOUT
+ ** ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ ** FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License for
+ ** more details.
+ **
+ ** You should have received a copy of the GNU General Public License along
+ ** with Supermodel.  If not, see <http://www.gnu.org/licenses/>.
+ **/
+
+#ifndef _POLY_HEADER_H_
 #define _POLY_HEADER_H_
 
 #include "Types.h"
@@ -78,9 +98,11 @@ class PolyHeader
 {
 public:
 	PolyHeader();
-	PolyHeader(UINT32* h);
+	PolyHeader(UINT32* h, const UINT32* end = nullptr);
 
 	void operator =(const UINT32* h);
+	void SetEnd(const UINT32* e) { end = e; }
+	bool InBounds();				// current polygon (header + vertex data) lies inside memory
 
 	UINT32*	StartOfData();
 	bool	NextPoly();
@@ -157,6 +179,7 @@ public:
 
 	//=============
 	UINT32* header;
+	const UINT32* end = nullptr;	// one past the last word of the memory the model is in (nullptr = unchecked)
 	//=============
 };
 
