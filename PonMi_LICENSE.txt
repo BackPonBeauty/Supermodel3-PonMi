@@ -1,5 +1,5 @@
 Supermodel3-PonMi
-https://github.com/BackPonBeauty/Supermodel3-PonMi-Streaming-ffmpeg
+https://github.com/BackPonBeauty/Supermodel3-PonMi
 
 Copyright (C) 2026 BackPonBeauty
 
