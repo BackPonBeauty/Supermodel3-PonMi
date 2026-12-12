@@ -238,6 +238,7 @@
 #include "Model3/Spikeout8Link.h"
 #include "Model3/Spikeout8Credit.h"
 #include "Stream/Satellite.h"
+#include "Network/Netlink.h"   // (is our clone a NETLINK player?)
 #include "OSD/Audio.h"
 #include "OSD/Video.h"
 #include "Util/Format.h"
@@ -12851,6 +12852,89 @@ static unsigned GetCPUClockFrequencyInHz(const Game &game, Util::Config::Node &c
 // we follow. On a switch: our node number and the record pointers the link code set up at link time
 // (0x6D3EC / 0x6D6E4); the received records are refreshed by sequence (+0x58), so clear those to take the
 // next ones whatever they are. With SatelliteMirror, our own link block 0x140100 is the followed node's.
+// 12/12 desync recorder: the link record our own game made for a frame must be the one the followed node sent for
+// that frame. The block holds the last 4 records (0x200 bytes each, from +0x100; +0xDC of a record is its number),
+// our RAM has the one being made at 0x140200: before a frame it is what the node sends with the next number. We keep
+// our last records by that number and compare when the node's arrive; the
+// first differences go to a file of their own (desync_<date>_<time>.txt, never overwritten) with both records.
+static void SatelliteCloneCompare(const UINT8 *ram)
+{
+	SatCloneState &c = g_satClone;
+	enum { kWords = 0x130 / 4, kHist = 64, kMaxLines = 2000 };   // (+0x128: the countdown timers; from +0x130 on the name / avatar / bot mark / input record)
+	static UINT32 hist[kHist][kWords];
+	static UINT32 histId[kHist];
+	static bool histOn[kHist];
+	static unsigned histPos = 0;
+	static UINT32 lastCompared = 0;
+	static FILE *f = nullptr;
+	static unsigned lines = 0, badRun = 0, goodTotal = 0;
+	const UINT32 *own = (const UINT32 *) &ram[0x140200];
+	const unsigned last = (histPos + kHist - 1) % kHist;
+	if (own[0xDC / 4] && (!histOn[last] || histId[last] != own[0xDC / 4] + 1))
+	{
+		memcpy(hist[histPos], own, sizeof(hist[0]));
+		histId[histPos] = own[0xDC / 4] + 1;
+		histOn[histPos] = true;
+		histPos = (histPos + 1) % kHist;
+	}
+	if (!c.havePacket || c.mirror)
+		return;
+	for (int e = 3; e >= 0; e--)   // (oldest first)
+	{
+		const UINT32 *rec = &c.packet[(0x100 + e * 0x200) / 4];
+		const UINT32 id = rec[0xDC / 4];
+		if (!id || (INT32) (id - lastCompared) <= 0)
+			continue;
+		int at = -1;
+		for (int i = 0; i < kHist; i++)
+			if (histOn[i] && histId[i] == id)
+				at = i;
+		if (at < 0)
+			continue;
+		lastCompared = id;
+		unsigned nDiff = 0, first[12];
+		for (unsigned w = 0; w < kWords; w++)
+			if (hist[at][w] != rec[w] && w != 0xD8 / 4 && w != 0xDC / 4)   // (the record's own counters)
+			{
+				if (nDiff < 12) first[nDiff] = w;
+				nDiff++;
+			}
+		if (!nDiff)
+		{
+			goodTotal++;
+			badRun = 0;
+			continue;
+		}
+		badRun++;
+		// (a button bit can be a frame apart for a moment: only differences that stay are a game out of step)
+		if (badRun < 8 || lines >= kMaxLines)
+			continue;
+		if (!f)
+		{
+			char name[64];
+			time_t t = time(nullptr);
+			strftime(name, sizeof(name), "desync_%Y%m%d_%H%M%S.txt", localtime(&t));
+			f = fopen(name, "w");
+			if (!f) { lines = kMaxLines; return; }
+			printf("[Netlink] Client: our game and the host's differ - recorded in %s\n", name);
+			fprintf(f, "node %d of %d, area %u, frame %u, %u records compared equal before this\n", c.node, c.numMachines, (unsigned) ram[0x10402D ^ 3], g_ppcTraceFrame, goodTotal);
+			for (int pass = 0; pass < 2; pass++)
+			{
+				const UINT32 *b = pass ? rec : hist[at];
+				fprintf(f, "%s record %08X:\n", pass ? "node's" : "our", id);
+				for (unsigned w = 0; w < kWords; w++)
+					fprintf(f, "%s%08X%s", (w % 8) ? " " : (w ? "\n " : " "), b[w], w + 1 == kWords ? "\n" : "");
+			}
+		}
+		fprintf(f, "f=%u rec=%08X area=%u st%u m%08X run=%u equal=%u diff=%u:", g_ppcTraceFrame, id, (unsigned) ram[0x10402D ^ 3], (unsigned) ram[0x140104 ^ 3], *(const UINT32 *) &ram[0x140128], badRun, goodTotal, nDiff);
+		for (unsigned i = 0; i < nDiff && i < 12; i++)
+			fprintf(f, " %03X:%08X/%08X", first[i] * 4, hist[at][first[i]], rec[first[i]]);
+		fprintf(f, "\n");
+		fflush(f);
+		lines++;
+	}
+}
+
 static void SatelliteCloneApply(UINT8 *ram)
 {
 	SatCloneState &c = g_satClone;
@@ -12873,6 +12957,7 @@ static void SatelliteCloneApply(UINT8 *ram)
 			memcpy(prev, cur, sizeof(cur));
 		}
 	}
+	SatelliteCloneCompare(ram);
 	if (c.switched && ram[0x10065A ^ 3] == n)
 	{
 		c.switched = false;
@@ -13113,7 +13198,10 @@ void CModel3::RunMainBoardFrame(void)
 		UINT32 inGame = *(const UINT32 *) &ram[0x140128];
 		// 11/21 (owner): the satellite clone always holds them (it timed out to a game over; it sends nothing that
 		// counts for the others, so this does not touch the link). Timers that are 0 (not started) stay 0.
-		if (__builtin_popcount(inGame) >= 5 || (g_spikeoutTimerStop && inGame != 0) || g_satClone.on)
+		// 12/12: not a NETLINK player's clone - its node counts them down (4 or fewer players) and times out; held here,
+		// the client showed 99 for ever and went out of step with the host when a timer ran out there.
+		const bool spectatorClone = g_satClone.on && !(NetlinkClientOn() && !NetlinkClientIsWatch());
+		if (__builtin_popcount(inGame) >= 5 || (g_spikeoutTimerStop && inGame != 0) || spectatorClone)
 		{
 			for (unsigned i = 0; i < 8; i++)
 			{
