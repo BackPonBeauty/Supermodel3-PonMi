@@ -265,6 +265,7 @@ namespace
   std::vector<unsigned> s_rep;                  // the replicated inputs: index into CInputs, in CInputs order
   std::vector<bool> s_seatOwned;                // per replicated input: a seat's control (not the operator's)
   std::vector<int> s_seatSrc;                   // the controls a client sends: positions in s_rep (its player 1 side)
+  std::vector<std::string> s_seatSrcId;         // ... and their ids
   std::vector<int> s_seatDst[Netplay::kMaxSeats];   // where they go on the host for each seat: position in s_rep, -1 = nowhere
   std::string s_identity;                       // "ver=..\ngame=..\nexe=..\nrom=..\ninputs=..\n"
   std::string s_idGame, s_idExe, s_idRom;
@@ -288,8 +289,7 @@ namespace
     for (size_t i = 0; i < s_rep.size() && i < rec.size(); i++)
     {
       CInput *in = (*inputs)[s_rep[i]].get();
-      in->prevValue = i < s_last.size() ? s_last[i] : 0;
-      in->value = rec[i];
+      in->SetNetValue(rec[i], i < s_last.size() ? s_last[i] : 0);
     }
     s_last = rec;
   }
@@ -630,9 +630,10 @@ namespace
   int s_rttMs = -1;
   Netplay::NetInfo s_net;
   // control -> frame: a change of our controls that waits for the frame that has it
+  // (only buttons are timed, by the places that changed: a gun's position changes all the time)
   bool s_btnWait = false;
   uint32_t s_btnAt = 0;
-  std::vector<uint16_t> s_btnPad;
+  std::vector<std::pair<int, uint16_t>> s_btnPad;   // position in the pad, the value it got
   std::atomic<int> s_btnAvg{-1};
 
   void ClientEnd(const std::string &why)
@@ -777,6 +778,7 @@ namespace Netplay
     s_rep.clear();
     s_seatOwned.clear();
     s_seatSrc.clear();
+    s_seatSrcId.clear();
     for (auto &d : s_seatDst)
       d.clear();
     for (unsigned i = 0; i < inputs->Count(); i++)
@@ -804,6 +806,7 @@ namespace Netplay
         if (!strcmp(id, pair[0]))
           other = FindRep(inputs, pair[1]);
       s_seatSrc.push_back((int) pos);
+      s_seatSrcId.push_back(id);
       s_seatDst[0].push_back((int) pos);
       s_seatDst[1].push_back(other);
     }
@@ -883,7 +886,7 @@ namespace Netplay
     std::vector<uint16_t> rec(s_rep.size(), 0);
     for (size_t i = 0; i < s_rep.size(); i++)
       if (!s_seatOwned[i])
-        rec[i] = (*inputs)[s_rep[i]]->value;
+        rec[i] = (*inputs)[s_rep[i]]->NetValue();
     for (const auto &p : peers)
     {
       std::lock_guard<std::mutex> lk(p->lock);
@@ -1178,7 +1181,7 @@ namespace Netplay
       return;   // a spectator has no controls
     std::vector<uint16_t> pad(s_seatSrc.size());
     for (size_t k = 0; k < s_seatSrc.size(); k++)
-      pad[k] = (*inputs)[s_rep[s_seatSrc[k]]]->value;
+      pad[k] = (*inputs)[s_rep[s_seatSrc[k]]]->NetValue();
     if (pad == s_padSent && now - s_padSentAt < std::chrono::milliseconds(kPadEveryMs))
       return;
     // control -> frame: this change is timed until the frame that has it (ClientApply), one change at a time
@@ -1187,14 +1190,14 @@ namespace Netplay
     if (!s_btnWait && s_haveState && s_padSent.size() == pad.size())
     {
       const std::vector<int> &dst = s_seatDst[s_seat - 1];
-      bool changed = false;
+      s_btnPad.clear();
       for (size_t k = 0; k < pad.size() && k < dst.size(); k++)
-        changed = changed || (dst[k] >= 0 && pad[k] != s_padSent[k]);
-      if (changed)
+        if (dst[k] >= 0 && pad[k] != s_padSent[k] && pad[k] <= 3 && s_padSent[k] <= 3)   // a button (a trigger has 2 bits)
+          s_btnPad.emplace_back((int) k, pad[k]);
+      if (!s_btnPad.empty())
       {
         s_btnWait = true;
         s_btnAt = NowMs();
-        s_btnPad = pad;
       }
     }
     s_padSent = pad;
@@ -1299,8 +1302,8 @@ namespace Netplay
       // is this the frame that has the change we timed?
       const std::vector<int> &dst = s_seatDst[s_seat - 1];
       bool same = true;
-      for (size_t k = 0; k < s_btnPad.size() && k < dst.size(); k++)
-        same = same && (dst[k] < 0 || e.rec[dst[k]] == s_btnPad[k]);
+      for (const auto &b : s_btnPad)
+        same = same && e.rec[dst[b.first]] == b.second;
       if (same)
       {
         const int ms = (int) std::min<uint32_t>(NowMs() - s_btnAt, 9999);
@@ -1312,6 +1315,19 @@ namespace Netplay
     }
     ApplyRecord(inputs, e.rec);
     s_frame = e.frame;
+  }
+
+  bool ClientLocalValue(const char *id, uint16_t &value)
+  {
+    if (!s_clientOn.load() || s_seat < 1 || s_seat > kMaxSeats || s_padSent.size() != s_seatSrcId.size())
+      return false;
+    for (size_t k = 0; k < s_seatSrcId.size(); k++)
+      if (s_seatSrcId[k] == id)
+      {
+        value = s_padSent[k];
+        return true;
+      }
+    return false;
   }
 
   uint32_t ClientPadSignature()

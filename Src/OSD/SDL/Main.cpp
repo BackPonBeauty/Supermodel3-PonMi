@@ -1863,7 +1863,33 @@ void EndFrameVideo()
 
   // Show crosshairs for light gun games
   if (videoInputs)
-    s_crosshair->Update(currentInputs, videoInputs, xOffset, yOffset, xRes, yRes);
+  {
+    // Netplay: a seat's client draws its own gun from its own controls (the inputs hold the host's record, late by
+    // the network's delay)
+    CCrosshair::LocalGun local;
+    const Netplay::Stats np = Netplay::ClientStats();
+    uint16_t v = 0, w = 0;
+    if (np.on && np.seat >= 1 && np.seat <= 2)
+    {
+      if (Netplay::ClientLocalValue("GunX", v) && Netplay::ClientLocalValue("GunY", w))
+      {
+        local.gun = true;
+        local.gunX = v;
+        local.gunY = w;
+        local.gunOffscreen = Netplay::ClientLocalValue("AutoTrigger", v) && (v & 2);
+      }
+      if (Netplay::ClientLocalValue("AnalogGunX", v) && Netplay::ClientLocalValue("AnalogGunY", w))
+      {
+        local.analog = true;
+        local.analogX = v;
+        local.analogY = w;
+        local.analogTrigger = (Netplay::ClientLocalValue("AnalogTriggerLeft", v) && v) || (Netplay::ClientLocalValue("AnalogTriggerRight", w) && w);
+      }
+      if (local.gun || local.analog)
+        local.player = np.seat - 1;
+    }
+    s_crosshair->Update(currentInputs, videoInputs, xOffset, yOffset, xRes, yRes, local.player >= 0 ? &local : nullptr);
+  }
 
   SpikeoutDrawWalls();    // 11/17 AIWallView (does nothing unless a bot filled the wall list lately)
   SpikeoutDrawMarker();   // 11/15 AITargetMarker (does nothing unless a bot filled g_spkMarker this frame)
@@ -2181,6 +2207,7 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
   Inputs->GetInputSystem()->SetMouseVisibility(!s_runtime_config["FullScreen"].ValueAs<bool>());
   gameHasLightguns = !!(game.inputs & (Game::INPUT_GUN1 | Game::INPUT_GUN2));
   gameHasLightguns |= game.name == "lostwsga";
+  gameHasLightguns |= Netplay::ClientOn() && !!(game.inputs & (Game::INPUT_ANALOG_GUN1 | Game::INPUT_ANALOG_GUN2));   // netplay: our own crosshair
   currentInputs = game.inputs;
   if (gameHasLightguns)
     videoInputs = Inputs;

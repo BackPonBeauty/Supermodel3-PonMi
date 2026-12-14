@@ -29,6 +29,9 @@
  * Latency (the F3 display): a client pings the host once a second and measures the time from a change of its
  * controls to the frame that has it; the host tells everybody both seats' numbers.
  *
+ * Guns: a client's gun position (its mouse / gun on its own window), trigger and off-screen state are controls like
+ * the others. Its crosshair is drawn from ClientLocalValue, so it follows the hand without the network's delay.
+ *
  * The emulated clock (RTC) follows the host's frame number on every machine while netplay is on.
  */
 
@@ -128,6 +131,10 @@ namespace Netplay
   // Before the frame: the record replaces the inputs
   void ClientApply(CInputs *inputs);
   int ClientBacklog();                        // records received and not played yet
+  // A seat's own control as it was last polled here, not delayed by the network (id: the player 1 side control, e.g.
+  // "GunX"; a gun's "AutoTrigger": bit 1 = off screen). false = we are no seat's client or have no such control.
+  // For what must follow the hand at once: the gun's crosshair.
+  bool ClientLocalValue(const char *id, uint16_t &value);
   // A number that changes when our controls change (the room session's idle kick counts changes)
   uint32_t ClientPadSignature();
 

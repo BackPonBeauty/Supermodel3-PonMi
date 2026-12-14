@@ -229,6 +229,10 @@ public:
 	 * Polls (updates) the input, updating its trigger value and offscreen value from the switch inputs
 	 */
 	void Poll();
+
+	// Netplay: bit 0 = the trigger, bit 1 = pointing off screen (the machines read both)
+	UINT16 NetValue() const { return (value ? 1 : 0) | (offscreenValue != m_offVal ? 2 : 0); }
+	void SetNetValue(UINT16 v, UINT16 prev) { value = v & 1; prevValue = prev & 1; offscreenValue = (v & 2) ? m_onVal : m_offVal; }
 };
 
 #endif	// INCLUDED_INPUTTYPES_H

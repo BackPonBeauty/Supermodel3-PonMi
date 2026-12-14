@@ -201,6 +201,13 @@ public:
 	virtual void Poll() = 0;
 
 	/*
+	 * Netplay (Netplay/Netplay.h, Netplay/DetTest.h): everything of this input that the emulated machine reads, in 16
+	 * bits, and putting it back (with the value of the frame before).
+	 */
+	virtual UINT16 NetValue() const { return value; }
+	virtual void SetNetValue(UINT16 v, UINT16 prev) { value = v; prevValue = prev; }
+
+	/*
 	 * Returns true if the value of this input changed during the last poll.
 	 */
 	bool Changed() const;

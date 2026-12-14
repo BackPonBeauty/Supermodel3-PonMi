@@ -30,8 +30,9 @@ namespace HostScreen
 {
   static const char *kSettingsFile = "Config/NetplayHost.ini";
   static const int kSeats = 2;                    // one cabinet: 1P and 2P
-  // The controls a hosted cabinet may have for now (step 2: buttons and levers of two players)
-  static const uint32_t kTwoPlayerInputs = Game::INPUT_FIGHTING | Game::INPUT_SOCCER | Game::INPUT_JOYSTICK2;
+  // The controls a hosted cabinet may have for now (step 2: buttons, levers and guns of two players)
+  static const uint32_t kTwoPlayerInputs = Game::INPUT_FIGHTING | Game::INPUT_SOCCER | Game::INPUT_JOYSTICK2 |
+                                           Game::INPUT_GUN2 | Game::INPUT_ANALOG_GUN2;
 
   struct HostGame
   {

@@ -76,7 +76,18 @@ public:
   CCrosshair(const Util::Config::Node& config);
   ~CCrosshair();
   Result Init();
-  void Update(uint32_t currentInputs, CInputs* Inputs, unsigned int xOffset, unsigned int yOffset, unsigned int xRes, unsigned int yRes);
+  // Netplay: a seat's client draws its own gun from what it polled here (the inputs have the host's record, which is
+  // late by the network's delay). player: 0 / 1.
+  struct LocalGun
+  {
+    int player = -1;
+    bool gun = false, analog = false;     // which of the values below are there
+    unsigned gunX = 0, gunY = 0;
+    bool gunOffscreen = false;
+    unsigned analogX = 0, analogY = 0;
+    bool analogTrigger = false;
+  };
+  void Update(uint32_t currentInputs, CInputs* Inputs, unsigned int xOffset, unsigned int yOffset, unsigned int xRes, unsigned int yRes, const LocalGun *local = nullptr);
 };
 
 #endif

@@ -490,7 +490,7 @@ namespace DetTest
         CInput *in = (*inputs)[i].get();
         if (in->IsUIInput())
           continue;
-        *rec++ = in->value;
+        *rec++ = in->NetValue();   // (a gun's trigger: with its off-screen bit)
         *rec++ = in->prevValue;
       }
     }
@@ -502,8 +502,8 @@ namespace DetTest
         CInput *in = (*inputs)[i].get();
         if (in->IsUIInput())
           continue;
-        in->value = *rec++;
-        in->prevValue = *rec++;
+        const uint16_t v = *rec++;
+        in->SetNetValue(v, *rec++);
       }
     }
   }

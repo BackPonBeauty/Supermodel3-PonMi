@@ -252,7 +252,7 @@ void CCrosshair::DrawCrosshair(New3D::Mat4 matrix, float x, float y, int player,
   m_shader.DisableShader();
 }
 
-void CCrosshair::Update(uint32_t currentInputs, CInputs* Inputs, unsigned int xOffset, unsigned int yOffset, unsigned int xRes, unsigned int yRes)
+void CCrosshair::Update(uint32_t currentInputs, CInputs* Inputs, unsigned int xOffset, unsigned int yOffset, unsigned int xRes, unsigned int yRes, const LocalGun *local)
 {
   bool offscreenTrigger[2]{false};
   float x[2]{ 0.0f }, y[2]{ 0.0f };
@@ -262,6 +262,9 @@ void CCrosshair::Update(uint32_t currentInputs, CInputs* Inputs, unsigned int xO
   crosshairs &= 3;
   if (!crosshairs)
     return;
+  // Netplay: a seat's client - any crosshair setting shows its own gun, both (3) the other player's too
+  if (local && (local->player == 0 || local->player == 1))
+    crosshairs = crosshairs == 3 ? 3 : 1u << local->player;
 
   // Set up the viewport and orthogonal projection
   glUseProgram(0);    // no shaders
@@ -308,6 +311,25 @@ void CCrosshair::Update(uint32_t currentInputs, CInputs* Inputs, unsigned int xO
     y[1] = (float)Inputs->gunY[1]->value;
     GunToViewCoords(&x[1], &y[1]);
     offscreenTrigger[1] = (Inputs->trigger[1]->offscreenValue) > 0;
+  }
+
+  // Netplay: our own gun follows the hand, not the host's record of it
+  if (local && (local->player == 0 || local->player == 1))
+  {
+    const int p = local->player;
+    if (local->analog && (currentInputs & (p ? Game::INPUT_ANALOG_GUN2 : Game::INPUT_ANALOG_GUN1)))
+    {
+      x[p] = (float)local->analogX / 255.0f;
+      y[p] = (255.0f - (float)local->analogY) / 255.0f;
+      offscreenTrigger[p] = local->analogTrigger;
+    }
+    else if (local->gun && (currentInputs & (p ? Game::INPUT_GUN2 : Game::INPUT_GUN1)))
+    {
+      x[p] = (float)local->gunX;
+      y[p] = (float)local->gunY;
+      GunToViewCoords(&x[p], &y[p]);
+      offscreenTrigger[p] = local->gunOffscreen;
+    }
   }
 
   // Draw visible crosshairs
