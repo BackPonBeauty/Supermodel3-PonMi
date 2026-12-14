@@ -2081,7 +2081,8 @@ std::vector<std::string> RunGUI(const std::string &configPath, Util::Config::Nod
             int idx = 0;
             for (auto const &pair : games)
             {
-                if (pair.second.name == "spikeofe")
+                // (netplay step 2: a seat of a one-cabinet game - that game's ROM)
+                if (pair.second.name == (Lobby::Request().requested && Lobby::Request().netplay ? Lobby::Request().game : std::string("spikeofe")))
                 {
                     romGame = idx;
                     break;

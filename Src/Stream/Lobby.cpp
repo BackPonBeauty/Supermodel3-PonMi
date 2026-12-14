@@ -85,6 +85,15 @@ namespace Lobby
     return have;
   }
 
+  // Netplay step 2: the ROM of another game, next to Spikeout's in the ROM folder
+  static bool HaveRomOf(const std::string &game)
+  {
+    if (s_romFile.empty() || game.empty() || game.find_first_of("/\\:.") != std::string::npos)
+      return false;
+    std::error_code ec;
+    return std::filesystem::is_regular_file(std::filesystem::u8path(s_romFile).parent_path() / (game + ".zip"), ec);
+  }
+
   static std::string NoRomText()
   {
     return "NETLINK NEEDS THE ROM: " + (s_romFile.empty() ? std::string("Roms\\spikeofe.zip") : s_romFile) + " WAS NOT FOUND.";
@@ -636,6 +645,21 @@ namespace Lobby
                   s_pickReq = req;
                   s_pickLocked = h.locked;
                   s_pickOpenRequest = true;
+                }
+                // Netplay step 2: a NETLINK slot of another game than Spikeout is a seat of a one-cabinet game
+                req.game = h.gametitle;
+                req.netplay = sl.netlink && !sl.remote && !h.gametitle.empty() && h.gametitle != "spikeofe";
+                if (sl.remote)
+                  ;   // (the box asks)
+                else if (req.netplay && !HaveRomOf(req.game))
+                  s_message = "THIS SEAT PLAYS FROM YOUR OWN ROM: " + req.game + ".zip WAS NOT FOUND IN THE ROM FOLDER.";
+                else if (req.netplay && h.locked)
+                  AskPassword(req, false);
+                else if (req.netplay)
+                {
+                  s_request = req;
+                  s_request.requested = true;
+                  result = Action::Connect;
                 }
                 else if (sl.netlink && !HaveRom())
                   s_message = NoRomText();

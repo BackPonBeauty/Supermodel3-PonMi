@@ -116,6 +116,14 @@ void NetlinkLatencyMarkInput(uint32_t buttons, uint8_t hat);
 void NetlinkLatencyInputPlayed(uint32_t sig);
 bool NetlinkClientOn();
 void NetlinkClientSendInput(const NetlinkInputMsg &m);
+// Netplay step 2 (Netplay/Netplay.h): the room's session alone, for a client whose game data goes elsewhere - the
+// same HELLO / entry ticket / room password / WELCOME, heartbeat and BYE as a NETLINK client's. Join: true = in the
+// room, key = our session key; else why. Input: something that changes when our controls change (the host's idle
+// kick). Ended: the host said BYE (kick, no input) or stopped answering. NetlinkClientStop leaves the room.
+bool NetlinkRoomJoin(const std::string &host, int slot, const std::string &name, const std::string &password, uint32_t &key, std::string &why);
+void NetlinkRoomInput(uint32_t signature);
+bool NetlinkRoomEnded(std::string &why);
+int NetlinkRoomPingMs();
 // 12/11 (owner: "joined from the lobby, no Discord icon on the tag"): our Discord icon (25 bytes, as the link record
 // +0x2DC) - sent to the host once on the link socket ("NAV1"); the host puts it in its link record
 void NetlinkClientSetAvatar(const uint8_t av[25]);

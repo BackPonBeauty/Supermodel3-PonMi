@@ -66,6 +66,9 @@ public:
   bool ClientIsNetlink() const { return m_clientNetlink.load(); }
 
   bool IsConnected() const { return m_connected.load(); }
+  // Netplay step 2: is key the session key of the connected client, and is it at this address? (The game data of a
+  // one-cabinet game goes over a connection of its own, Netplay/Netplay.h, which names the session so.)
+  bool IsSessionOf(const sockaddr_in &from, uint32_t key);
   std::string GetPlayerName();
 
   // Adaptive bitrate (fed by STATUS packets)

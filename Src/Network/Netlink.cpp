@@ -1661,3 +1661,66 @@ void NetlinkClientSendInput(const NetlinkInputMsg &m)
   memcpy(out + 4, &m, sizeof(m));
   SendAll(s_clientSock, out, sizeof(out));
 }
+
+
+// ---- Netplay step 2: the room's session alone (see Netlink.h) ----
+bool NetlinkRoomJoin(const std::string &host, int slot, const std::string &name, const std::string &password, uint32_t &key, std::string &why)
+{
+  WSADATA wsa;
+  WSAStartup(MAKEWORD(2, 2), &wsa);
+  {
+    std::lock_guard<std::mutex> lk(s_clientStateMutex);
+    s_clientFailed = false;
+    s_clientError.clear();
+  }
+  NetlinkClientSetSession(slot, name, password);
+  if (!s_sess.want)
+  {
+    why = "No such slot.";
+    return false;
+  }
+  if (!SessionHandshake(host, why))
+  {
+    if (s_sess.sock != INVALID_SOCKET)
+    {
+      closesocket(s_sess.sock);
+      s_sess.sock = INVALID_SOCKET;
+    }
+    s_sess.want = false;
+    return false;
+  }
+  s_sess.up.store(true);
+  s_sess.run.store(true);
+  s_sess.thread = std::thread(SessionThread);
+  key = s_sess.key;
+  return true;
+}
+
+void NetlinkRoomInput(uint32_t signature)
+{
+  if (!s_sess.want || !s_sess.up.load())
+    return;
+  StreamProto::Input in = {};
+  {
+    std::lock_guard<std::mutex> lk(s_sess.lock);
+    StreamProto::FillHeader(in.h, StreamProto::T_INPUT, s_sess.key);
+    in.seq = ++s_sess.seq;
+  }
+  in.padConnected = 1;
+  in.buttons = signature;
+  SessSend(&in, sizeof(in), s_sess.inputAddr);
+}
+
+bool NetlinkRoomEnded(std::string &why)
+{
+  std::lock_guard<std::mutex> lk(s_clientStateMutex);
+  if (!s_clientFailed)
+    return false;
+  why = s_clientError;
+  return true;
+}
+
+int NetlinkRoomPingMs()
+{
+  return s_rttMs.load();
+}

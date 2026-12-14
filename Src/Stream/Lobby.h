@@ -28,6 +28,10 @@ struct StreamConnectRequest
   std::string serverName; // for the password box title
   bool watch = false;     // 12/05: WATCH - with netlink = true: the game's ROM runs here as a satellite of that host (no slot)
   bool netlink = false;   // 11/23: a NETLINK slot - the GUI launches the game's ROM and Main joins as the slot's clone
+  // Netplay step 2 (Netplay/Netplay.h): a seat of a one-cabinet game - a NETLINK slot of a host whose game is not
+  // Spikeout. The GUI launches that game's ROM and Main joins as the seat's client. game = the host's ROM set name.
+  bool netplay = false;
+  std::string game;
 };
 
 namespace Lobby

@@ -185,7 +185,8 @@ void RemoteSlotManager::UpdateAvailableSlots()
     // INI設定のStreaming有効・無効をリアルタイムに取得
     // (s_runtime_config は Main.cpp で設定されるグローバル設定ノードです)
     extern Util::Config::Node s_runtime_config;
-    bool streamingEnabled = s_runtime_config["Streaming"].ValueAsDefault<bool>(false);
+    bool streamingEnabled = s_runtime_config["Streaming"].ValueAsDefault<bool>(false) ||
+                            s_runtime_config["NetplayHost"].ValueAsDefault<bool>(false);   // netplay step 2: a seat of a one-cabinet game
 
     bool available[9] = {false};   // P6: slots 1..8
     if (streamingEnabled)

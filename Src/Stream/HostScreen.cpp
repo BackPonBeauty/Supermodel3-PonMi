@@ -489,8 +489,7 @@ namespace HostScreen
       snprintf(name, sizeof(name), "%dP", seat);
       PonUI::Label(name, labelW - 8.0f);
       ImGui::SameLine(labelW);
-      // (no room session yet: the game takes players from this PC and the home network only, Netplay/Netplay.h)
-      PonUI::Label(running ? "OPEN (HOME NETWORK ONLY)" : "(OFF)", fieldW, running ? PonUI::cOk : PonUI::cFaint);
+      PonUI::Label(running ? "OPEN TO THE LOBBY" : "(OFF)", fieldW, running ? PonUI::cOk : PonUI::cFaint);
       ImGui::SameLine(labelW + fieldW + 12.0f * scale);
       if (PonUI::SmallButton("KICK", PonUI::Kind::Stop, running))
       {

@@ -198,6 +198,16 @@ static DetTest::Setup s_detTest;
 static bool s_netplayClient = false;
 static bool lastLoadStatePressed = false;
 static SessionServer s_session;   // P4: this server's slot session
+// Netplay step 2 (Netplay/Netplay.h): the host of a one-cabinet game has one room session per seat (seat n = slot n
+// of the lobby: Discord entry ticket, room password, idle kick, kick) and, online, one lobby entry per seat
+static SessionServer s_npSession[Netplay::kMaxSeats];
+#ifdef SUPERMODEL_WIN32
+static RemoteSlotManager s_npSlot[Netplay::kMaxSeats];
+#endif
+static int s_npSeats = 0;                       // seats whose session was started
+// ... and a seat's client that joined from the lobby is in that seat's room (name / password from the lobby)
+static bool s_netplayRoom = false;
+static std::string s_netplayRoomName, s_netplayRoomPassword;
 
 // --- Debug panel / bitrate overlay ---
 static bool      s_debugPanelVisible = false;
@@ -1070,6 +1080,74 @@ static Netplay::StateIO MakeStateIO(IEmulator *Model3, const char *what)
     return true;
   };
   return io;
+}
+
+// Netplay step 2: the rooms of a hosted one-cabinet game - a session per seat and, if the entry-ticket server lets
+// this PC host online, the seats in the lobby (as NETLINK slots of this game) and their ports through UPnP.
+// Without that the host still takes players from this PC and the home network.
+static void NetplayStartRooms(const std::string &gameName, int seats)
+{
+  bool unreadable = false;
+  const std::string pw = RoomPassword::FromIni(s_runtime_config["StreamPassword"].ValueAsDefault<std::string>(""), &unreadable);
+  if (unreadable)
+    printf("[Netplay] StreamPassword cannot be decrypted -> nobody can join. Set it again.\n");
+  const bool online = Ticket::HostAllowed();
+  if (!online)
+    printf("[Netplay] The entry-ticket server did not allow an online host: this PC and the home network only.\n");
+  const std::string serverName = s_runtime_config["ServerName"].ValueAsDefault<std::string>("");
+  for (int seat = 1; seat <= seats && seat <= Netplay::kMaxSeats; seat++)
+  {
+    SessionServer::Callbacks cb;
+    cb.onConnected = [seat](const std::string &name, const std::string &ip) {
+      printf("[Netplay] Seat %d: %s is in the room\n", seat, name.c_str());
+#ifdef SUPERMODEL_WIN32
+      s_npSlot[seat - 1].SetSlotClientCount(seat, 1);
+      s_npSlot[seat - 1].SetSlotPlayer(seat, name);
+      s_npSlot[seat - 1].SetSlotOccupied();
+#endif
+    };
+    cb.onDisconnected = [seat](const char *why) {
+      printf("[Netplay] Seat %d: the player left the room (%s)\n", seat, why ? why : "");
+      Netplay::HostKick(seat);   // the game data stops with the session
+#ifdef SUPERMODEL_WIN32
+      s_npSlot[seat - 1].SetSlotClientCount(seat, 0);
+      s_npSlot[seat - 1].SetSlotPlayer(seat, "");
+      s_npSlot[seat - 1].SetSlotAvailable();
+#endif
+    };
+    SessionServer &ss = s_npSession[seat - 1];
+    ss.SetPassword(pw);
+    ss.SetNetlink(true);   // (the clients say codecs = 0: no video)
+    const int base = StreamProto::SlotBasePort(seat);
+    if (!ss.Start(seat, base + StreamProto::PORT_SESSION, base + StreamProto::PORT_INPUT, 0, 0, "H264", cb))
+    {
+      printf("[Netplay] Seat %d: the room session could not start (UDP ports %d / %d)\n", seat, base + StreamProto::PORT_INPUT, base + StreamProto::PORT_SESSION);
+      continue;
+    }
+    s_npSeats = seat;
+#ifdef SUPERMODEL_WIN32
+    if (online)
+    {
+      UPnPHelper::netlinkTcp = true;   // TCP base + 2 too: seat 1's is the game data port (Netplay::kDefaultPort)
+      s_npSlot[seat - 1].SetNetlink(true);
+      s_npSlot[seat - 1].SetLocked(!pw.empty());
+      s_npSlot[seat - 1].StartStreaming(seat);
+      s_npSlot[seat - 1].StartFirebaseAsync(gameName, serverName);
+    }
+#endif
+  }
+}
+
+static void NetplayStopRooms()
+{
+  for (int i = 0; i < s_npSeats; i++)
+  {
+    s_npSession[i].Stop();
+#ifdef SUPERMODEL_WIN32
+    s_npSlot[i].Shutdown();
+#endif
+  }
+  s_npSeats = 0;
 }
 
 static void SaveNVRAM(IEmulator *Model3)
@@ -2468,8 +2546,22 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
           hs.settings += std::string(Netplay::kSettingKeys[i]) + "=" + v + "\n";
       }
       hs.io = MakeStateIO(Model3, "netplay (memory)");
+      // a client that names a session key must be the one in that seat's room, at that address
+      hs.room = [](int seat, uint32_t ip, uint32_t key, std::string &name) {
+        if (seat < 1 || seat > s_npSeats)
+          return false;
+        sockaddr_in from = {};
+        from.sin_family = AF_INET;
+        from.sin_addr.s_addr = ip;
+        if (!s_npSession[seat - 1].IsSessionOf(from, key))
+          return false;
+        name = s_npSession[seat - 1].GetPlayerName();
+        return true;
+      };
       if (!Netplay::HostStart(hs))
         ErrorLog("Netplay: the host could not start (is TCP port %d in use?).", hs.port);
+      else
+        NetplayStartRooms(game.name, hs.seats);
     }
   }
   else if (Netplay::ClientOn())
@@ -2480,12 +2572,16 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
     // Netplay step 2: the game is over for a seat's client (host gone, kicked)
     {
       std::string why;
-      if (Netplay::ClientEnded(why))
+      if (Netplay::ClientEnded(why) || (s_netplayRoom && NetlinkRoomEnded(why)))
       {
         printf("[Netplay] Client: leaving the game: %s\n", why.c_str());
+        s_netlinkLeave = why;   // (joined from the lobby: shown there)
         quit = true;
         break;
       }
+      // the room's idle kick counts changes of our controls
+      if (s_netplayRoom)
+        NetlinkRoomInput(Netplay::ClientPadSignature());
     }
     // 11/23 netlink phase 3: our room session / the host's link data is over (BYE, kick, idle kick, host gone):
     // leave the game (Main goes back to the lobby with why)
@@ -3232,6 +3328,7 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
   }
   Netplay::ClientStop();
   Netplay::HostStop();
+  NetplayStopRooms();
 
   // Save NVRAM
   if (!s_netplayClient)
@@ -4655,6 +4752,28 @@ int main(int argc, char **argv)
         break;
       StreamConnectRequest req = request;
       request.requested = false;
+      // Netplay step 2: a seat of a one-cabinet game - the GUI returned that game's ROM; run it as the seat's client
+      // (main joins the seat's room and the host's game data once the ROM is loaded)
+      if (req.netplay)
+      {
+        if (cmd_line.rom_files.empty())
+        {
+          Lobby::Open("This seat plays from your own ROM: " + req.game + ".zip was not found.");
+          continue;
+        }
+        cmd_line.config.Set("NetplayConnect", req.host + ":" + std::to_string(Netplay::kDefaultPort));
+        cmd_line.config.Set("NetplaySeat", std::to_string(req.slot));
+        // (started from a folder that is also a host node, the ini may have a host role: not here)
+        for (const char *off : { "NetplayHost", "Streaming", "NetlinkServe", "NetlinkWatchPort", "SatelliteClone", "AIPlayer" })
+          cmd_line.config.Set(off, std::string("0"));
+        cmd_line.config.Set("NetlinkConnect", std::string());
+        cmd_line.config.Set("SatelliteConnect", std::string());
+        s_netplayRoom = true;
+        s_netplayRoomName = req.name;
+        s_netplayRoomPassword = req.password;   // (in memory only)
+        s_netlinkFromLobby = true;              // back to the lobby when the game ends
+        break;
+      }
       // 11/23 netlink: a NETLINK slot - the GUI returned the game's ROM; run it as that slot's clone
       if (req.netlink)
       {
@@ -5133,14 +5252,21 @@ int main(int argc, char **argv)
       const std::string host = colon == std::string::npos ? npJoin : npJoin.substr(0, colon);
       const int port = colon == std::string::npos ? Netplay::kDefaultPort : atoi(npJoin.c_str() + colon + 1);
       const int seat = s_runtime_config["NetplaySeat"].ValueAsDefault<int>(1);
-      const std::string name = s_runtime_config["PlayerName"].ValueAsDefault<std::string>("player");
+      const std::string name = s_netplayRoom ? s_netplayRoomName : s_runtime_config["PlayerName"].ValueAsDefault<std::string>("player");
       std::vector<std::pair<std::string, std::string>> kv;
       std::string why;
       printf("[Netplay] Client: joining %s, seat %d\n", npJoin.c_str(), seat);
-      if (!Netplay::ClientConnect(host, port, seat, name, 15000, kv, why))
+      // From the lobby: into the seat's room first (Discord entry ticket / room password), then the game data with
+      // our session key. Without the lobby (a test): only from the host's own network.
+      uint32_t roomKey = 0;
+      bool joined = !s_netplayRoom || NetlinkRoomJoin(host, seat, name, s_netplayRoomPassword, roomKey, why);
+      s_netplayRoomPassword.clear();
+      joined = joined && Netplay::ClientConnect(host, port, seat, name, roomKey, 15000, kv, why);
+      if (!joined)
       {
         ErrorLog("Netplay: cannot join the host %s: %s", npJoin.c_str(), why.c_str());
-        exitCode = 1;
+        s_netlinkLeave = why;   // (from the lobby: back there, with why)
+        exitCode = s_netplayRoom ? 0 : 1;
         goto Exit;
       }
       for (const auto &p : kv)

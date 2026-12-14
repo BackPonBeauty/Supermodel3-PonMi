@@ -38,6 +38,7 @@ static void CloseSock(Sock s) { close(s); }
 #include <condition_variable>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <memory>
@@ -382,9 +383,7 @@ namespace
     std::vector<char> body;
     int seat = 0;
     std::string name;
-    if (!IsHomeAddress(from))
-      why = "this host takes players from its own network only (no room session yet)";
-    else if (!RecvMsg(s, type, body, s_hostOn, 10000, kMaxClientMsg) || type != M_HELLO)
+    if (!RecvMsg(s, type, body, s_hostOn, 10000, kMaxClientMsg) || type != M_HELLO)
       why = "no hello";
     else
     {
@@ -406,6 +405,22 @@ namespace
         why = "the game's controls differ from the host's";
       else if (seat < 1 || seat > s_host.seats)
         why = "no such seat";
+      else
+      {
+        // The room's session of this seat (entry ticket, password: SessionServer), named by its key. Without a
+        // key: this PC and the home network only.
+        const std::string key = Value(kv, "key");
+        std::string roomName;
+        if (s_host.room && !key.empty() && s_host.room(seat, (uint32_t) from.sin_addr.s_addr, (uint32_t) strtoul(key.c_str(), nullptr, 10), roomName))
+        {
+          if (!roomName.empty())
+            name = roomName;
+        }
+        else if (!key.empty())
+          why = "the seat's room session was not found (join from the lobby again)";
+        else if (!IsHomeAddress(from))
+          why = "join this host from the lobby";
+      }
     }
     std::shared_ptr<Peer> p;
     if (why.empty())
@@ -696,8 +711,8 @@ namespace Netplay
     s_clockOn = true;
     s_hostOn = true;
     s_acceptThread = std::thread(AcceptLoop);
-    Log("Host: %d seats on TCP port %d (this PC and the home network only), a check every %d frames",
-        s_host.seats, s_host.port, s_host.checkEvery);
+    Log("Host: %d seats on TCP port %d (%s), a check every %d frames", s_host.seats, s_host.port,
+        s_host.room ? "players join through the room sessions" : "this PC and the home network only", s_host.checkEvery);
     return true;
   }
 
@@ -858,7 +873,7 @@ namespace Netplay
 
   // ---- client ----
 
-  bool ClientConnect(const std::string &host, int port, int seat, const std::string &name, int timeoutMs,
+  bool ClientConnect(const std::string &host, int port, int seat, const std::string &name, uint32_t roomKey, int timeoutMs,
                      std::vector<std::pair<std::string, std::string>> &settings, std::string &error)
   {
     NetInit();
@@ -886,7 +901,8 @@ namespace Netplay
       return false;
     }
     NoDelay(s);
-    const std::string hello = s_identity + "seat=" + std::to_string(seat) + "\nname=" + name + "\n";
+    const std::string hello = s_identity + "seat=" + std::to_string(seat) + "\nname=" + name + "\n" +
+                              (roomKey ? "key=" + std::to_string(roomKey) + "\n" : std::string());
     std::atomic<bool> run{true};
     uint8_t type = 0;
     std::vector<char> body;
@@ -1070,6 +1086,11 @@ namespace Netplay
     e.rec.resize(s_rep.size(), 0);
     ApplyRecord(inputs, e.rec);
     s_frame = e.frame;
+  }
+
+  uint32_t ClientPadSignature()
+  {
+    return s_padSent.empty() ? 0 : (uint32_t) DetTest::HashBytes(s_padSent.data(), s_padSent.size() * 2);
   }
 
   int ClientBacklog()

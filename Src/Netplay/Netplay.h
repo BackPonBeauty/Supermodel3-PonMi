@@ -18,8 +18,10 @@
  *
  * The host never waits for a client: one that falls too far behind is dropped.
  *
- * This step has no room session yet (lobby, Discord entry ticket, password): the host accepts clients
- * from this PC and the home network only.
+ * Who may join is the room session's business (Stream/SessionServer.h: Discord entry ticket, room password,
+ * one seat per account, idle kick, kick): a client joins the seat's session first and names its session key
+ * in the hello; the host asks HostSetup::room whether that key is the seat's session, from that address.
+ * Without a key the host accepts this PC and the home network only (a test without the lobby).
  *
  * The emulated clock (RTC) follows the host's frame number on every machine while netplay is on.
  */
@@ -66,6 +68,9 @@ namespace Netplay
     int checkEvery = 300;                     // frames between state hash checks (0 = none)
     std::string settings;                     // "key=value\n" lines of kSettingKeys
     StateIO io;
+    // The room: is key the session key of the client in this seat, and is it at this IPv4 address (network byte
+    // order)? name: the session's player name. Not set = no room, this PC and the home network only.
+    std::function<bool(int seat, uint32_t ip, uint32_t key, std::string &name)> room;
   };
   bool HostStart(const HostSetup &setup);
   void HostStop();
@@ -81,7 +86,8 @@ namespace Netplay
 
   // ---- client ----
   // Before the game is loaded: connect and wait for the host's settings. false = refused or no answer (error says why)
-  bool ClientConnect(const std::string &host, int port, int seat, const std::string &name, int timeoutMs,
+  // roomKey: our session key in the seat's room (0 = none: a test from the host's own network)
+  bool ClientConnect(const std::string &host, int port, int seat, const std::string &name, uint32_t roomKey, int timeoutMs,
                      std::vector<std::pair<std::string, std::string>> &settings, std::string &error);
   void ClientStart(const StateIO &io);        // the game is loaded: states may be loaded from now on
   void ClientStop();
@@ -95,6 +101,8 @@ namespace Netplay
   // Before the frame: the record replaces the inputs
   void ClientApply(CInputs *inputs);
   int ClientBacklog();                        // records received and not played yet
+  // A number that changes when our controls change (the room session's idle kick counts changes)
+  uint32_t ClientPadSignature();
 
   struct Stats
   {
