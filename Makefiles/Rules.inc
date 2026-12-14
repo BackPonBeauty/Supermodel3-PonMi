@@ -218,6 +218,7 @@ SRC_FILES = \
 	Src/Inputs/MultiInputSource.cpp \
 	Src/Inputs/ReplayRecorder.cpp \
 	Src/Inputs/ReplayPlayer.cpp \
+	Src/Netplay/DetTest.cpp \
 	Src/OSD/SDL/SDLInputSystem.cpp \
 	Src/Stream/RemoteInputSystem.cpp \
 	Src/OSD/SDL/Crosshair.cpp \

@@ -125,6 +125,7 @@
 #include "Gui.h"
 #include "Inputs/ReplayRecorder.h"
 #include "Inputs/ReplayPlayer.h"
+#include "Netplay/DetTest.h"
 #include <cstdlib>
 #include <chrono>
 #include <ctime>
@@ -189,6 +190,8 @@ int BarrelStrength = 1;
 bool replayRequested = false;
 bool replayStarted = false;
 std::string replayFile;
+// Netplay step 1: the determinism test (-dettest / -dettest-verify, Netplay/DetTest.h)
+static DetTest::Setup s_detTest;
 static bool lastLoadStatePressed = false;
 static SessionServer s_session;   // P4: this server's slot session
 
@@ -948,8 +951,18 @@ extern bool g_skipTileDraw;   // Model3.cpp, 11/27: no 2D line drawing when Head
 extern int g_netStateReq, g_netStateReqSlot;
 extern int g_netStateDo, g_netStateDoSlot;
 
+// Netplay step 1: one emulated frame. The determinism test (Netplay/DetTest.h) records / replaces the inputs
+// before it and hashes the state after it; HOME starts the test.
+static void RunEmuFrame(IEmulator *Model3, CInputs *Inputs)
+{
+  DetTest::BeforeFrame(Inputs);
+  Model3->RunFrame();
+  if (DetTest::On())
+    DetTest::AfterFrame(SDL_GetKeyboardState(nullptr)[SDL_SCANCODE_HOME] != 0);
+}
+
 // 11/24: mem != nullptr = save into / load from memory (file_path is only a name for the log)
-static void SaveState(IEmulator *Model3, std::string file_path = std::string(), std::vector<char> *mem = nullptr)
+static void SaveState(IEmulator *Model3, std::string file_path = std::string(), std::vector<char> *mem = nullptr, bool quiet = false)
 {
   CBlockFile SaveState;
 
@@ -970,11 +983,13 @@ static void SaveState(IEmulator *Model3, std::string file_path = std::string(), 
   // Save state
   Model3->SaveState(&SaveState);
   SaveState.Close();
+  if (quiet)   // (the determinism test saves every few frames)
+    return;
   printf("Saved state to '%s'.\n", file_path.c_str());
   InfoLog("Saved state to '%s'.", file_path.c_str());
 }
 
-static void LoadState(IEmulator *Model3, std::string file_path = std::string(), const std::vector<char> *mem = nullptr)
+static void LoadState(IEmulator *Model3, std::string file_path = std::string(), const std::vector<char> *mem = nullptr, bool quiet = false)
 {
   CBlockFile SaveState;
 
@@ -1006,6 +1021,8 @@ static void LoadState(IEmulator *Model3, std::string file_path = std::string(), 
   // Load
   Model3->LoadState(&SaveState);
   SaveState.Close();
+  if (quiet)
+    return;
   printf("Loaded state from '%s'.\n", file_path.c_str());
   InfoLog("Loaded state from '%s'.", file_path.c_str());
 }
@@ -2372,6 +2389,34 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
   }
 
 #endif
+  // Netplay step 1: the determinism test saves / loads the whole machine in memory, between frames
+  if (s_detTest.mode != DetTest::MODE_OFF)
+  {
+    if (!Model3->SupportsSaveStates())
+      ErrorLog("-dettest: this game has no save states.");
+    else
+    {
+      s_detTest.dir = FileSystemPath::GetPath(FileSystemPath::Saves);
+      s_detTest.game = game.name;
+      s_detTest.save = [Model3](std::vector<char> &mem)
+      {
+        Model3->PauseThreads();
+        SaveState(Model3, "dettest (memory)", &mem, true);
+        Model3->ResumeThreads();
+        return !mem.empty();
+      };
+      s_detTest.load = [Model3](const std::vector<char> &mem)
+      {
+        if (mem.empty())
+          return false;
+        Model3->PauseThreads();
+        LoadState(Model3, "dettest (memory)", &mem, true);
+        Model3->ResumeThreads();
+        return true;
+      };
+      DetTest::Start(s_detTest);
+    }
+  }
   BOOT_TIME("main loop start");
   while (!quit)
   {
@@ -2557,13 +2602,13 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
       else
       {
         // Even frame: Emulate next game frame (PPC instruction execution & audio/video update)
-        Model3->RunFrame();
+        RunEmuFrame(Model3, Inputs);
       }
       frameFlip = !frameFlip;
     }
     else
     {
-      Model3->RunFrame();
+      RunEmuFrame(Model3, Inputs);
     }
 
     // 11/24 test (ini MemStateTest = 1): at frame 600, the memory save = the file save, then load it back from memory
@@ -3690,6 +3735,8 @@ static void Help(void)
   puts("Core Options:");
   puts("  -ppc-frequency=<mhz>    PowerPC frequency (default varies by stepping)");
   puts("  -no-threads             Disable multi-threading entirely");
+  puts("  -dettest[=frames[,every[,start]]]  Determinism test: HOME (or frame <start>) starts it");
+  puts("  -dettest-verify         Replay the files of the last -dettest and compare");
   puts("  -gpu-multi-threaded     Run graphics rendering in separate thread [Default]");
   puts("  -no-gpu-thread          Run graphics rendering in main thread");
   puts("  -load-state=<file>      Load save state after starting");
@@ -4092,6 +4139,30 @@ static ParsedCommandLine ParseCommandLine(int argc, char **argv)
         {
           cmd_line.record = true;
           cmd_line.record_file = filename;
+        }
+      }
+      else if (arg == "-dettest-verify")
+      {
+        s_detTest.mode = DetTest::MODE_VERIFY;
+      }
+      else if (arg == "-dettest" || arg.find("-dettest=") == 0)
+      {
+        // -dettest[=frames[,every[,startFrame]]]  (startFrame 0 / none = when HOME is pressed)
+        s_detTest.mode = DetTest::MODE_TEST;
+        if (arg.size() > strlen("-dettest="))
+        {
+          int n[3] = { s_detTest.frames, s_detTest.every, s_detTest.startFrame };
+          if (sscanf(arg.c_str() + strlen("-dettest="), "%d,%d,%d", &n[0], &n[1], &n[2]) < 1 || n[0] < 1 || n[0] > 216000 || n[1] < 1 || n[2] < 0)
+          {
+            ErrorLog("'-dettest' takes frames[,every[,startFrame]] (frames 1-216000).");
+            cmd_line.error = true;
+          }
+          else
+          {
+            s_detTest.frames = n[0];
+            s_detTest.every = n[1];
+            s_detTest.startFrame = n[2];
+          }
         }
       }
       else if (arg == "-play" || arg.find("-play=") == 0)
