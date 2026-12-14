@@ -127,6 +127,7 @@
 #include "Inputs/ReplayRecorder.h"
 #include "Inputs/ReplayPlayer.h"
 #include "Netplay/DetTest.h"
+#include "Netplay/Netplay.h"
 #include <cstdlib>
 #include <chrono>
 #include <ctime>
@@ -193,6 +194,8 @@ bool replayStarted = false;
 std::string replayFile;
 // Netplay step 1: the determinism test (-dettest / -dettest-verify, Netplay/DetTest.h)
 static DetTest::Setup s_detTest;
+// Netplay step 2 (Netplay/Netplay.h): we joined a host as a seat's client (the NVRAM on the disk stays ours)
+static bool s_netplayClient = false;
 static bool lastLoadStatePressed = false;
 static SessionServer s_session;   // P4: this server's slot session
 
@@ -955,12 +958,29 @@ extern int g_netStateDo, g_netStateDoSlot;
 
 // Netplay step 1: one emulated frame. The determinism test (Netplay/DetTest.h) records / replaces the inputs
 // before it and hashes the state after it; HOME starts the test.
+// Netplay step 2 (Netplay/Netplay.h): a client sends its controls and plays the frame with the host's record of
+// it - when that has not come yet (waits up to 40 ms) the last picture is drawn again; the host puts the seats'
+// controls on the inputs, sends the record, and after the frame the states / hash checks.
 static void RunEmuFrame(IEmulator *Model3, CInputs *Inputs)
 {
+  if (Netplay::ClientOn())
+  {
+    Netplay::ClientSendPad(Inputs);
+    if (!Netplay::ClientReady(40))
+    {
+      Model3->RenderFrame();
+      return;
+    }
+    Netplay::ClientApply(Inputs);
+    Model3->RunFrame();
+    return;
+  }
+  Netplay::HostBeforeFrame(Inputs);
   DetTest::BeforeFrame(Inputs);
   Model3->RunFrame();
   if (DetTest::On())
     DetTest::AfterFrame(SDL_GetKeyboardState(nullptr)[SDL_SCANCODE_HOME] != 0);
+  Netplay::HostAfterFrame();
 }
 
 // 11/24: mem != nullptr = save into / load from memory (file_path is only a name for the log)
@@ -1027,6 +1047,29 @@ static void LoadState(IEmulator *Model3, std::string file_path = std::string(), 
     return;
   printf("Loaded state from '%s'.\n", file_path.c_str());
   InfoLog("Loaded state from '%s'.", file_path.c_str());
+}
+
+// The whole machine saved into / loaded from memory, between frames (the determinism test, netplay)
+static Netplay::StateIO MakeStateIO(IEmulator *Model3, const char *what)
+{
+  Netplay::StateIO io;
+  io.save = [Model3, what](std::vector<char> &mem)
+  {
+    Model3->PauseThreads();
+    SaveState(Model3, what, &mem, true);
+    Model3->ResumeThreads();
+    return !mem.empty();
+  };
+  io.load = [Model3, what](const std::vector<char> &mem)
+  {
+    if (mem.empty())
+      return false;
+    Model3->PauseThreads();
+    LoadState(Model3, what, &mem, true);
+    Model3->ResumeThreads();
+    return true;
+  };
+  return io;
 }
 
 static void SaveNVRAM(IEmulator *Model3)
@@ -2400,28 +2443,50 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
     {
       s_detTest.dir = FileSystemPath::GetPath(FileSystemPath::Saves);
       s_detTest.game = game.name;
-      s_detTest.save = [Model3](std::vector<char> &mem)
-      {
-        Model3->PauseThreads();
-        SaveState(Model3, "dettest (memory)", &mem, true);
-        Model3->ResumeThreads();
-        return !mem.empty();
-      };
-      s_detTest.load = [Model3](const std::vector<char> &mem)
-      {
-        if (mem.empty())
-          return false;
-        Model3->PauseThreads();
-        LoadState(Model3, "dettest (memory)", &mem, true);
-        Model3->ResumeThreads();
-        return true;
-      };
+      const Netplay::StateIO io = MakeStateIO(Model3, "dettest (memory)");
+      s_detTest.save = io.save;
+      s_detTest.load = io.load;
       DetTest::Start(s_detTest);
     }
   }
+  // Netplay step 2: the host of a one-cabinet game (ini / -set NetplayHost = 1; the host screen starts it so), or
+  // a seat's client (NetplayConnect, joined in main before the game was made)
+  if (s_runtime_config["NetplayHost"].ValueAsDefault<bool>(false) && !Netplay::ClientOn())
+  {
+    if (!Model3->SupportsSaveStates())
+      ErrorLog("Netplay: this game has no save states, it cannot be hosted.");
+    else
+    {
+      Netplay::HostSetup hs;
+      hs.port = s_runtime_config["NetplayPort"].ValueAsDefault<int>(Netplay::kDefaultPort);
+      hs.seats = s_runtime_config["NetplaySeats"].ValueAsDefault<int>(Netplay::kMaxSeats);
+      hs.checkEvery = s_runtime_config["NetplayCheckEvery"].ValueAsDefault<int>(300);
+      for (int i = 0; i < Netplay::kSettingKeyCount; i++)
+      {
+        const std::string v = s_runtime_config[Netplay::kSettingKeys[i]].ValueAsDefault<std::string>("");
+        if (!v.empty())
+          hs.settings += std::string(Netplay::kSettingKeys[i]) + "=" + v + "\n";
+      }
+      hs.io = MakeStateIO(Model3, "netplay (memory)");
+      if (!Netplay::HostStart(hs))
+        ErrorLog("Netplay: the host could not start (is TCP port %d in use?).", hs.port);
+    }
+  }
+  else if (Netplay::ClientOn())
+    Netplay::ClientStart(MakeStateIO(Model3, "netplay (memory)"));
   BOOT_TIME("main loop start");
   while (!quit)
   {
+    // Netplay step 2: the game is over for a seat's client (host gone, kicked)
+    {
+      std::string why;
+      if (Netplay::ClientEnded(why))
+      {
+        printf("[Netplay] Client: leaving the game: %s\n", why.c_str());
+        quit = true;
+        break;
+      }
+    }
     // 11/23 netlink phase 3: our room session / the host's link data is over (BYE, kick, idle kick, host gone):
     // leave the game (Main goes back to the lobby with why)
     {
@@ -3107,6 +3172,9 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
       int inHand = NetlinkClientIsWatch() ? SatelliteTapBacklog() : SatelliteTapInputsBacklog();
       throttleNow = inHand <= s_netlinkBuffer && s_netlinkBuffer > 0;
     }
+    // Netplay step 2: the same for a seat's client, counted in the host's records not played yet
+    if (Netplay::ClientOn())
+      throttleNow = Netplay::ClientBacklog() <= s_netlinkBuffer && s_netlinkBuffer > 0;
     if (paused || throttleNow)
     {
       SuperSleepUntil(nextTime);
@@ -3155,8 +3223,19 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
   }
 #endif // SUPERMODEL_DEBUGGER
 
+  // Netplay step 2: leave the host / drop the clients. A client's machine holds the host's NVRAM (it came with
+  // the state): it is not written over our own.
+  {
+    const Netplay::Stats st = Netplay::ClientStats();
+    if (s_netplayClient)
+      printf("[Netplay] Client: %u frames, hash checks %d equal / %d different, %d states loaded again\n", st.frame, st.checksOk, st.checksBad, st.resyncs);
+  }
+  Netplay::ClientStop();
+  Netplay::HostStop();
+
   // Save NVRAM
-  SaveNVRAM(Model3);
+  if (!s_netplayClient)
+    SaveNVRAM(Model3);
 
   // Stop the streaming session before the encoder (superAA) and the audio sender go away
   s_session.Stop();
@@ -5033,6 +5112,44 @@ int main(int argc, char **argv)
     ErrorLog("Unable to initalize inputs.\n");
     exitCode = 1;
     goto Exit;
+  }
+  // Netplay step 2 (Netplay/Netplay.h): who we are and the game's controls, for a host (NetplayHost = 1) and for a
+  // seat's client (NetplayConnect = host[:port], NetplaySeat = 1 / 2). The client joins here, before the game is
+  // made: the host's settings (CPU frequency and so on) go over ours.
+  {
+    const bool npHost = s_runtime_config["NetplayHost"].ValueAsDefault<bool>(false);
+    const std::string npJoin = s_runtime_config["NetplayConnect"].ValueAsDefault<std::string>("");
+    if (npHost || !npJoin.empty())
+    {
+      std::vector<std::pair<const uint8_t *, size_t>> parts;
+      for (const auto &r : rom_set.rom_by_region)
+        parts.emplace_back(r.second.data.get(), r.second.size);
+      Netplay::SetIdentity(game.name, parts);
+      Netplay::SetInputs(Inputs, game.inputs);
+    }
+    if (!npJoin.empty())
+    {
+      const size_t colon = npJoin.rfind(':');
+      const std::string host = colon == std::string::npos ? npJoin : npJoin.substr(0, colon);
+      const int port = colon == std::string::npos ? Netplay::kDefaultPort : atoi(npJoin.c_str() + colon + 1);
+      const int seat = s_runtime_config["NetplaySeat"].ValueAsDefault<int>(1);
+      const std::string name = s_runtime_config["PlayerName"].ValueAsDefault<std::string>("player");
+      std::vector<std::pair<std::string, std::string>> kv;
+      std::string why;
+      printf("[Netplay] Client: joining %s, seat %d\n", npJoin.c_str(), seat);
+      if (!Netplay::ClientConnect(host, port, seat, name, 15000, kv, why))
+      {
+        ErrorLog("Netplay: cannot join the host %s: %s", npJoin.c_str(), why.c_str());
+        exitCode = 1;
+        goto Exit;
+      }
+      for (const auto &p : kv)
+      {
+        s_runtime_config.Set(p.first, p.second);
+        InfoLog("Netplay: host setting %s = %s", p.first.c_str(), p.second.c_str());
+      }
+      s_netplayClient = true;
+    }
   }
   if (!cmd_line.replay_play_file.empty())
   {

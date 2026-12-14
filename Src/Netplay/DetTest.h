@@ -23,6 +23,7 @@
 #ifndef INCLUDED_NETPLAY_DETTEST_H
 #define INCLUDED_NETPLAY_DETTEST_H
 
+#include <cstdint>
 #include <ctime>
 #include <functional>
 #include <string>
@@ -56,8 +57,16 @@ namespace DetTest
   // Right after that frame. triggerKey: the start key is down.
   void AfterFrame(bool triggerKey);
 
+  // Shared with netplay (Netplay.h): a fast 64-bit hash, and the hash of a whole save state (the blocks' data;
+  // the file header is left out). false = st is not a save state.
+  uint64_t HashBytes(const void *p, size_t n);
+  bool HashOfState(const std::vector<char> &st, uint64_t *hash);
+  // This PC's local time as a time_t to read with gmtime (so that another PC shows the same clock)
+  time_t LocalNow();
+
   // The clock of the machine while a test runs: a time that depends only on the frame number, so
-  // that every run sees the same clock. false = no test, use the PC's clock.
+  // that every run sees the same clock
+  // (local time, read it with gmtime). false = no test, use the PC's clock.
   bool Clock(time_t *t);
 }
 

@@ -521,7 +521,7 @@ namespace DetTest
       OpenReport();
       s_idx = 0;
       s_inputs.clear();
-      s_clockBase = (int64_t) time(nullptr);
+      s_clockBase = (int64_t) DetTest::LocalNow();
       s_clockOn = true;
       if (!s_setup.save(s_state0) || !WriteFile(Path(".st"), s_state0.data(), s_state0.size()))
       {
@@ -574,6 +574,34 @@ namespace DetTest
       ReportVerify();
     else
       ReportTest();
+  }
+
+  uint64_t HashBytes(const void *p, size_t n)
+  {
+    return Hash((const uint8_t *) p, n);
+  }
+
+  bool HashOfState(const std::vector<char> &st, uint64_t *hash)
+  {
+    Check c;
+    if (!HashState(st, c))
+      return false;
+    uint64_t h = 0;
+    for (const BlockHash &b : c.blocks)
+      h = (h ^ b.hash ^ Hash((const uint8_t *) b.name.data(), b.name.size())) * 0x9E3779B97F4A7C15ull + b.size;
+    *hash = h;
+    return true;
+  }
+
+  time_t LocalNow()
+  {
+    time_t now = time(nullptr);
+    struct tm lt = *localtime(&now);
+#ifdef _WIN32
+    return _mkgmtime(&lt);
+#else
+    return timegm(&lt);
+#endif
   }
 
   bool Clock(time_t *t)
