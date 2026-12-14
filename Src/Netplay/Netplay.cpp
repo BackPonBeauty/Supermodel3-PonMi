@@ -33,6 +33,7 @@ static void CloseSock(Sock s) { close(s); }
 #include "Inputs/Input.h"
 #include "OSD/Logger.h"
 #include <zlib.h>
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -43,6 +44,7 @@ static void CloseSock(Sock s) { close(s); }
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <thread>
 
 namespace Netplay
@@ -79,7 +81,20 @@ namespace
     M_CHECK = 'C',      // H->C  u32 frame, u64 hash of the state after that frame
     M_PAD = 'I',        // C->H  n * u16: the seat's controls
     M_BYE = 'B',        // H->C  text: over
+    M_PING = 'P',       // C->H  u32 our time (ms), i16 our last round trip, i16 our control -> frame average
+    M_PONG = 'Q',       // H->C  u32 that time, u8 spectators, u8 seats, per seat: i16 round trip, i16 control -> frame, u8 n, name
+    M_NONCE = 'N',      // H->C  u32 nonce: a spectator from the internet shows an entry ticket for it
+    M_TICKET = 'T',     // C->H  the ticket (nothing = none)
   };
+
+  const int kPingEveryMs = 1000;                // client: a ping this often
+  const int kButtonGiveUpMs = 2000;             // client: a change of the controls that no frame showed in this time is forgotten
+
+  uint32_t NowMs()
+  {
+    static const auto t0 = std::chrono::steady_clock::now();
+    return (uint32_t) std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+  }
 
   void Log(const char *fmt, ...)
   {
@@ -296,6 +311,7 @@ namespace
     std::atomic<bool> alive{true};
     std::atomic<bool> wantState{false};         // asked for a state (new, or out of step)
     bool live = false;                          // game thread: has a state, gets the records
+    std::atomic<int> rttMs{-1}, buttonMs{-1};   // as the client's pings say
     std::mutex lock;                            // out, pad, lastPad
     std::condition_variable cv;
     std::deque<std::vector<char>> out;
@@ -311,13 +327,40 @@ namespace
   std::mutex s_peersLock;
   std::vector<std::shared_ptr<Peer>> s_peers;
 
+  // "seat 1" / "spectator"
+  std::string Who(const Peer &p)
+  {
+    return p.seat ? "seat " + std::to_string(p.seat) : std::string("spectator");
+  }
+
+  Netplay::NetInfo HostInfoNow()
+  {
+    Netplay::NetInfo info;
+    std::lock_guard<std::mutex> lk(s_peersLock);
+    for (const auto &p : s_peers)
+    {
+      if (!p->alive.load())
+        continue;
+      if (p->seat < 1 || p->seat > Netplay::kMaxSeats)
+      {
+        info.spectators++;
+        continue;
+      }
+      Netplay::SeatInfo &si = info.seats[p->seat - 1];
+      si.name = p->name;
+      si.rttMs = p->rttMs.load();
+      si.buttonMs = p->buttonMs.load();
+    }
+    return info;
+  }
+
   void Queue(const std::shared_ptr<Peer> &p, std::vector<char> &&m)
   {
     std::lock_guard<std::mutex> lk(p->lock);
     if (p->out.size() >= kMaxQueue)
     {
       if (p->alive.exchange(false))
-        Log("Host: %s (seat %d) is too far behind: dropped", p->name.c_str(), p->seat);
+        Log("Host: %s (%s) is too far behind: dropped", p->name.c_str(), Who(*p).c_str());
       return;
     }
     p->out.push_back(std::move(m));
@@ -355,19 +398,42 @@ namespace
     std::vector<char> body;
     while (p->alive.load() && RecvMsg(p->sock, type, body, p->alive, 0, kMaxClientMsg))   // (silence: HostBeforeFrame)
     {
-      if (type == M_PAD)
       {
         std::lock_guard<std::mutex> lk(p->lock);
-        p->pad.assign(body.size() / 2, 0);
-        if (!p->pad.empty())
-          memcpy(p->pad.data(), body.data(), p->pad.size() * 2);
-        p->lastPad = Clk::now();
+        p->lastPad = Clk::now();   // (anything it sends shows it is there)
+        if (type == M_PAD && p->seat)
+        {
+          p->pad.assign(body.size() / 2, 0);
+          if (!p->pad.empty())
+            memcpy(p->pad.data(), body.data(), p->pad.size() * 2);
+        }
       }
-      else if (type == M_READY)
+      if (type == M_READY)
         p->wantState = true;
+      else if (type == M_PING && body.size() >= 8)
+      {
+        int16_t rtt, button;
+        memcpy(&rtt, body.data() + 4, 2);
+        memcpy(&button, body.data() + 6, 2);
+        p->rttMs = rtt;
+        p->buttonMs = button;
+        // its time back, and how far away everybody is
+        const Netplay::NetInfo info = HostInfoNow();
+        std::vector<char> out(body.begin(), body.begin() + 4);
+        out.push_back((char) info.spectators);
+        out.push_back((char) Netplay::kMaxSeats);
+        for (const Netplay::SeatInfo &si : info.seats)
+        {
+          const int16_t v[2] = { (int16_t) si.rttMs, (int16_t) si.buttonMs };
+          out.insert(out.end(), (const char *) v, (const char *) v + 4);
+          out.push_back((char) si.name.size());
+          out.insert(out.end(), si.name.begin(), si.name.end());
+        }
+        Queue(p, Pack(M_PONG, out.data(), out.size()));
+      }
     }
     if (p->alive.exchange(false))
-      Log("Host: %s (seat %d) left", p->name.c_str(), p->seat);
+      Log("Host: %s (%s) left", p->name.c_str(), Who(*p).c_str());
     std::lock_guard<std::mutex> lk(p->lock);
     p->cv.notify_all();
   }
@@ -403,8 +469,26 @@ namespace
         why = "another ROM than the host's";
       else if (Value(kv, "inputs") != Value(mine, "inputs"))
         why = "the game's controls differ from the host's";
-      else if (seat < 1 || seat > s_host.seats)
+      else if (seat < 0 || seat > s_host.seats)
         why = "no such seat";
+      else if (seat == 0)
+      {
+        // A spectator: from this PC / the home network as it is, from the internet with an entry ticket for our nonce
+        if (!IsHomeAddress(from))
+        {
+          if (!s_host.spectator)
+            why = "this host takes no spectators from the internet";
+          else
+          {
+            std::random_device rd;
+            const uint32_t nonce = ((uint32_t) rd() << 16) ^ (uint32_t) rd() ^ NowMs();
+            if (!SendMsg(s, M_NONCE, &nonce, 4) || !RecvMsg(s, type, body, s_hostOn, 30000, kMaxClientMsg) || type != M_TICKET)
+              why = "no entry ticket came";
+            else
+              why = s_host.spectator(nonce, std::string(body.begin(), body.end()), name);
+          }
+        }
+      }
       else
       {
         // The room's session of this seat (entry ticket, password: SessionServer), named by its key. Without a
@@ -426,9 +510,16 @@ namespace
     if (why.empty())
     {
       std::lock_guard<std::mutex> lk(s_peersLock);
+      int watching = 0;
       for (const auto &q : s_peers)
         if (q->alive.load() && q->seat == seat)
-          why = "that seat is taken";
+        {
+          watching++;
+          if (seat)
+            why = "that seat is taken";
+        }
+      if (!seat && watching >= Netplay::kMaxSpectators)
+        why = "the spectator seats of this host are taken (" + std::to_string(Netplay::kMaxSpectators) + ")";
       if (why.empty())
       {
         p = std::make_shared<Peer>();
@@ -446,7 +537,10 @@ namespace
       CloseSock(s);
       return;
     }
-    Log("Host: %s (%s) takes seat %d", name.c_str(), ip, seat);
+    if (seat)
+      Log("Host: %s (%s) takes seat %d", name.c_str(), ip, seat);
+    else
+      Log("Host: %s (%s) watches", name.c_str(), ip);
     Queue(p, Pack(M_SETTINGS, s_host.settings));
     p->writer = std::thread(PeerWriter, p);
     p->reader = std::thread(PeerReader, p);
@@ -530,6 +624,16 @@ namespace
   std::vector<uint16_t> s_padSent;
   Clk::time_point s_padSentAt, s_resyncAt;
   Netplay::Stats s_stats;
+  std::function<bool(const std::string &, uint32_t, std::string &, std::string &)> s_ticket;
+  Clk::time_point s_pingAt;
+  std::mutex s_netLock;                         // what the reader thread learns from the pongs
+  int s_rttMs = -1;
+  Netplay::NetInfo s_net;
+  // control -> frame: a change of our controls that waits for the frame that has it
+  bool s_btnWait = false;
+  uint32_t s_btnAt = 0;
+  std::vector<uint16_t> s_btnPad;
+  std::atomic<int> s_btnAvg{-1};
 
   void ClientEnd(const std::string &why)
   {
@@ -590,6 +694,35 @@ namespace
       {
         ClientEnd(std::string(body.begin(), body.end()));
         return;
+      }
+      else if (type == M_PONG && n >= 6)
+      {
+        uint32_t then;
+        memcpy(&then, body.data(), 4);
+        Netplay::NetInfo info;
+        info.spectators = (uint8_t) body[4];
+        const int seats = (uint8_t) body[5];
+        size_t at = 6;
+        for (int k = 0; k < seats && at + 5 <= n; k++)
+        {
+          int16_t v[2];
+          memcpy(v, body.data() + at, 4);
+          const size_t len = (uint8_t) body[at + 4];
+          at += 5;
+          if (at + len > n)
+            break;
+          if (k < Netplay::kMaxSeats)
+          {
+            info.seats[k].rttMs = v[0];
+            info.seats[k].buttonMs = v[1];
+            info.seats[k].name.assign(body.data() + at, len);
+          }
+          at += len;
+        }
+        std::lock_guard<std::mutex> lk(s_netLock);
+        s_rttMs = (int) std::min<uint32_t>(NowMs() - then, 9999);
+        s_net = info;
+        continue;
       }
       else
         continue;
@@ -758,9 +891,11 @@ namespace Netplay
       if (now - p->lastPad > std::chrono::milliseconds(p->live ? kPeerSilenceMs : kPeerLoadMs))
       {
         p->alive = false;
-        Log("Host: %s (seat %d) is silent: dropped", p->name.c_str(), p->seat);
+        Log("Host: %s (%s) is silent: dropped", p->name.c_str(), Who(*p).c_str());
         continue;
       }
+      if (p->seat < 1)
+        continue;   // a spectator
       const std::vector<int> &dst = s_seatDst[p->seat - 1];
       for (size_t k = 0; k < dst.size() && k < p->pad.size(); k++)
         if (dst[k] >= 0)
@@ -839,7 +974,7 @@ namespace Netplay
       for (const auto &p : peers)
         if (p->alive.load() && p->wantState.exchange(false))
         {
-          Log("Host: state of frame %u to %s (seat %d): %u bytes, %u packed%s", frame, p->name.c_str(), p->seat,
+          Log("Host: state of frame %u to %s (%s): %u bytes, %u packed%s", frame, p->name.c_str(), Who(*p).c_str(),
               raw, (unsigned) packed, p->live ? " - it was out of step" : "");
           p->live = true;
           Queue(p, Pack(M_STATE, body.data(), body.size()));
@@ -856,11 +991,16 @@ namespace Netplay
     return std::string();
   }
 
+  NetInfo HostInfo()
+  {
+    return HostInfoNow();
+  }
+
   void HostKick(int seat)
   {
     std::lock_guard<std::mutex> lk(s_peersLock);
     for (const auto &p : s_peers)
-      if (p->alive.load() && p->seat == seat)
+      if (seat > 0 && p->alive.load() && p->seat == seat)
       {
         Log("Host: %s (seat %d) removed by the host", p->name.c_str(), seat);
         // (instead of what is queued: the client leaves at once; the writer closes after the bye)
@@ -872,6 +1012,11 @@ namespace Netplay
   }
 
   // ---- client ----
+
+  void ClientSetTicket(std::function<bool(const std::string &host, uint32_t nonce, std::string &ticket, std::string &why)> get)
+  {
+    s_ticket = get;
+  }
 
   bool ClientConnect(const std::string &host, int port, int seat, const std::string &name, uint32_t roomKey, int timeoutMs,
                      std::vector<std::pair<std::string, std::string>> &settings, std::string &error)
@@ -892,6 +1037,8 @@ namespace Netplay
     }
     Sock s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     const bool ok = s != kNoSock && connect(s, res->ai_addr, (int) res->ai_addrlen) == 0;
+    char hostIp[32] = {};
+    inet_ntop(AF_INET, &((const sockaddr_in *) res->ai_addr)->sin_addr, hostIp, sizeof(hostIp));
     freeaddrinfo(res);
     if (!ok)
     {
@@ -911,6 +1058,24 @@ namespace Netplay
       CloseSock(s);
       error = "the host did not answer the hello";
       return false;
+    }
+    // a spectator over the internet: the host wants an entry ticket for its nonce (nothing in it = we have none)
+    if (type == M_NONCE && body.size() == 4)
+    {
+      uint32_t nonce;
+      memcpy(&nonce, body.data(), 4);
+      std::string ticket;
+      if (s_ticket && !s_ticket(hostIp, nonce, ticket, error))
+      {
+        CloseSock(s);
+        return false;
+      }
+      if (!SendMsg(s, M_TICKET, ticket.data(), ticket.size()) || !RecvMsg(s, type, body, run, timeoutMs, kMaxClientMsg * 16))
+      {
+        CloseSock(s);
+        error = "the host did not answer the entry ticket";
+        return false;
+      }
     }
     if (type != M_SETTINGS)
     {
@@ -932,11 +1097,21 @@ namespace Netplay
     s_clientStarted = false;
     s_stats = Stats();
     s_padSent.clear();
-    s_padSentAt = s_resyncAt = Clk::now() - std::chrono::hours(1);
+    s_padSentAt = s_resyncAt = s_pingAt = Clk::now() - std::chrono::hours(1);
+    {
+      std::lock_guard<std::mutex> lk(s_netLock);
+      s_rttMs = -1;
+      s_net = NetInfo();
+    }
+    s_btnWait = false;
+    s_btnAvg = -1;
     s_clientRun = true;
     s_clientOn = true;
     s_clientThread = std::thread(ClientReader);
-    Log("Client: joined %s:%d, seat %d", host.c_str(), port, seat);
+    if (seat)
+      Log("Client: joined %s:%d, seat %d", host.c_str(), port, seat);
+    else
+      Log("Client: joined %s:%d as a spectator", host.c_str(), port);
     return true;
   }
 
@@ -981,12 +1156,47 @@ namespace Netplay
   {
     if (!s_clientOn.load())
       return;
+    const auto now = Clk::now();
+    if (now - s_pingAt >= std::chrono::milliseconds(kPingEveryMs))
+    {
+      s_pingAt = now;
+      char body[8];
+      const uint32_t t = NowMs();
+      int16_t rtt;
+      {
+        std::lock_guard<std::mutex> lk(s_netLock);
+        rtt = (int16_t) s_rttMs;
+      }
+      const int16_t button = (int16_t) s_btnAvg.load();
+      memcpy(body, &t, 4);
+      memcpy(body + 4, &rtt, 2);
+      memcpy(body + 6, &button, 2);
+      if (!SendMsg(s_client, M_PING, body, sizeof(body)))
+        ClientEnd("the connection to the host was lost");
+    }
+    if (s_seat < 1 || s_seat > kMaxSeats)
+      return;   // a spectator has no controls
     std::vector<uint16_t> pad(s_seatSrc.size());
     for (size_t k = 0; k < s_seatSrc.size(); k++)
       pad[k] = (*inputs)[s_rep[s_seatSrc[k]]]->value;
-    const auto now = Clk::now();
     if (pad == s_padSent && now - s_padSentAt < std::chrono::milliseconds(kPadEveryMs))
       return;
+    // control -> frame: this change is timed until the frame that has it (ClientApply), one change at a time
+    if (s_btnWait && NowMs() - s_btnAt > (uint32_t) kButtonGiveUpMs)
+      s_btnWait = false;
+    if (!s_btnWait && s_haveState && s_padSent.size() == pad.size())
+    {
+      const std::vector<int> &dst = s_seatDst[s_seat - 1];
+      bool changed = false;
+      for (size_t k = 0; k < pad.size() && k < dst.size(); k++)
+        changed = changed || (dst[k] >= 0 && pad[k] != s_padSent[k]);
+      if (changed)
+      {
+        s_btnWait = true;
+        s_btnAt = NowMs();
+        s_btnPad = pad;
+      }
+    }
     s_padSent = pad;
     s_padSentAt = now;
     if (!SendMsg(s_client, M_PAD, pad.data(), pad.size() * 2))
@@ -1084,6 +1294,22 @@ namespace Netplay
       s_evFrames--;
     }
     e.rec.resize(s_rep.size(), 0);
+    if (s_btnWait && s_seat >= 1 && s_seat <= kMaxSeats)
+    {
+      // is this the frame that has the change we timed?
+      const std::vector<int> &dst = s_seatDst[s_seat - 1];
+      bool same = true;
+      for (size_t k = 0; k < s_btnPad.size() && k < dst.size(); k++)
+        same = same && (dst[k] < 0 || e.rec[dst[k]] == s_btnPad[k]);
+      if (same)
+      {
+        const int ms = (int) std::min<uint32_t>(NowMs() - s_btnAt, 9999);
+        const int avg = s_btnAvg.load();
+        s_btnWait = false;
+        s_stats.buttonMs = ms;
+        s_btnAvg = avg < 0 ? ms : (avg * 7 + ms + 4) / 8;
+      }
+    }
     ApplyRecord(inputs, e.rec);
     s_frame = e.frame;
   }
@@ -1106,6 +1332,10 @@ namespace Netplay
     st.seat = s_seat;
     st.frame = s_frame.load();
     st.backlog = ClientBacklog();
+    st.buttonAvgMs = s_btnAvg.load();
+    std::lock_guard<std::mutex> lk(s_netLock);
+    st.rttMs = s_rttMs;
+    st.net = s_net;
     return st;
   }
 

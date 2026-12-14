@@ -205,6 +205,10 @@ static SessionServer s_npSession[Netplay::kMaxSeats];
 static RemoteSlotManager s_npSlot[Netplay::kMaxSeats];
 #endif
 static int s_npSeats = 0;                       // seats whose session was started
+// ... and takes spectators from the internet once it knows its public address (an online room without a password)
+static std::mutex s_npPublicLock;
+static std::string s_npPublicIp;
+static std::thread s_npPublicThread;
 // ... and a seat's client that joined from the lobby is in that seat's room (name / password from the lobby)
 static bool s_netplayRoom = false;
 static std::string s_netplayRoomName, s_netplayRoomPassword;
@@ -1118,6 +1122,7 @@ static void NetplayStartRooms(const std::string &gameName, int seats)
     SessionServer &ss = s_npSession[seat - 1];
     ss.SetPassword(pw);
     ss.SetNetlink(true);   // (the clients say codecs = 0: no video)
+    ss.SetWatch(true);     // the lobby's WATCH (not with a password, SessionServer)
     const int base = StreamProto::SlotBasePort(seat);
     if (!ss.Start(seat, base + StreamProto::PORT_SESSION, base + StreamProto::PORT_INPUT, 0, 0, "H264", cb))
     {
@@ -1136,10 +1141,44 @@ static void NetplayStartRooms(const std::string &gameName, int seats)
     }
 #endif
   }
+  // spectators from the internet show an entry ticket that names this address
+  if (online && pw.empty() && Ticket::Configured())
+    s_npPublicThread = std::thread([]() {
+      const std::string ip = FirebaseMatchingCpp::GetExternalIp();
+      std::lock_guard<std::mutex> lk(s_npPublicLock);
+      s_npPublicIp = ip;
+    });
+}
+
+// A spectator from the internet answered the host's nonce with this entry ticket (signature + payload): "" = fine
+static std::string NetplayCheckSpectator(uint32_t nonce, const std::string &ticket, std::string &name)
+{
+  std::string myIp;
+  {
+    std::lock_guard<std::mutex> lk(s_npPublicLock);
+    myIp = s_npPublicIp;
+  }
+  if (myIp.empty())
+    return "this room takes no spectators from the internet";
+  if ((int) ticket.size() <= Ticket::kSigLength)
+    return "please log in to Discord (top of the lobby) to watch over the internet";
+  Ticket::Info info;
+  if (ticket.size() > (size_t) (Ticket::kSigLength + Ticket::kMaxPayload) ||
+      !Ticket::Verify(ticket.substr(Ticket::kSigLength), ticket.substr(0, Ticket::kSigLength), info) || info.nonce != nonce ||
+      info.slot != StreamProto::kWatchTicketSlot || info.host != myIp || (long long) time(nullptr) > info.exp + 300)
+    return "the entry ticket was not accepted, please try again";
+  name = info.name;
+  return std::string();
 }
 
 static void NetplayStopRooms()
 {
+  if (s_npPublicThread.joinable())
+    s_npPublicThread.join();
+  {
+    std::lock_guard<std::mutex> lk(s_npPublicLock);
+    s_npPublicIp.clear();
+  }
   for (int i = 0; i < s_npSeats; i++)
   {
     s_npSession[i].Stop();
@@ -2252,6 +2291,64 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
     NetlinkStats st = NetlinkClientStats();
     const bool hud = s_netlinkHud && st.on;
     const bool tags = s_tagModeLocal < 4 && g_spkNameTags.n > 0;   // 12/05 (owner): name tags on our window (F4)
+    // Netplay step 2: the latency display of a one-cabinet game (F3) - a seat, a spectator, the host
+    const Netplay::Stats np = Netplay::ClientStats();
+    if (s_netlinkHud && (np.on || Netplay::HostOn()))
+    {
+      const bool host = Netplay::HostOn();
+      const Netplay::NetInfo net = host ? Netplay::HostInfo() : np.net;
+      glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo);
+      glViewport(0, 0, w, h);
+      ImGui_ImplOpenGL3_NewFrame();
+      ImGui_ImplSDL2_NewFrame();
+      ImGui::NewFrame();
+      ImGui::SetNextWindowPos(ImVec2(10.0f, 10.0f), ImGuiCond_Always);
+      ImGui::SetNextWindowBgAlpha(0.6f);
+      ImGui::Begin("##netplay_latency", nullptr,
+                   ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_AlwaysAutoResize |
+                   ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoSavedSettings);
+      const ImVec4 head(0.55f, 0.85f, 1.0f, 1.0f), val(1.0f, 1.0f, 1.0f, 1.0f), dim(0.7f, 0.7f, 0.7f, 1.0f);
+      if (host)
+        ImGui::TextColored(head, "NETPLAY  host");
+      else if (np.seat)
+        ImGui::TextColored(head, "NETPLAY  %dP%s", np.seat, s_netplayRoom ? "" : "  (home test)");
+      else
+        ImGui::TextColored(head, "NETPLAY  spectator");
+      // both seats, as the host tells everybody: round trip to the host, control -> the frame that has it
+      for (int k = 0; k < Netplay::kMaxSeats; k++)
+      {
+        const Netplay::SeatInfo &si = net.seats[k];
+        const char *me = !host && np.seat == k + 1 ? "  (you)" : "";
+        if (si.name.empty())
+          ImGui::TextColored(dim, "%dP  -", k + 1);
+        else if (si.rttMs < 0)
+          ImGui::TextColored(val, "%dP  %-16s ping    - ms%s", k + 1, si.name.c_str(), me);
+        else if (si.buttonMs < 0)
+          ImGui::TextColored(val, "%dP  %-16s ping %4d ms%s", k + 1, si.name.c_str(), si.rttMs, me);
+        else
+          ImGui::TextColored(val, "%dP  %-16s ping %4d ms   button -> game %4d ms%s", k + 1, si.name.c_str(), si.rttMs, si.buttonMs, me);
+      }
+      ImGui::TextColored(net.spectators ? val : dim, "Spectators:          %d of %d", net.spectators, Netplay::kMaxSpectators);
+      if (!host)
+      {
+        if (np.rttMs >= 0)
+          ImGui::TextColored(val, "Round trip (ping):   %d ms", np.rttMs);
+        else
+          ImGui::TextColored(dim, "Round trip (ping):   -");
+        ImGui::TextColored(val, "Buffer:              %d frames, setting %d", np.backlog, s_netlinkBuffer);
+        if (np.seat && np.buttonMs >= 0)
+          ImGui::TextColored(val, "Button -> game:      %d ms  (avg %d)", np.buttonMs, np.buttonAvgMs);
+        else if (np.seat)
+          ImGui::TextColored(dim, "Button -> game:      press a button");
+        if (np.seat)
+          ImGui::TextColored(dim, "  on screen about one frame later");
+        ImGui::TextColored(np.checksBad ? ImVec4(1.0f, 0.75f, 0.3f, 1.0f) : val, "Checks:              %d ok, %d differed, %d resyncs", np.checksOk, np.checksBad, np.resyncs);
+      }
+      ImGui::End();
+      ImGui::Render();
+      ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+      return;
+    }
     if (!hud && !tags)
       return;
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo);
@@ -2558,6 +2655,7 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
         name = s_npSession[seat - 1].GetPlayerName();
         return true;
       };
+      hs.spectator = NetplayCheckSpectator;
       if (!Netplay::HostStart(hs))
         ErrorLog("Netplay: the host could not start (is TCP port %d in use?).", hs.port);
       else
@@ -3169,7 +3267,7 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
       // 11/23 netlink client: F3 = the latency display
       static bool f3_prev = false;
       bool f3_now = ks[SDL_SCANCODE_F3] != 0;
-      if (f3_now && !f3_prev && NetlinkClientOn())
+      if (f3_now && !f3_prev && (NetlinkClientOn() || Netplay::ClientOn() || Netplay::HostOn()))
         s_netlinkHud = !s_netlinkHud;
       f3_prev = f3_now;
       // 12/05 (owner): the satellite - cursor left / right = the target, up = lock it, down = let go (Model3.cpp)
@@ -4762,13 +4860,13 @@ int main(int argc, char **argv)
           continue;
         }
         cmd_line.config.Set("NetplayConnect", req.host + ":" + std::to_string(Netplay::kDefaultPort));
-        cmd_line.config.Set("NetplaySeat", std::to_string(req.slot));
+        cmd_line.config.Set("NetplaySeat", std::to_string(req.watch ? 0 : req.slot));   // WATCH: seat 0 = a spectator
         // (started from a folder that is also a host node, the ini may have a host role: not here)
         for (const char *off : { "NetplayHost", "Streaming", "NetlinkServe", "NetlinkWatchPort", "SatelliteClone", "AIPlayer" })
           cmd_line.config.Set(off, std::string("0"));
         cmd_line.config.Set("NetlinkConnect", std::string());
         cmd_line.config.Set("SatelliteConnect", std::string());
-        s_netplayRoom = true;
+        s_netplayRoom = !req.watch;             // (a spectator is in no room: an entry ticket to the game data itself)
         s_netplayRoomName = req.name;
         s_netplayRoomPassword = req.password;   // (in memory only)
         s_netlinkFromLobby = true;              // back to the lobby when the game ends
@@ -5255,7 +5353,25 @@ int main(int argc, char **argv)
       const std::string name = s_netplayRoom ? s_netplayRoomName : s_runtime_config["PlayerName"].ValueAsDefault<std::string>("player");
       std::vector<std::pair<std::string, std::string>> kv;
       std::string why;
-      printf("[Netplay] Client: joining %s, seat %d\n", npJoin.c_str(), seat);
+      printf("[Netplay] Client: joining %s, %s\n", npJoin.c_str(), seat ? ("seat " + std::to_string(seat)).c_str() : "as a spectator");
+      // a spectator over the internet: the host asks for an entry ticket (Discord login) for its nonce
+      if (seat == 0)
+        Netplay::ClientSetTicket([](const std::string &hostIp, uint32_t nonce, std::string &ticket, std::string &why) {
+          std::string token, payload, sig;
+          if (DiscordAuth::GetAccessToken(token) && !token.empty() && token.size() <= 256)
+          {
+            const Ticket::Fetch f = Ticket::Request(token, hostIp, StreamProto::kWatchTicketSlot, nonce, payload, sig);
+            if (f != Ticket::Fetch::Ok)
+            {
+              why = f == Ticket::Fetch::LoginInvalid ? "your Discord login is no longer valid: log in again at the top of the lobby" :
+                    f == Ticket::Fetch::NotMember ? "your Discord account is not a member of the server" :
+                    "the entry-ticket server did not answer, please try again";
+              return false;
+            }
+          }
+          ticket = sig + payload;   // (nothing: not logged in - the host says so)
+          return true;
+        });
       // From the lobby: into the seat's room first (Discord entry ticket / room password), then the game data with
       // our session key. Without the lobby (a test): only from the host's own network.
       uint32_t roomKey = 0;
@@ -5266,7 +5382,7 @@ int main(int argc, char **argv)
       {
         ErrorLog("Netplay: cannot join the host %s: %s", npJoin.c_str(), why.c_str());
         s_netlinkLeave = why;   // (from the lobby: back there, with why)
-        exitCode = s_netplayRoom ? 0 : 1;
+        exitCode = s_netlinkFromLobby ? 0 : 1;
         goto Exit;
       }
       for (const auto &p : kv)

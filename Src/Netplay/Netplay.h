@@ -23,6 +23,12 @@
  * in the hello; the host asks HostSetup::room whether that key is the seat's session, from that address.
  * Without a key the host accepts this PC and the home network only (a test without the lobby).
  *
+ * Spectators (seat 0, up to kMaxSpectators): the same state and records, no controls. From this PC and the home
+ * network freely; from the internet only with an entry ticket for a nonce of the host's (HostSetup::spectator).
+ *
+ * Latency (the F3 display): a client pings the host once a second and measures the time from a change of its
+ * controls to the frame that has it; the host tells everybody both seats' numbers.
+ *
  * The emulated clock (RTC) follows the host's frame number on every machine while netplay is on.
  */
 
@@ -42,6 +48,7 @@ namespace Netplay
 {
   constexpr int kDefaultPort = 55002;         // TCP (the number of slot 1's video port, as a NETLINK slot uses)
   constexpr int kMaxSeats = 2;
+  constexpr int kMaxSpectators = 4;
 
   // Save the whole machine into mem / load it from mem. Called between frames only.
   struct StateIO
@@ -71,6 +78,9 @@ namespace Netplay
     // The room: is key the session key of the client in this seat, and is it at this IPv4 address (network byte
     // order)? name: the session's player name. Not set = no room, this PC and the home network only.
     std::function<bool(int seat, uint32_t ip, uint32_t key, std::string &name)> room;
+    // A spectator from the internet answered our nonce with this entry ticket: "" = accepted (name: who), else why
+    // not. Not set = spectators from this PC and the home network only.
+    std::function<std::string(uint32_t nonce, const std::string &ticket, std::string &name)> spectator;
   };
   bool HostStart(const HostSetup &setup);
   void HostStop();
@@ -84,9 +94,26 @@ namespace Netplay
   std::string HostSeatName(int seat);
   void HostKick(int seat);
 
+  // Who is here and how far away (host: HostInfo, client: Stats::net - as the host last told us)
+  struct SeatInfo
+  {
+    std::string name;                         // "" = nobody
+    int rttMs = -1;                           // round trip to the host
+    int buttonMs = -1;                        // control -> the frame that has it, average
+  };
+  struct NetInfo
+  {
+    SeatInfo seats[kMaxSeats];
+    int spectators = 0;
+  };
+  NetInfo HostInfo();
+
   // ---- client ----
   // Before the game is loaded: connect and wait for the host's settings. false = refused or no answer (error says why)
   // roomKey: our session key in the seat's room (0 = none: a test from the host's own network)
+  // seat 0 = a spectator. ClientSetTicket (before ClientConnect): how a spectator gets the entry ticket the host asks
+  // for over the internet (host: the host's address; false = none, why says it)
+  void ClientSetTicket(std::function<bool(const std::string &host, uint32_t nonce, std::string &ticket, std::string &why)> get);
   bool ClientConnect(const std::string &host, int port, int seat, const std::string &name, uint32_t roomKey, int timeoutMs,
                      std::vector<std::pair<std::string, std::string>> &settings, std::string &error);
   void ClientStart(const StateIO &io);        // the game is loaded: states may be loaded from now on
@@ -112,6 +139,9 @@ namespace Netplay
     int backlog = 0;
     int resyncs = 0;                          // states loaded after the first one
     int checksOk = 0, checksBad = 0;
+    int rttMs = -1;                           // our round trip to the host
+    int buttonMs = -1, buttonAvgMs = -1;      // our control -> the frame that has it: last, average
+    NetInfo net;
   };
   Stats ClientStats();
 

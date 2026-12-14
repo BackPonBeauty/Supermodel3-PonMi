@@ -707,7 +707,11 @@ namespace Lobby
               ImGui::PushID((int) (i * 16 + 9));
               if (PonUI::Button("WATCH", ImVec2(watchW, ImGui::GetFrameHeight()), PonUI::Kind::Primary, !updateRequired) && !updateRequired)
               {
-                if (!HaveRom())
+                // (netplay: a host of a one-cabinet game is watched from that game's ROM, as a spectator of its game data)
+                const bool npGame = !h.gametitle.empty() && h.gametitle != "spikeofe";
+                if (npGame && !HaveRomOf(h.gametitle))
+                  s_message = "WATCHING NEEDS THE ROM: " + h.gametitle + ".zip WAS NOT FOUND IN THE ROM FOLDER.";
+                else if (!npGame && !HaveRom())
                   s_message = "WATCHING NEEDS THE ROM: " + (s_romFile.empty() ? std::string("Roms\\spikeofe.zip") : s_romFile) + " WAS NOT FOUND.";
                 else
                 {
@@ -717,6 +721,8 @@ namespace Lobby
                   req.serverName = shownName;
                   req.netlink = true;
                   req.watch = true;
+                  req.netplay = npGame;
+                  req.game = h.gametitle;
                   s_request = req;
                   s_request.requested = true;
                   result = Action::Connect;
