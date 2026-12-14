@@ -19,6 +19,7 @@
 #include "../Src/Inputs/Inputs.h"
 #include "Main.h"
 #include "Stream/Lobby.h"
+#include "Stream/HostScreen.h"
 #include "Stream/Version.h"
 #include "Font01.h"
 #include "PonUI.h"
@@ -2000,6 +2001,18 @@ std::vector<std::string> RunGUI(const std::string &configPath, Util::Config::Nod
         ImGui_ImplSDL2_NewFrame();
         ImGui::NewFrame();
 
+        // Netplay step 2: the host screen (-host) replaces the settings screen while it is open
+        if (HostScreen::IsOpen())
+        {
+            HostScreen::SetGames(games, s_Dir);
+            if (HostScreen::Draw(1.0f) == HostScreen::Action::Exit)
+            {
+                HostScreen::Close();
+                exitLaunch = false;
+                exit = true;
+            }
+        }
+        else
         // Streaming (P5): the lobby replaces the settings screen while it is open
         if (Lobby::IsOpen())
         {

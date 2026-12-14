@@ -90,6 +90,7 @@
 #include "SDLInputSystem.h"
 #include "Stream/RemoteInputSystem.h"
 #include "Stream/Lobby.h"
+#include "Stream/HostScreen.h"
 #include "Stream/StreamClient.h"
 #include "Stream/Version.h"
 #include "Stream/RoomPassword.h"
@@ -913,6 +914,7 @@ static std::string s_netlinkLeave;              // why we left (empty: the playe
 static std::thread s_watchMapThread;            // 12/05: opens the spectator port (an online room's node with NetlinkWatchPort)
 static int s_watchMapPort = 0;
 static std::string s_netlinkLobbyMessage;       // -netlink-lobby=: open the lobby with this at start-up
+static bool s_hostAtStart = false;              // netplay step 2: -host: open the host screen (Stream/HostScreen.h) at start-up
 static bool s_lobbyAtStart = false;             // 11/24: -lobby: open the lobby at start-up
 static std::vector<std::string> s_netlinkPassArgs;   // our own options to give the new process (-ini=...)
 #ifdef _WIN32
@@ -3735,6 +3737,8 @@ static void Help(void)
   puts("Core Options:");
   puts("  -ppc-frequency=<mhz>    PowerPC frequency (default varies by stepping)");
   puts("  -no-threads             Disable multi-threading entirely");
+  puts("  -host                   Open the netplay host screen");
+  puts("  -set=<key>=<value>      Set any configuration key");
   puts("  -dettest[=frames[,every[,start]]]  Determinism test: HOME (or frame <start>) starts it");
   puts("  -dettest-verify         Replay the files of the last -dettest and compare");
   puts("  -gpu-multi-threaded     Run graphics rendering in separate thread [Default]");
@@ -4141,6 +4145,19 @@ static ParsedCommandLine ParseCommandLine(int argc, char **argv)
           cmd_line.record_file = filename;
         }
       }
+      else if (arg.find("-set=") == 0)
+      {
+        // -set=Key=Value: any config key (the host screen starts the game with its settings this way)
+        const std::string kv = arg.substr(strlen("-set="));
+        const size_t eq = kv.find('=');
+        if (eq == std::string::npos || eq == 0)
+        {
+          ErrorLog("'-set' takes Key=Value.");
+          cmd_line.error = true;
+        }
+        else
+          cmd_line.config.Set(kv.substr(0, eq), kv.substr(eq + 1));
+      }
       else if (arg == "-dettest-verify")
       {
         s_detTest.mode = DetTest::MODE_VERIFY;
@@ -4393,6 +4410,12 @@ int main(int argc, char **argv)
       s_lobbyAtStart = true;
       continue;
     }
+    // Netplay step 2: "-host" = the host screen (the launcher inside Supermodel)
+    if (i > 0 && strcmp(argv[i], "-host") == 0)
+    {
+      s_hostAtStart = true;
+      continue;
+    }
     const char *optJoin = "-netlink-test-join=";
     if (i > 0 && strncmp(argv[i], optJoin, strlen(optJoin)) == 0)
     {
@@ -4488,6 +4511,19 @@ int main(int argc, char **argv)
     // named mutex; servers started by the launcher with a ROM never get here, so they stay multi-instance.
     // Checked after the HideCMD relaunch (the first process exits there). (Distribution build: a player must not take
     // several slots.) (11/24 ini Admin = 1 lifted it; removed 11/26, owner.)
+    // Netplay step 2: the host screen is not a client (it takes no slot): one host screen per PC instead
+    if (s_hostAtStart)
+    {
+      HANDLE hostMutex = CreateMutexA(nullptr, FALSE, "Local\\SupermodelPonMi_HostScreen");
+      if (hostMutex && GetLastError() == ERROR_ALREADY_EXISTS)
+      {
+        MessageBoxA(nullptr, "The Supermodel host screen is already running on this PC.", "Supermodel", MB_OK | MB_ICONINFORMATION);
+        CloseHandle(hostMutex);
+        return 0;
+      }
+      // (the handle stays open while this process runs)
+    }
+    else
 #ifdef PONMI_DEV
     if (!s_ponmiMulti)
 #endif
@@ -4522,7 +4558,9 @@ int main(int argc, char **argv)
       s_clientMutex = clientMutex;
     }
 #endif
-    if (!s_netlinkLobbyMessage.empty())
+    if (s_hostAtStart)
+      HostScreen::Open();                   // netplay step 2: -host
+    else if (!s_netlinkLobbyMessage.empty())
       Lobby::Open(s_netlinkLobbyMessage);   // 11/23 netlink: back from a NETLINK game, with why
     else if (s_lobbyAtStart)
       Lobby::Open();                        // 11/24: -lobby
@@ -4532,6 +4570,7 @@ int main(int argc, char **argv)
     for (;;)
     {
       cmd_line.rom_files = RunGUI(s_configFilePath, fConfig2);
+      HostScreen::Close();   // (the window was closed: stop the hosted game too)
       StreamConnectRequest &request = Lobby::Request();
       if (!request.requested)
         break;

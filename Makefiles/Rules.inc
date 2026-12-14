@@ -133,6 +133,7 @@ SRC_FILES = \
     Src/Network/UdpAudioSender.cpp \
 	Src/Stream/SessionServer.cpp \
 	Src/Stream/Lobby.cpp \
+	Src/Stream/HostScreen.cpp \
 	Src/Stream/StreamClient.cpp \
 	Src/Stream/Secrets.cpp \
 	Src/Stream/DiscordNotifier.cpp \
