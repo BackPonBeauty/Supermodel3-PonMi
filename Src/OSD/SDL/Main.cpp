@@ -338,7 +338,8 @@ void RelaunchHidden(int argc, char **argv)
     for (int i = 1; i < argc; i++)
     {
       std::string a = argv[i];
-      if (a.rfind("-netlink-lobby=", 0) == 0 || a.rfind("-ini=", 0) == 0 || a == "-lobby")   // 11/24: -lobby too
+      // 12/15: the host screens too (with HideCMD on they opened the settings screen instead)
+      if (a.rfind("-netlink-lobby=", 0) == 0 || a.rfind("-ini=", 0) == 0 || a == "-lobby" || a == "-host" || a == "-spikehost")   // 11/24: -lobby too
       {
         for (char &c : a)
           if (c == '"') c = '\'';
@@ -931,6 +932,7 @@ static std::string s_netlinkLeave;              // why we left (empty: the playe
 static std::thread s_watchMapThread;            // 12/05: opens the spectator port (an online room's node with NetlinkWatchPort)
 static int s_watchMapPort = 0;
 static std::string s_netlinkLobbyMessage;       // -netlink-lobby=: open the lobby with this at start-up
+static bool s_spikeHostAtStart = false;         // 12/15: -spikehost: the host screen's Spikeout mode
 static bool s_hostAtStart = false;              // netplay step 2: -host: open the host screen (Stream/HostScreen.h) at start-up
 static bool s_lobbyAtStart = false;             // 11/24: -lobby: open the lobby at start-up
 static std::vector<std::string> s_netlinkPassArgs;   // our own options to give the new process (-ini=...)
@@ -4717,6 +4719,13 @@ int main(int argc, char **argv)
       s_hostAtStart = true;
       continue;
     }
+    // 12/15 (owner): "-spikehost" = the Spikeout FE link host screen (the same screen, its Spikeout mode)
+    if (i > 0 && strcmp(argv[i], "-spikehost") == 0)
+    {
+      s_hostAtStart = true;
+      s_spikeHostAtStart = true;
+      continue;
+    }
     const char *optJoin = "-netlink-test-join=";
     if (i > 0 && strncmp(argv[i], optJoin, strlen(optJoin)) == 0)
     {
@@ -4860,7 +4869,7 @@ int main(int argc, char **argv)
     }
 #endif
     if (s_hostAtStart)
-      HostScreen::Open();                   // netplay step 2: -host
+      HostScreen::Open(s_spikeHostAtStart); // netplay step 2: -host (12/15: -spikehost)
     else if (!s_netlinkLobbyMessage.empty())
       Lobby::Open(s_netlinkLobbyMessage);   // 11/23 netlink: back from a NETLINK game, with why
     else if (s_lobbyAtStart)

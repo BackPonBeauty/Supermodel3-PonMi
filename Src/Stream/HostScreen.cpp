@@ -10,8 +10,10 @@
 #include "DiscordAuth.h"
 #include "Version.h"
 #include "Game.h"
+#include "Remote/FirebaseMatchingCpp.h"
 #include <windows.h>
 #include <shellapi.h>
+#include <tlhelp32.h>
 #include <ws2tcpip.h>
 #include "Pkgs/imgui/imgui.h"
 #include "OSD/SDL/PonUI.h"
@@ -29,7 +31,9 @@
 namespace HostScreen
 {
   static const char *kSettingsFile = "Config/NetplayHost.ini";
+  static const char *kSpikeSettingsFile = "Config/SpikeoutHost.ini";   // 12/15: the Spikeout host's own settings
   static const int kSeats = 2;                    // one cabinet: 1P and 2P
+  static const int kMaxSlots = 8;                 // Spikeout: up to 8 linked cabinets, one process each
   // The controls a hosted cabinet may have for now (step 2: buttons, levers and guns of two players)
   static const uint32_t kTwoPlayerInputs = Game::INPUT_FIGHTING | Game::INPUT_SOCCER | Game::INPUT_JOYSTICK2 |
                                            Game::INPUT_GUN2 | Game::INPUT_ANALOG_GUN2;
@@ -43,13 +47,64 @@ namespace HostScreen
 
   static bool s_open = false;
   static bool s_loaded = false;
+  static bool s_spike = false;                    // 12/15 (owner): the Spikeout FE link host (-spikehost)
 
   // --- settings ---
   static char s_hostName[StreamProto::kMaxNameLength + 1] = "";
+
+  // 12/15 (owner): the host name is letters and digits only (A-Z, a-z, 0-9)
+  static bool NameChar(unsigned int c)
+  {
+    return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+  }
+
+  // Drops every other character (a name from the ini or from Discord)
+  static void KeepNameChars(char *name)
+  {
+    char *out = name;
+    for (const char *p = name; *p; p++)
+      if (NameChar((unsigned char) *p))
+        *out++ = *p;
+    *out = 0;
+  }
+
+  // What can be typed into the field
+  static int NameCharFilter(ImGuiInputTextCallbackData *data)
+  {
+    return NameChar(data->EventChar) ? 0 : 1;
+  }
   static char s_password[StreamProto::kMaxPasswordLength + 1] = "";
   static std::string s_gameName;                  // the chosen game (ROM set name)
   static int  s_netBuffer = 1;                    // frames a client keeps in hand (0 / 1 / 2)
   static bool s_showConsole = false;
+  static bool s_discordPost = true;               // the game posts this host's seats to the Discord status channel (DiscordPost)
+
+  // --- 12/15 (owner): the Spikeout FE link host, as the launcher's (PonNvram 3.0.6) MAIN and ONLINE tabs ---
+  static const char *const kModes[] = { "STREAM", "LOCAL", "BOT", "NETLINK", "REMOTE" };   // REMOTE = the player picks STREAM or NETLINK
+  enum { M_STREAM, M_LOCAL, M_BOT, M_NETLINK, M_REMOTE };
+  static const char *const kBotChars[] = { "ORIGINAL", "SPIKE", "LINDA", "TENSHIN", "WHITE" };
+  static const char *const kBotFills[] = { "NO BOT", "ORIGINAL", "SPIKE", "LINDA", "WHITE", "TENSHIN" };
+  static const char *const kRoutes[] = { "FRONT MALL", "BACK MALL", "FRONT SHIP", "BACK SHIP" };
+  static const char *const kRoutes2[] = { "OTHER SIDE", "TOY SHOP" };
+  static const char *const kRoutes3[] = { "COURTYARD", "DIRECT" };
+  static const char *const kCodecs[] = { "H264", "H265" };
+  static const char *const kEncoders[] = { "AUTO", "NVENC", "FFMPEG" };
+  static const char *const kLinkCounts[] = { "1", "2", "3", "4", "5", "6", "7", "8" };
+  static int  s_links = 3;                         // index: 3 = 4 links
+  static int  s_mode[kMaxSlots + 1] = {};          // kModes
+  static int  s_botChar[kMaxSlots + 1] = {};       // kBotChars (a BOT slot)
+  static int  s_botFill[kMaxSlots + 1] = {};       // kBotFills (a STREAM / NETLINK / REMOTE slot while nobody plays it)
+  static int  s_route = 0, s_route2 = 0, s_route3 = 1;
+  static bool s_botGate = true;                    // BOT OPENS GATE
+  static bool s_botRandom = true;                  // BOT RANDOM CHAR
+  static bool s_headless = false;                  // HEADLESS BOT/NL
+  static bool s_minimize = true;                   // MINIMIZE STREAM
+  static int  s_codec = 0, s_encoder = 0;
+
+  static bool Streamed(int mode)
+  {
+    return mode == M_STREAM || mode == M_NETLINK || mode == M_REMOTE;
+  }
 
   // --- games ---
   static std::vector<HostGame> s_games;
@@ -60,8 +115,12 @@ namespace HostScreen
 
   // --- the running game (child process) ---
   static HANDLE s_job = nullptr;                  // the child dies with us, whatever happens
-  static HANDLE s_process = nullptr;
-  static DWORD  s_pid = 0;
+  // the game: [1] (netplay); Spikeout: [1..N], one per linked cabinet
+  static HANDLE s_proc[kMaxSlots + 1] = {};
+  static DWORD  s_procPid[kMaxSlots + 1] = {};
+  static bool   s_started = false;                // something was started and has not all ended yet
+  static int    s_runLinks = 0;                   // Spikeout: the links started
+  static int    s_runMode[kMaxSlots + 1] = {};    // Spikeout: each slot's mode when started
   static uint64_t s_stopDeadline = 0;             // != 0: asked to close; ended by force at this time
   static std::string s_status;
   static ImU32 s_statusCol = PonUI::cDim;
@@ -83,7 +142,7 @@ namespace HostScreen
     if (s_loaded)
       return;
     s_loaded = true;
-    std::ifstream ifs(kSettingsFile);
+    std::ifstream ifs(s_spike ? kSpikeSettingsFile : kSettingsFile);
     std::string line;
     while (std::getline(ifs, line))
     {
@@ -95,24 +154,67 @@ namespace HostScreen
       std::string key = line.substr(0, eq), val = line.substr(eq + 1);
       while (!key.empty() && key.back() == ' ') key.pop_back();
       while (!val.empty() && val.front() == ' ') val.erase(0, 1);
-      if (key == "HostName")          snprintf(s_hostName, sizeof(s_hostName), "%s", val.c_str());
+      if (key == "HostName")        { snprintf(s_hostName, sizeof(s_hostName), "%s", val.c_str()); KeepNameChars(s_hostName); }
       else if (key == "Game")         s_gameName = val;
       else if (key == "NetBuffer")    s_netBuffer = std::clamp(atoi(val.c_str()), 0, 2);
       else if (key == "ShowConsole")  s_showConsole = atoi(val.c_str()) != 0;
+      else if (key == "DiscordPost")  s_discordPost = atoi(val.c_str()) != 0;
+      else if (key == "Links")        s_links = std::clamp(atoi(val.c_str()), 1, kMaxSlots) - 1;
+      else if (key == "AIRoute")      s_route = std::clamp(atoi(val.c_str()), 0, 3);
+      else if (key == "AIRoute2")     s_route2 = std::clamp(atoi(val.c_str()), 0, 1);
+      else if (key == "AIRoute3")     s_route3 = std::clamp(atoi(val.c_str()), 0, 1);
+      else if (key == "BotCanOpenGate")    s_botGate = atoi(val.c_str()) != 0;
+      else if (key == "BotRandomContinue") s_botRandom = atoi(val.c_str()) != 0;
+      else if (key == "BotHeadless")       s_headless = atoi(val.c_str()) != 0;
+      else if (key == "StreamMinimized")   s_minimize = atoi(val.c_str()) != 0;
+      else if (key == "Codec")        s_codec = val == "H265" ? 1 : 0;
+      else if (key == "VideoEncoder") s_encoder = val == "NVENC" ? 1 : val == "FFMPEG" ? 2 : 0;
+      else
+      {
+        auto pick = [&](const char *name, int *arr, const char *const *items, int count) {
+          const size_t n = strlen(name);
+          if (key.compare(0, n, name) != 0 || key.size() != n + 1 || key[n] < '1' || key[n] > '8')
+            return false;
+          for (int k = 0; k < count; k++)
+            if (val == items[k])
+              arr[key[n] - '0'] = k;
+          return true;
+        };
+        if (!pick("Mode", s_mode, kModes, 5) && !pick("BotChar", s_botChar, kBotChars, 5))
+          pick("BotFill", s_botFill, kBotFills, 6);
+      }
     }
   }
 
   // (the room password is not saved: it stays in memory, as in the lobby)
   static void Save()
   {
-    std::ofstream ofs(kSettingsFile, std::ios::trunc);
+    std::ofstream ofs(s_spike ? kSpikeSettingsFile : kSettingsFile, std::ios::trunc);
     if (!ofs.is_open())
       return;
+    if (s_spike)
+    {
+      ofs << "; Spikeout FE link host settings (supermodel.exe -spikehost)\n";
+      ofs << "HostName = " << s_hostName << "\n";
+      ofs << "Links = " << s_links + 1 << "\n";
+      for (int i = 1; i <= kMaxSlots; i++)
+        ofs << "Mode" << i << " = " << kModes[s_mode[i]] << "\nBotChar" << i << " = " << kBotChars[s_botChar[i]]
+            << "\nBotFill" << i << " = " << kBotFills[s_botFill[i]] << "\n";
+      ofs << "AIRoute = " << s_route << "\nAIRoute2 = " << s_route2 << "\nAIRoute3 = " << s_route3 << "\n";
+      ofs << "BotCanOpenGate = " << (s_botGate ? 1 : 0) << "\nBotRandomContinue = " << (s_botRandom ? 1 : 0) << "\n";
+      ofs << "BotHeadless = " << (s_headless ? 1 : 0) << "\nStreamMinimized = " << (s_minimize ? 1 : 0) << "\n";
+      ofs << "Codec = " << kCodecs[s_codec] << "\nVideoEncoder = " << kEncoders[s_encoder] << "\n";
+      ofs << "NetBuffer = " << s_netBuffer << "\n";
+      ofs << "ShowConsole = " << (s_showConsole ? 1 : 0) << "\n";
+      ofs << "DiscordPost = " << (s_discordPost ? 1 : 0) << "\n";
+      return;
+    }
     ofs << "; Netplay host screen settings (supermodel.exe -host)\n";
     ofs << "HostName = " << s_hostName << "\n";
     ofs << "Game = " << s_gameName << "\n";
     ofs << "NetBuffer = " << s_netBuffer << "\n";
     ofs << "ShowConsole = " << (s_showConsole ? 1 : 0) << "\n";
+    ofs << "DiscordPost = " << (s_discordPost ? 1 : 0) << "\n";
   }
 
   void SetGames(const std::map<std::string, Game> &games, const std::string &romDir)
@@ -150,24 +252,87 @@ namespace HostScreen
 
   // ---- the child process ----
 
+  // true while any started process runs (Spikeout: any cabinet; one closed by hand is only reported)
   static bool Running()
   {
-    if (!s_process)
+    if (!s_started)
       return false;
-    if (WaitForSingleObject(s_process, 0) == WAIT_TIMEOUT)
-      return true;
-    DWORD code = 0;
-    GetExitCodeProcess(s_process, &code);
-    CloseHandle(s_process);
-    s_process = nullptr;
-    s_pid = 0;
     const bool asked = s_stopDeadline != 0;
+    bool any = false;
+    for (int i = 1; i <= kMaxSlots; i++)
+    {
+      if (!s_proc[i])
+        continue;
+      if (WaitForSingleObject(s_proc[i], 0) == WAIT_TIMEOUT)
+      {
+        any = true;
+        continue;
+      }
+      DWORD code = 0;
+      GetExitCodeProcess(s_proc[i], &code);
+      CloseHandle(s_proc[i]);
+      s_proc[i] = nullptr;
+      s_procPid[i] = 0;
+      if (!asked)
+      {
+        if (s_spike)
+          SetStatus("SLOT " + std::to_string(i) + " closed by itself (exit code " + std::to_string((long long) code) + ").", PonUI::cWarn);
+        else
+          SetStatus("The game closed by itself (exit code " + std::to_string((long long) code) + ").", PonUI::cWarn);
+      }
+    }
+    if (any)
+      return true;
+    s_started = false;
     s_stopDeadline = 0;
     if (asked)
       SetStatus("Stopped.");
-    else
-      SetStatus("The game closed by itself (exit code " + std::to_string((long long) code) + ").", PonUI::cWarn);
     return false;
+  }
+
+  static void TerminateAll()
+  {
+    for (int i = 1; i <= kMaxSlots; i++)
+      if (s_proc[i])
+        TerminateProcess(s_proc[i], 1);
+  }
+
+  static void EnsureJob()
+  {
+    if (s_job)
+      return;
+    s_job = CreateJobObjectA(nullptr, nullptr);
+    if (s_job)
+    {
+      JOBOBJECT_EXTENDED_LIMIT_INFORMATION info = {};
+      info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+      SetInformationJobObject(s_job, JobObjectExtendedLimitInformation, &info, sizeof(info));
+    }
+  }
+
+  // Starts one process into s_proc[slot]: true, or why it did not start
+  static bool StartProcess(int slot, const std::string &cmd, const char *dir, std::string &why)
+  {
+    EnsureJob();
+    STARTUPINFOA si = {};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi = {};
+    std::vector<char> line(cmd.begin(), cmd.end());
+    line.push_back('\0');
+    const DWORD flags = CREATE_SUSPENDED | (s_showConsole ? CREATE_NEW_CONSOLE : CREATE_NO_WINDOW);
+    if (!CreateProcessA(nullptr, line.data(), nullptr, nullptr, FALSE, flags, nullptr, dir, &si, &pi))
+    {
+      why = "error " + std::to_string((long long) GetLastError());
+      return false;
+    }
+    if (s_job)
+      AssignProcessToJobObject(s_job, pi.hProcess);
+    ResumeThread(pi.hThread);
+    CloseHandle(pi.hThread);
+    s_proc[slot] = pi.hProcess;
+    s_procPid[slot] = pi.dwProcessId;
+    s_started = true;
+    return true;
   }
 
   // What may go inside a quoted command line argument
@@ -196,38 +361,17 @@ namespace HostScreen
     cmd += " -set=NetplayHost=1";
     cmd += " -set=NetplaySeats=" + std::to_string(kSeats);
     cmd += " -set=NetlinkBuffer=" + std::to_string(s_netBuffer);
+    cmd += std::string(" -set=DiscordPost=") + (s_discordPost ? "1" : "0");   // on: posted (the game's own -1 = by slot is not used here)
     cmd += " \"-set=ServerName=" + Clean(s_hostName) + "\"";
     if (s_password[0])
       cmd += " \"-set=StreamPassword=" + Clean(s_password) + "\"";
 
-    if (!s_job)
+    std::string why;
+    if (!StartProcess(1, cmd, nullptr, why))
     {
-      s_job = CreateJobObjectA(nullptr, nullptr);
-      if (s_job)
-      {
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION info = {};
-        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        SetInformationJobObject(s_job, JobObjectExtendedLimitInformation, &info, sizeof(info));
-      }
-    }
-
-    STARTUPINFOA si = {};
-    si.cb = sizeof(si);
-    PROCESS_INFORMATION pi = {};
-    std::vector<char> line(cmd.begin(), cmd.end());
-    line.push_back('\0');
-    const DWORD flags = CREATE_SUSPENDED | (s_showConsole ? CREATE_NEW_CONSOLE : CREATE_NO_WINDOW);
-    if (!CreateProcessA(nullptr, line.data(), nullptr, nullptr, FALSE, flags, nullptr, nullptr, &si, &pi))
-    {
-      SetStatus("Could not start the game (error " + std::to_string((long long) GetLastError()) + ").", PonUI::cError);
+      SetStatus("Could not start the game (" + why + ").", PonUI::cError);
       return;
     }
-    if (s_job)
-      AssignProcessToJobObject(s_job, pi.hProcess);
-    ResumeThread(pi.hThread);
-    CloseHandle(pi.hThread);
-    s_process = pi.hProcess;
-    s_pid = pi.dwProcessId;
     s_stopDeadline = 0;
     s_gameName = g.name;
     Save();
@@ -248,30 +392,390 @@ namespace HostScreen
   {
     if (!Running() || s_stopDeadline)
       return;
-    EnumWindows(CloseWindowsOfPid, (LPARAM) s_pid);
-    s_stopDeadline = GetTickCount64() + 5000;
+    for (int i = 1; i <= kMaxSlots; i++)
+      if (s_proc[i])
+        EnumWindows(CloseWindowsOfPid, (LPARAM) s_procPid[i]);
+    s_stopDeadline = GetTickCount64() + (s_spike ? 8000 : 5000);   // (the launcher gives the cabinets 8 s)
     SetStatus("Stopping...");
   }
 
   static void StopGameNow()
   {
-    if (!s_process)
+    if (!s_started)
       return;
-    if (WaitForSingleObject(s_process, 0) == WAIT_TIMEOUT)
+    for (int i = 1; i <= kMaxSlots; i++)
+      if (s_proc[i])
+        EnumWindows(CloseWindowsOfPid, (LPARAM) s_procPid[i]);
+    const uint64_t deadline = GetTickCount64() + 5000;
+    for (int i = 1; i <= kMaxSlots; i++)
     {
-      EnumWindows(CloseWindowsOfPid, (LPARAM) s_pid);
-      if (WaitForSingleObject(s_process, 5000) == WAIT_TIMEOUT)
-        TerminateProcess(s_process, 1);
+      if (!s_proc[i])
+        continue;
+      const uint64_t now = GetTickCount64();
+      if (WaitForSingleObject(s_proc[i], now < deadline ? (DWORD) (deadline - now) : 0) == WAIT_TIMEOUT)
+        TerminateProcess(s_proc[i], 1);
+      CloseHandle(s_proc[i]);
+      s_proc[i] = nullptr;
+      s_procPid[i] = 0;
     }
-    CloseHandle(s_process);
-    s_process = nullptr;
-    s_pid = 0;
+    s_started = false;
     s_stopDeadline = 0;
   }
 
+  // ---- 12/15 (owner): the Spikeout FE link host - the launcher's LUNCH (PonNvram 3.0.6 NodeLauncher.Start) ----
+
+  static const char *kSpikeGame = "spikeofe";
+  static const int kSatelliteWatchPort = 55034;
+
+  // The PonMi folder: the one above this program's folder (bin64\PonMi\00\supermodel.exe -> bin64\PonMi)
+  static std::filesystem::path PonMiRoot()
+  {
+    char exe[MAX_PATH] = {};
+    GetModuleFileNameA(nullptr, exe, MAX_PATH);
+    return std::filesystem::path(exe).parent_path().parent_path();
+  }
+
+  static std::filesystem::path NodeDir(int slot)
+  {
+    char d[4];
+    snprintf(d, sizeof(d), "%02d", slot);
+    return PonMiRoot() / d;
+  }
+
+  // the slots (1..8) whose supermodel.exe runs now, as a bit mask (bit i = slot i)
+  static int RunningNodes()
+  {
+    std::string exes[kMaxSlots + 1];
+    for (int i = 1; i <= kMaxSlots; i++)
+    {
+      std::error_code ec;
+      exes[i] = std::filesystem::weakly_canonical(NodeDir(i) / "supermodel.exe", ec).string();
+    }
+    int mask = 0;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE)
+      return 0;
+    PROCESSENTRY32 pe = {};
+    pe.dwSize = sizeof(pe);
+    for (BOOL ok = Process32First(snap, &pe); ok; ok = Process32Next(snap, &pe))
+    {
+      if (_stricmp(pe.szExeFile, "supermodel.exe") != 0)
+        continue;
+      HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID);
+      if (!p)
+        continue;
+      char path[MAX_PATH] = {};
+      DWORD len = MAX_PATH;
+      if (QueryFullProcessImageNameA(p, 0, path, &len))
+        for (int i = 1; i <= kMaxSlots; i++)
+          if (_stricmp(path, exes[i].c_str()) == 0)
+            mask |= 1 << i;
+      CloseHandle(p);
+    }
+    CloseHandle(snap);
+    return mask;
+  }
+
+  // ---- the COMM ID in a slot's NVRAM (the launcher's NvramFile): LINKS 1 -> SINGLE, 2+ -> 01 MASTER, the rest SLAVE ----
+  // spikeofe.nv: Supermodel blocks; "93C46" holds the 128-byte settings (16-bit words, byte-swapped): "M3SEGA",
+  // CRC-16 (0x1021, init 0) at +6 over +0x0C..+0x45, comm id at +0x1E, copy B at +0x46; a spare copy in "Backup RAM"
+  // at +0x1E020 (one 16-bit word per 32-bit slot, bytes 2-3).
+  static long FindBlockData(const std::vector<uint8_t> &f, const char *name)
+  {
+    size_t pos = 0;
+    while (pos + 12 <= f.size())
+    {
+      int32_t size, nlen, clen;
+      memcpy(&size, &f[pos], 4);
+      memcpy(&nlen, &f[pos + 4], 4);
+      memcpy(&clen, &f[pos + 8], 4);
+      if (size < 12 || nlen < 1 || clen < 0 || nlen > 1025 || clen > 1025 || pos + 12 + nlen > f.size())
+        return -1;
+      if (std::string((const char *) &f[pos + 12], nlen - 1) == name)
+        return (long) (pos + 12 + nlen + clen);
+      pos += size;
+    }
+    return -1;
+  }
+
+  static int NvCrc16(const uint8_t *data, int len)
+  {
+    int c = 0;
+    for (int i = 0; i < len; i++)
+    {
+      c ^= data[i] << 8;
+      for (int bit = 0; bit < 8; bit++)
+        c = (c & 0x8000) ? ((c << 1) ^ 0x1021) & 0xFFFF : (c << 1) & 0xFFFF;
+    }
+    return c;
+  }
+
+  // "" = already right (or no NVRAM yet: a new cabinet sets itself up), else "01 MASTER" or the problem
+  static std::string SetCommId(int slot, int want)
+  {
+    static const char *const names[] = { "SINGLE", "MASTER", "SLAVE" };
+    char tag[4];
+    snprintf(tag, sizeof(tag), "%02d", slot);
+    const std::filesystem::path file = NodeDir(slot) / "NVRAM" / (std::string(kSpikeGame) + ".nv");
+    std::error_code ec;
+    if (!std::filesystem::exists(file, ec))
+      return "";
+    std::vector<uint8_t> f;
+    {
+      std::ifstream in(file, std::ios::binary);
+      f.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    const long at = FindBlockData(f, "93C46");
+    if (f.empty() || at < 0 || at + 128 > (long) f.size())
+      return std::string(tag) + " NO EEPROM";
+    uint8_t b[128];
+    for (int k = 0; k < 128; k++)
+      b[k] = f[at + (k ^ 1)];
+    if (memcmp(b, "M3SEGA", 6) != 0)
+      return std::string(tag) + " NOT SET UP";
+    if (NvCrc16(b + 0x0C, 0x3A) != ((b[6] << 8) | b[7]))
+      return std::string(tag) + " BAD CRC";
+    if (b[0x1E] == want)
+      return "";
+    b[0x1E] = (uint8_t) want;
+    memcpy(b + 0x46, b + 0x0C, 0x3A);
+    const int crc = NvCrc16(b + 0x0C, 0x3A);
+    b[6] = (uint8_t) (crc >> 8);
+    b[7] = (uint8_t) crc;
+    for (int k = 0; k < 128; k++)
+      f[at + (k ^ 1)] = b[k];
+    const long bk = FindBlockData(f, "Backup RAM");
+    const long spare = bk + 0x1E020;
+    if (bk >= 0 && spare + 256 <= (long) f.size() && f[spare + 2] == 'M' && f[spare + 3] == '3')
+      for (int k = 0; k < 128; k++)
+        f[spare + (k / 2) * 4 + 2 + (k & 1)] = b[k];
+    // the old file is kept (.bak_<time>), as the launcher does
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    char stamp[32];
+    snprintf(stamp, sizeof(stamp), ".bak_%04d%02d%02d_%02d%02d%02d", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+    std::filesystem::copy_file(file, file.string() + stamp, std::filesystem::copy_options::skip_existing, ec);
+    const std::string tmp = file.string() + ".tmp";
+    {
+      std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+      out.write((const char *) f.data(), (std::streamsize) f.size());
+      if (!out)
+        return std::string(tag) + " NOT CHANGED (cannot write)";
+    }
+    if (!MoveFileExA(tmp.c_str(), file.string().c_str(), MOVEFILE_REPLACE_EXISTING))
+      return std::string(tag) + " NOT CHANGED (cannot replace)";
+    return std::string(tag) + " " + names[want];
+  }
+
+  static std::string SetCommIds(int n)
+  {
+    std::string changed;
+    for (int i = 1; i <= n; i++)
+    {
+      const std::string r = SetCommId(i, n == 1 ? 0 : (i == 1 ? 1 : 2));
+      if (!r.empty())
+        changed += (changed.empty() ? "" : ", ") + r;
+    }
+    return changed.empty() ? "" : "NVRAM COMM ID: " + changed;
+  }
+
+  // Each cabinet's settings on its command line (-set=Key=Value, as the launcher's WriteNodeSettings writes them
+  // into the node's ini; the ini files are not touched). The game options of the launcher's DEVELOP tab are not
+  // set here: each node keeps its own.
+  static std::string NodeSets(int i, int n, int firstStream)
+  {
+    const int m = s_mode[i];
+    std::string s;
+    auto set = [&](const char *key, const std::string &val) { s += std::string(" \"-set=") + key + "=" + val + "\""; };
+    set("Network", n == 1 ? "0" : "1");
+    set("PortIn", std::to_string(1970 + i - 1));
+    set("PortOut", i < n ? std::to_string(1970 + i) : "1970");
+    set("NetlinkWatchPort", i == 1 && n > 1 ? std::to_string(kSatelliteWatchPort) : "0");
+    set("NetlinkWatchOnline", n > 1 && firstStream > 0 ? "1" : "0");
+    set("AddressOut", "127.0.0.1");
+    set("LinkPlay", std::to_string(i));
+    set("ServerName", Clean(s_hostName));
+    set("StreamPassword", Clean(s_password));
+    set("VSync", "0");
+    set("Codec", kCodecs[s_codec]);
+    set("VideoEncoder", kEncoders[s_encoder]);
+    set("NetlinkBuffer", std::to_string(s_netBuffer));
+    set("AIRoute", std::to_string(s_route));
+    set("AIRoute2", std::to_string(s_route2));
+    set("AIRoute3", std::to_string(s_route3));
+    bool allBot = true;
+    for (int k = 1; k <= n; k++)
+      if (s_mode[k] != M_BOT)
+        allBot = false;
+    set("BotCanOpenGate", allBot || s_botGate ? "1" : "0");   // all BOT: always on
+    set("NetlinkServe", m == M_NETLINK ? "1" : m == M_REMOTE ? "2" : "0");
+    set("Headless", s_headless && i != 1 && (m == M_BOT || (m == M_NETLINK && n >= 2)) ? "1" : "0");
+    set("StartMinimized", s_minimize && Streamed(m) ? "1" : "0");
+    std::string aiChar;
+    if (Streamed(m))
+    {
+      // BOT on the slot: a bot plays it while nobody is connected (and its character)
+      static const char *const fillChars[] = { "", "", "spike", "linda", "white", "tenshin" };
+      aiChar = fillChars[s_botFill[i]];
+      set("Streaming", "1");
+      set("StreamMuteLocal", "1");
+      set("AIPlayer", s_botFill[i] != 0 ? "1" : "0");
+    }
+    else
+    {
+      if (m == M_BOT && s_botChar[i] != 0)
+      {
+        std::string c = kBotChars[s_botChar[i]];
+        for (char &ch : c)
+          ch = (char) tolower((unsigned char) ch);
+        aiChar = c;
+      }
+      set("Streaming", "0");
+      set("StreamMuteLocal", "0");
+      set("AIPlayer", m == M_BOT ? "1" : "0");
+    }
+    set("AIChar", aiChar);
+    set("AIrandSel", aiChar.empty() && s_botRandom ? "1" : "0");
+    set("DiscordPost", i == firstStream && s_discordPost ? "1" : "0");
+    return s;
+  }
+
+  static void StartSpike()
+  {
+    if (Running())
+      return;
+    const int n = s_links + 1;
+    // check everything before touching anything (the launcher's LN-08)
+    std::string problems;
+    std::error_code ec;
+    const std::filesystem::path rom = std::filesystem::absolute(std::filesystem::path(s_romDir) / (std::string(kSpikeGame) + ".zip"), ec);
+    if (s_romDir.empty() || !std::filesystem::exists(rom, ec))
+      problems = "Roms\\spikeofe.zip was not found (the ROM folder of the settings screen).";
+    for (int i = 1; i <= n && problems.empty(); i++)
+    {
+      if (!std::filesystem::exists(NodeDir(i) / "supermodel.exe", ec))
+        problems = "SLOT " + std::to_string(i) + ": " + (NodeDir(i) / "supermodel.exe").string() + " was not found.";
+      else if (!std::filesystem::exists(NodeDir(i) / "Config" / "Supermodel.ini", ec))
+        problems = "SLOT " + std::to_string(i) + ": Config\\Supermodel.ini was not found.";
+    }
+    if (problems.empty())
+    {
+      const int mask = RunningNodes();
+      for (int i = 1; i <= n; i++)
+        if (mask & (1 << i))
+        {
+          problems = "SLOT " + std::to_string(i) + " (" + NodeDir(i).filename().string() + ") is running already: close it first.";
+          break;
+        }
+    }
+    if (!problems.empty())
+    {
+      SetStatus(problems, PonUI::cError);
+      return;
+    }
+
+    const std::string nvram = SetCommIds(n);
+    int firstStream = 0;
+    for (int i = 1; i <= n && !firstStream; i++)
+      if (Streamed(s_mode[i]))
+        firstStream = i;
+    std::string failed;
+    s_runLinks = n;
+    for (int i = 1; i <= n; i++)
+    {
+      s_runMode[i] = s_mode[i];
+      const std::filesystem::path dir = NodeDir(i);
+      const std::string cmd = "\"" + (dir / "supermodel.exe").string() + "\" \"" + rom.string() + "\"" + NodeSets(i, n, firstStream) +
+                              " -log-level=error -log-output=stdout";
+      std::string why;
+      if (!StartProcess(i, cmd, dir.string().c_str(), why))
+        failed += (failed.empty() ? "" : ", ") + std::string("SLOT ") + std::to_string(i) + " (" + why + ")";
+      if (i < n)
+        Sleep(200);   // the launcher: 200 ms between the cabinets
+    }
+    s_stopDeadline = 0;
+    Save();
+    if (!failed.empty())
+      SetStatus("Started, but not " + failed + ".", PonUI::cWarn);
+    else
+      SetStatus("Running " + std::to_string(n) + (n == 1 ? " cabinet" : " links") + " as " + s_hostName + (s_password[0] ? " (password)." : " (public).") +
+                (nvram.empty() ? "" : "  " + nvram), PonUI::cOk);
+  }
+
   // The launcher's KICK: a T_KICK to the seat's session port, accepted only from this PC (SessionServer)
+  // ---- 12/15 (owner): who sits in each seat, as the game writes it to the lobby (Firebase) ----
+  // The game (a child process) puts each seat's player in this host's lobby entry; while it runs, this screen
+  // reads that entry every 5 s. (Only a host the entry-ticket server lets go online is in the lobby: on this PC
+  // and the home network alone no name is shown.)
+  static std::atomic<bool> s_seatWatch{false};          // the game runs: read the names
+  static std::mutex        s_seatLock;
+  static std::string       s_seatPlayer[kMaxSlots + 1]; // 1..kMaxSlots (netplay: 1..kSeats); "" = nobody
+  static bool              s_seatThreadStarted = false;
+
+  static void SeatThread()
+  {
+    FirebaseMatchingCpp fb;
+    bool signedIn = false;
+    std::string hostId;
+    uint64_t last = 0;
+    for (;;)
+    {
+      if (!s_seatWatch.load())
+      {
+        std::lock_guard<std::mutex> lk(s_seatLock);
+        for (auto &p : s_seatPlayer)
+          p.clear();
+        last = 0;
+        Sleep(200);
+        continue;
+      }
+      const uint64_t now = GetTickCount64();
+      if (last && now - last < 5000)
+      {
+        Sleep(200);
+        continue;
+      }
+      last = now;
+      if (hostId.empty())
+      {
+        hostId = FirebaseMatchingCpp::GetExternalIp();   // the game's key in the lobby: its public address, '.' -> '-'
+        for (char &c : hostId)
+          if (c == '.')
+            c = '-';
+      }
+      if (!signedIn)
+        signedIn = fb.Initialize();
+      std::vector<LobbyHostCpp> hosts;
+      if (hostId.empty() || !signedIn || !fb.FetchHosts(hosts))
+        continue;
+      std::string names[kMaxSlots + 1];
+      for (const LobbyHostCpp &h : hosts)
+        if (h.key == hostId)
+          for (int seat = 1; seat <= kMaxSlots; seat++)
+            if (h.slots[seat].present && !h.slots[seat].available)
+              names[seat] = h.slots[seat].player;
+      std::lock_guard<std::mutex> lk(s_seatLock);
+      for (int seat = 1; seat <= kMaxSlots; seat++)
+        s_seatPlayer[seat] = s_seatWatch.load() ? names[seat] : std::string();
+    }
+  }
+
+  static std::string SeatPlayer(int seat)
+  {
+    std::lock_guard<std::mutex> lk(s_seatLock);
+    return s_seatPlayer[seat];
+  }
+
   static void Kick(int seat)
   {
+    // 12/15: Winsock was started here only by a new Discord login (DiscordAuth), so with a saved login the socket
+    // could not be made and KICK did nothing
+    static bool wsa = false;
+    if (!wsa)
+    {
+      WSADATA wd;
+      wsa = WSAStartup(MAKEWORD(2, 2), &wd) == 0;
+    }
     SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (s == INVALID_SOCKET)
       return;
@@ -391,8 +895,9 @@ namespace HostScreen
 
   // ---- the screen ----
 
-  void Open()
+  void Open(bool spikeout)
   {
+    s_spike = spikeout;
     Load();
     s_open = true;
     SetStatus("");
@@ -418,6 +923,65 @@ namespace HostScreen
     PonUI::Separator();
   }
 
+  // 12/15 (owner): the Spikeout host's slots: MODE, the BOT's CHAR (BOT) or the BOT while nobody plays (STREAM /
+  // NETLINK / REMOTE), the player (from the lobby) and KICK
+  static void DrawSpikeSlots(float scale, float labelW, bool running)
+  {
+    Section("SLOTS");
+    s_seatWatch = running && StreamSecrets::HasFirebase();
+    if (s_seatWatch.load() && !s_seatThreadStarted)
+    {
+      s_seatThreadStarted = true;
+      std::thread(SeatThread).detach();
+    }
+    const int n = running ? s_runLinks : s_links + 1;
+    const float pillW = 170.0f * scale;
+    const float gap = 10.0f * scale;
+    const float slotLabelW = 150.0f * scale;
+    for (int i = 1; i <= n; i++)
+    {
+      ImGui::PushID(100 + i);
+      char name[16];
+      snprintf(name, sizeof(name), "SLOT %d", i);
+      PonUI::Label(name, slotLabelW - 8.0f);
+      ImGui::SameLine(slotLabelW);
+      ImGui::BeginDisabled(running);
+      PonUI::PillChoice("##mode", &s_mode[i], kModes, 5, pillW);
+      ImGui::SameLine(0, gap);
+      const int m = running ? s_runMode[i] : s_mode[i];
+      if (m == M_BOT)
+        PonUI::PillChoice("##char", &s_botChar[i], kBotChars, 5, pillW);
+      else if (Streamed(m))
+        PonUI::PillChoice("##fill", &s_botFill[i], kBotFills, 6, pillW);
+      else
+        ImGui::Dummy(ImVec2(pillW, 1));
+      ImGui::EndDisabled();
+      ImGui::SameLine(0, 2 * gap);
+      const float nameX = ImGui::GetCursorPosX();
+      const float nameW = 300.0f * scale;
+      const std::string player = running && Streamed(m) ? SeatPlayer(i) : std::string();
+      if (!player.empty())
+      {
+        ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(PonUI::cText));
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted(player.c_str());
+        ImGui::PopStyleColor();
+      }
+      else
+      {
+        const char *state = !running ? "" : m == M_BOT ? "(BOT)" : m == M_LOCAL ? "(LOCAL)" : s_proc[i] ? "OPEN TO THE LOBBY" : "(CLOSED)";
+        PonUI::Label(state[0] ? state : " ", nameW, running && Streamed(m) && s_proc[i] ? PonUI::cOk : PonUI::cFaint);
+      }
+      ImGui::SameLine(nameX + nameW + gap);
+      if (PonUI::SmallButton("KICK", PonUI::Kind::Stop, running && Streamed(m) && s_proc[i] != nullptr))
+      {
+        Kick(i);
+        SetStatus(std::string("Asked ") + name + " to remove its player.");
+      }
+      ImGui::PopID();
+    }
+  }
+
   Action Draw(float scale)
   {
     Load();
@@ -438,11 +1002,11 @@ namespace HostScreen
     bool running = Running();
     if (running && s_stopDeadline && GetTickCount64() > s_stopDeadline)
     {
-      TerminateProcess(s_process, 1);   // it did not close when asked
+      TerminateAll();   // it did not close when asked
       running = Running();
     }
 
-    PonUI::Title("NETPLAY HOST", PonUI::cText, sc + 2);
+    PonUI::Title(s_spike ? "SPIKEOUT HOST" : "NETPLAY HOST", PonUI::cText, sc + 2);
     ImGui::SameLine(0, 20.0f * scale);
     PonUI::TextF(PonUI::cFaint, "BUILD %lld", StreamVersion::kBuild);
     PonUI::Separator();
@@ -455,9 +1019,14 @@ namespace HostScreen
     PonUI::Label("HOST NAME", labelW - 8.0f);
     ImGui::SameLine(labelW);
     ImGui::SetNextItemWidth(fieldW);
-    ImGui::InputText("##hostname", s_hostName, sizeof(s_hostName));
+    ImGui::InputText("##hostname", s_hostName, sizeof(s_hostName), ImGuiInputTextFlags_CallbackCharFilter, NameCharFilter);
     if (!s_hostName[0] && DiscordAuth::GetState() == DiscordAuth::State::LoggedIn && !ImGui::IsItemActive())
+    {
       snprintf(s_hostName, sizeof(s_hostName), "%s", DiscordAuth::UserName().c_str());
+      KeepNameChars(s_hostName);   // (a Discord name of other characters leaves it empty: then it is typed)
+    }
+    ImGui::SameLine(0, 12.0f * scale);
+    PonUI::Text("(A-Z, 0-9)", PonUI::cFaint);
 
     PonUI::Label("PASSWORD", labelW - 8.0f);
     ImGui::SameLine(labelW);
@@ -466,6 +1035,29 @@ namespace HostScreen
     ImGui::SameLine(0, 12.0f * scale);
     PonUI::Text(s_password[0] ? "(PRIVATE ROOM)" : "(EMPTY = PUBLIC ROOM)", PonUI::cFaint);
 
+    if (s_spike)
+    {
+      // the launcher's MAIN and ONLINE tabs (no DEVELOP: each cabinet keeps its own game options)
+      PonUI::Choice("LINKS", &s_links, kLinkCounts, kMaxSlots);
+      static const char *const kBuffers[] = { "0 (LOWEST LATENCY)", "1", "2 (SMOOTHEST)" };
+      PonUI::Choice("NET BUFFER", &s_netBuffer, kBuffers, 3);
+      PonUI::Choice("CODEC", &s_codec, kCodecs, 2);
+      PonUI::Choice("ENCODER", &s_encoder, kEncoders, 3);
+      const float routeW = 260.0f * scale;   // (the route names are long: a wider pill, so they are not shrunk)
+      PonUI::Choice("ROUTE", &s_route, kRoutes, 4, routeW);
+      PonUI::Choice("ROUTE2", &s_route2, kRoutes2, 2, routeW);
+      PonUI::Choice("ROUTE3", &s_route3, kRoutes3, 2, routeW);
+      PonUI::Toggle("BOT OPENS GATE", &s_botGate);
+      PonUI::Toggle("BOT RANDOM CHAR", &s_botRandom);
+      PonUI::Toggle("HEADLESS BOT/NL", &s_headless);
+      PonUI::Toggle("MINIMIZE STREAM", &s_minimize);
+      PonUI::Toggle("SHOW CONSOLE", &s_showConsole);
+      PonUI::Toggle("POST TO DISCORD", &s_discordPost);
+      ImGui::EndDisabled();
+      DrawSpikeSlots(scale, labelW, running);
+    }
+    else
+    {
     if (s_games.empty())
     {
       PonUI::Label("GAME", labelW - 8.0f);
@@ -474,15 +1066,23 @@ namespace HostScreen
     }
     else
     {
-      if (PonUI::Choice("GAME", &s_gameIdx, s_gameTitles))
+      // 12/15 (owner): the game names are long - the widest pill a row allows (60 %), so they are not shrunk unreadable
+      if (PonUI::Choice("GAME", &s_gameIdx, s_gameTitles, ImGui::GetContentRegionAvail().x * 0.6f))
         s_gameName = s_games[s_gameIdx].name;
     }
     static const char *const kBuffers[] = { "0 (LOWEST LATENCY)", "1", "2 (SMOOTHEST)" };
     PonUI::Choice("NET BUFFER", &s_netBuffer, kBuffers, 3);
     PonUI::Toggle("SHOW CONSOLE", &s_showConsole);
+    PonUI::Toggle("POST TO DISCORD", &s_discordPost);
     ImGui::EndDisabled();
 
     Section("SEATS");
+    s_seatWatch = running && StreamSecrets::HasFirebase();
+    if (s_seatWatch.load() && !s_seatThreadStarted)
+    {
+      s_seatThreadStarted = true;
+      std::thread(SeatThread).detach();
+    }
     for (int seat = 1; seat <= kSeats; seat++)
     {
       ImGui::PushID(seat);
@@ -490,7 +1090,17 @@ namespace HostScreen
       snprintf(name, sizeof(name), "%dP", seat);
       PonUI::Label(name, labelW - 8.0f);
       ImGui::SameLine(labelW);
-      PonUI::Label(running ? "OPEN TO THE LOBBY" : "(OFF)", fieldW, running ? PonUI::cOk : PonUI::cFaint);
+      const std::string player = running ? SeatPlayer(seat) : std::string();
+      if (!player.empty())
+      {
+        // the Discord name (any letters: the GUI font, not the pixel font)
+        ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(PonUI::cText));
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted(player.c_str());
+        ImGui::PopStyleColor();
+      }
+      else
+        PonUI::Label(running ? "OPEN TO THE LOBBY" : "(OFF)", fieldW, running ? PonUI::cOk : PonUI::cFaint);
       ImGui::SameLine(labelW + fieldW + 12.0f * scale);
       if (PonUI::SmallButton("KICK", PonUI::Kind::Stop, running))
       {
@@ -499,14 +1109,20 @@ namespace HostScreen
       }
       ImGui::PopID();
     }
+    }
 
     ImGui::Spacing();
     PonUI::Separator();
     ImGui::Spacing();
     const ImVec2 big(180.0f * scale, 44.0f * scale);
-    const bool canStart = !running && mayHost && !s_games.empty() && s_hostName[0];
+    const bool canStart = !running && mayHost && (s_spike || !s_games.empty()) && s_hostName[0];
     if (PonUI::Button("START", big, PonUI::Kind::Go, canStart))
-      StartGame();
+    {
+      if (s_spike)
+        StartSpike();
+      else
+        StartGame();
+    }
     ImGui::SameLine(0, 16.0f * scale);
     if (PonUI::Button("STOP", big, PonUI::Kind::Stop, running && !s_stopDeadline))
       StopGame();

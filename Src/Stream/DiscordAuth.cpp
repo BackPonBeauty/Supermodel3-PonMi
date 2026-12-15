@@ -55,6 +55,19 @@ namespace DiscordAuth
   static std::thread         s_loginThread;
   static std::atomic<bool>   s_cancel{false};
 
+  // A finished login leaves its thread joinable, and a joinable std::thread destroyed at program exit ends the
+  // program with "terminate called without an active exception" (the host screen / lobby closed after a login).
+  // Made after the two above, so it is destroyed before them: it stops and joins the thread first.
+  static struct LoginThreadAtExit
+  {
+    ~LoginThreadAtExit()
+    {
+      s_cancel = true;
+      if (s_loginThread.joinable())
+        s_loginThread.join();
+    }
+  } s_loginThreadAtExit;
+
   static std::string Trim(const std::string &s)
   {
     size_t a = s.find_first_not_of(" \t\r\n");

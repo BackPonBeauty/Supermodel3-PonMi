@@ -1679,8 +1679,13 @@ bool NetlinkRoomJoin(const std::string &host, int slot, const std::string &name,
     why = "No such slot.";
     return false;
   }
+  // The handshake sends only while the client runs: a netplay seat has no link client thread (NetlinkClientStart)
+  // to set it, so without this it gave up at once ("No answer") and the host never saw a HELLO.
+  // NetlinkClientStop clears it again when the seat is left.
+  s_clientRun.store(true);
   if (!SessionHandshake(host, why))
   {
+    s_clientRun.store(false);
     if (s_sess.sock != INVALID_SOCKET)
     {
       closesocket(s_sess.sock);

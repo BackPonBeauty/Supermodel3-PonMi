@@ -1568,6 +1568,48 @@ void GUI(ImGuiIO &io, Util::Config::Node &config,
             }
         }
         ImGui::SameLine(0, spacing);
+        // 12/15 (owner): the online lobby from the settings screen too (before, only a start with -lobby opened it);
+        // it replaces this screen until a host's seat / slot is chosen or its EXIT is pressed
+        if (PonUI::Button("LOBBY", ImVec2(140.0f * scale, btnHeight), PonUI::Kind::Go))
+        {
+            saveSettings = true;
+            Lobby::Open();
+        }
+        ImGui::SameLine(0, spacing);
+#ifdef _WIN32
+        // 12/15 (owner): the host screen from here too. It is started as its own process with -host (and this one
+        // closes), as a start with -host is: this settings screen holds the one-client-per-PC lock, and a host
+        // screen opened in it would keep that lock, so no lobby client could run on the host PC beside it.
+        // 12/15 (owner): and the Spikeout FE link host (-spikehost), the same way
+        const char *hostArg = nullptr;
+        if (PonUI::Button("HOST", ImVec2(140.0f * scale, btnHeight), PonUI::Kind::Go))
+            hostArg = " -host";
+        ImGui::SameLine(0, spacing);
+        if (PonUI::Button("SPIKEOUT HOST", ImVec2(220.0f * scale, btnHeight), PonUI::Kind::Go))
+            hostArg = " -spikehost";
+        if (hostArg)
+        {
+            char exePath[MAX_PATH] = {};
+            if (GetModuleFileNameA(nullptr, exePath, MAX_PATH))
+            {
+                std::string cmd = std::string("\"") + exePath + "\"" + hostArg;
+                STARTUPINFOA si = {};
+                si.cb = sizeof(si);
+                PROCESS_INFORMATION pi = {};
+                if (CreateProcessA(nullptr, &cmd[0], nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi))
+                {
+                    CloseHandle(pi.hThread);
+                    CloseHandle(pi.hProcess);
+                    saveSettings = true;
+                    exitLaunch = false;
+                    exit = true;
+                }
+                else
+                    printf("[HOST] Could not start the host screen (error %lu)\n", (unsigned long) GetLastError());
+            }
+        }
+        ImGui::SameLine(0, spacing);
+#endif
         // std::string Dir = config["Dir"].ValueAs<std::string>();
         //  --- Add ROM path setting area ---
         // 2. Folder selection button

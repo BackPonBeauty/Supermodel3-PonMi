@@ -23,7 +23,9 @@ namespace HostScreen
 {
   enum class Action { None, Exit };
 
-  void Open();
+  // spikeout = the Spikeout FE 1-8 link host ("supermodel.exe -spikehost", 12/15 owner): the link nodes 01..0N of this
+  // folder's PonMi layout (bin64\PonMi\01..08), one cabinet each, as the launcher (PonNvram's LUNCH) starts them
+  void Open(bool spikeout = false);
   // Stops the game if it runs, and closes the screen
   void Close();
   bool IsOpen();

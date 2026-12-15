@@ -1493,7 +1493,10 @@ void SCSP_SaveState(CBlockFile *StateFile)
 		for (int j = 0; j < 32; j++)
 		{
 			_SLOT &slot = chip.Slots[j];
-			UINT32 baseOffset = (UINT32) (slot.base - chip.SCSPRAM);
+			// Masked as it is used (start & SOUND_RAM_MASK): a slot that was never started has no base in the sound memory,
+			// and its raw offset came from this process's memory addresses, so the same machine saved different bytes on
+			// another PC or after a load (netplay's state check saw a difference that does not change the sound)
+			UINT32 baseOffset = (UINT32) (slot.base - chip.SCSPRAM) & SOUND_RAM_MASK;
 			UINT8 egState = slot.EG.state;
 			SaveVar(StateFile, slot.datab);
 			SaveVar(StateFile, slot.active);

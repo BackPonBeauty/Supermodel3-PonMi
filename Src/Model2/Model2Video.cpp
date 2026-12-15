@@ -3220,6 +3220,10 @@ void CVideo::SaveState(CBlockFile *SaveState)
     SaveState->NewBlock("Model 2 Video Top Skater", __FILE__);
     SaveState->Write(m_geo->matrix2);
   }
+  // The wide screen extension the clip planes above were made for: a load with the same one keeps them as they were
+  SaveState->NewBlock("Model 2 Video wide", __FILE__);
+  int32_t wide = m_wideExtension;
+  SaveState->Write(wide);
 }
 
 void CVideo::LoadState(CBlockFile *SaveState)
@@ -3305,9 +3309,17 @@ void CVideo::LoadState(CBlockFile *SaveState)
     m_gpuVertices = std::move(converted);
   }
   m_render_done = renderDone;
-  ComputeClipPlanes();   // for this session's wide screen setting (the same planes without it)
   if (m_geoTopSkater && Result::OKAY == SaveState->FindBlock("Model 2 Video Top Skater"))
     SaveState->Read(m_geo->matrix2);
+  // The clip planes: kept as saved when they were made for this session's wide screen setting - made again, they
+  // were not the same as the machine that saved them had (they follow the crtc offset of when the game set its
+  // windows), and netplay's state check saw every client that loaded the host's state differ. Made for this
+  // session's setting when it is another (or the state is older than the block).
+  int32_t wide = -1;
+  if (Result::OKAY == SaveState->FindBlock("Model 2 Video wide"))
+    SaveState->Read(wide);
+  if (wide != m_wideExtension)
+    ComputeClipPlanes();
 }
 
 CVideo::CVideo()
