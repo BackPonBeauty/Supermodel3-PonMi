@@ -320,7 +320,7 @@ namespace
     std::thread reader, writer;
   };
 
-  Netplay::HostSetup s_host;
+  Netplay::HostSetup s_hostSetup;
   std::atomic<bool> s_hostOn{false};
   Sock s_listen = kNoSock;
   std::thread s_acceptThread;
@@ -469,14 +469,14 @@ namespace
         why = "another ROM than the host's";
       else if (Value(kv, "inputs") != Value(mine, "inputs"))
         why = "the game's controls differ from the host's";
-      else if (seat < 0 || seat > s_host.seats)
+      else if (seat < 0 || seat > s_hostSetup.seats)
         why = "no such seat";
       else if (seat == 0)
       {
         // A spectator: from this PC / the home network as it is, from the internet with an entry ticket for our nonce
         if (!IsHomeAddress(from))
         {
-          if (!s_host.spectator)
+          if (!s_hostSetup.spectator)
             why = "this host takes no spectators from the internet";
           else
           {
@@ -485,7 +485,7 @@ namespace
             if (!SendMsg(s, M_NONCE, &nonce, 4) || !RecvMsg(s, type, body, s_hostOn, 30000, kMaxClientMsg) || type != M_TICKET)
               why = "no entry ticket came";
             else
-              why = s_host.spectator(nonce, std::string(body.begin(), body.end()), name);
+              why = s_hostSetup.spectator(nonce, std::string(body.begin(), body.end()), name);
           }
         }
       }
@@ -495,7 +495,7 @@ namespace
         // key: this PC and the home network only.
         const std::string key = Value(kv, "key");
         std::string roomName;
-        if (s_host.room && !key.empty() && s_host.room(seat, (uint32_t) from.sin_addr.s_addr, (uint32_t) strtoul(key.c_str(), nullptr, 10), roomName))
+        if (s_hostSetup.room && !key.empty() && s_hostSetup.room(seat, (uint32_t) from.sin_addr.s_addr, (uint32_t) strtoul(key.c_str(), nullptr, 10), roomName))
         {
           if (!roomName.empty())
             name = roomName;
@@ -541,7 +541,7 @@ namespace
       Log("Host: %s (%s) takes seat %d", name.c_str(), ip, seat);
     else
       Log("Host: %s (%s) watches", name.c_str(), ip);
-    Queue(p, Pack(M_SETTINGS, s_host.settings));
+    Queue(p, Pack(M_SETTINGS, s_hostSetup.settings));
     p->writer = std::thread(PeerWriter, p);
     p->reader = std::thread(PeerReader, p);
   }
@@ -628,7 +628,7 @@ namespace
   Clk::time_point s_pingAt;
   std::mutex s_netLock;                         // what the reader thread learns from the pongs
   int s_rttMs = -1;
-  Netplay::NetInfo s_net;
+  Netplay::NetInfo s_netInfo;
   // control -> frame: a change of our controls that waits for the frame that has it
   // (only buttons are timed, by the places that changed: a gun's position changes all the time)
   bool s_btnWait = false;
@@ -722,7 +722,7 @@ namespace
         }
         std::lock_guard<std::mutex> lk(s_netLock);
         s_rttMs = (int) std::min<uint32_t>(NowMs() - then, 9999);
-        s_net = info;
+        s_netInfo = info;
         continue;
       }
       else
@@ -823,9 +823,9 @@ namespace Netplay
     if (s_hostOn.load() || !setup.io.save)
       return false;
     NetInit();
-    s_host = setup;
-    if (s_host.seats < 1 || s_host.seats > kMaxSeats)
-      s_host.seats = kMaxSeats;
+    s_hostSetup = setup;
+    if (s_hostSetup.seats < 1 || s_hostSetup.seats > kMaxSeats)
+      s_hostSetup.seats = kMaxSeats;
     s_listen = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (s_listen == kNoSock)
       return false;
@@ -834,10 +834,10 @@ namespace Netplay
     sockaddr_in a = {};
     a.sin_family = AF_INET;
     a.sin_addr.s_addr = htonl(INADDR_ANY);
-    a.sin_port = htons((uint16_t) s_host.port);
+    a.sin_port = htons((uint16_t) s_hostSetup.port);
     if (bind(s_listen, (sockaddr *) &a, sizeof(a)) != 0 || listen(s_listen, 4) != 0)
     {
-      Log("Host: cannot listen on TCP port %d", s_host.port);
+      Log("Host: cannot listen on TCP port %d", s_hostSetup.port);
       CloseSock(s_listen);
       s_listen = kNoSock;
       return false;
@@ -847,8 +847,8 @@ namespace Netplay
     s_clockOn = true;
     s_hostOn = true;
     s_acceptThread = std::thread(AcceptLoop);
-    Log("Host: %d seats on TCP port %d (%s), a check every %d frames", s_host.seats, s_host.port,
-        s_host.room ? "players join through the room sessions" : "this PC and the home network only", s_host.checkEvery);
+    Log("Host: %d seats on TCP port %d (%s), a check every %d frames", s_hostSetup.seats, s_hostSetup.port,
+        s_hostSetup.room ? "players join through the room sessions" : "this PC and the home network only", s_hostSetup.checkEvery);
     return true;
   }
 
@@ -932,12 +932,12 @@ namespace Netplay
       anyWant = anyWant || (p->alive.load() && p->wantState.load());
       anyLive = anyLive || (p->alive.load() && p->live);
     }
-    const bool check = s_host.checkEvery > 0 && frame % (uint32_t) s_host.checkEvery == 0 && anyLive;
+    const bool check = s_hostSetup.checkEvery > 0 && frame % (uint32_t) s_hostSetup.checkEvery == 0 && anyLive;
     if (!anyWant && !check)
       return;
 
     std::vector<char> st;
-    if (!s_host.io.save(st) || st.empty())
+    if (!s_hostSetup.io.save(st) || st.empty())
     {
       Log("Host: could not save the state at frame %u", frame);
       return;
@@ -1104,7 +1104,7 @@ namespace Netplay
     {
       std::lock_guard<std::mutex> lk(s_netLock);
       s_rttMs = -1;
-      s_net = NetInfo();
+      s_netInfo = NetInfo();
     }
     s_btnWait = false;
     s_btnAvg = -1;
@@ -1351,7 +1351,7 @@ namespace Netplay
     st.buttonAvgMs = s_btnAvg.load();
     std::lock_guard<std::mutex> lk(s_netLock);
     st.rttMs = s_rttMs;
-    st.net = s_net;
+    st.net = s_netInfo;
     return st;
   }
 
