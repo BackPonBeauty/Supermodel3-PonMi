@@ -4686,9 +4686,8 @@ int main(int argc, char **argv)
       }
       if (req.slot < 1 || req.slot > 8)
         req.slot = 1;
-      std::string message;
-      RunStreamClient(req, message);
-      printf("[Client] test connect finished: %s\n", message.c_str());
+      // 12/16 (owner): STREAM (video) is stopped - no stream client
+      printf("[Client] STREAM (video) is not available in this build\n");
       return 0;
     }
   }
@@ -4960,13 +4959,8 @@ int main(int argc, char **argv)
         s_slotChosenTick = GetTickCount64();
         break;
       }
-      std::string message;
-      uint8_t rejectReason = 0;
-      if (RunStreamClient(req, message, &rejectReason) == StreamClientExit::QuitApp)
-        return 0;
-      Lobby::Open(message);   // show the lobby again (with why the session ended)
-      if (rejectReason == StreamProto::R_PASSWORD_REQUIRED || rejectReason == StreamProto::R_PASSWORD_WRONG)
-        Lobby::AskPassword(req, rejectReason == StreamProto::R_PASSWORD_WRONG);   // SV-18: the password box for that slot
+      // 12/16 (owner): STREAM (video) is stopped - a slot is joined with NETLINK (your own ROM) only
+      Lobby::Open("STREAM (video) is not available. Join a NETLINK slot with your own ROM.");
     }
 
     if (cmd_line.rom_files.empty())
@@ -5092,6 +5086,15 @@ int main(int argc, char **argv)
     else
       config4 = config3;
     Util::Config::MergeINISections(&s_runtime_config, config4, cmd_line.config); // apply command line overrides once more
+  // 12/16 (owner): STREAM (the game's video and sound to a player without the ROM) is stopped - online slots are NETLINK
+  // only. A STREAM (Streaming = 1, NetlinkServe = 0) or REMOTE (NetlinkServe = 2) slot, e.g. from PonLuncher 3.0.6,
+  // runs as a NETLINK slot: link data only, the player needs the game's own ROM. (Runtime only: the ini is not changed.)
+  if (s_runtime_config["Streaming"].ValueAsDefault<bool>(false) && !s_runtime_config["SatelliteClone"].ValueAsDefault<bool>(false) &&
+      s_runtime_config["NetlinkServe"].ValueAsDefault<int>(0) != 1)
+  {
+    s_runtime_config.Set("NetlinkServe", std::string("1"));
+    printf("[Streaming] STREAM / REMOTE slots are not available: this slot runs as a NETLINK slot (no video)\n");
+  }
   }
   if (s_slotChosenTick)
     NetlinkTime("config merged");

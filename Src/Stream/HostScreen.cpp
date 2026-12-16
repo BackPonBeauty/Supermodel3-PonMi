@@ -80,30 +80,29 @@ namespace HostScreen
   static bool s_discordPost = true;               // the game posts this host's seats to the Discord status channel (DiscordPost)
 
   // --- 12/15 (owner): the Spikeout FE link host, as the launcher's (PonNvram 3.0.6) MAIN and ONLINE tabs ---
-  static const char *const kModes[] = { "STREAM", "LOCAL", "BOT", "NETLINK", "REMOTE" };   // REMOTE = the player picks STREAM or NETLINK
-  enum { M_STREAM, M_LOCAL, M_BOT, M_NETLINK, M_REMOTE };
+  // 12/16 (owner): LOCAL / BOT / NETLINK only - STREAM (video to a player without the ROM) and REMOTE are stopped.
+  // An old setting STREAM or REMOTE reads as NETLINK (the default).
+  static const char *const kModes[] = { "LOCAL", "BOT", "NETLINK" };
+  enum { M_LOCAL, M_BOT, M_NETLINK };
   static const char *const kBotChars[] = { "ORIGINAL", "SPIKE", "LINDA", "TENSHIN", "WHITE" };
   static const char *const kBotFills[] = { "NO BOT", "ORIGINAL", "SPIKE", "LINDA", "WHITE", "TENSHIN" };
   static const char *const kRoutes[] = { "FRONT MALL", "BACK MALL", "FRONT SHIP", "BACK SHIP" };
   static const char *const kRoutes2[] = { "OTHER SIDE", "TOY SHOP" };
   static const char *const kRoutes3[] = { "COURTYARD", "DIRECT" };
-  static const char *const kCodecs[] = { "H264", "H265" };
-  static const char *const kEncoders[] = { "AUTO", "NVENC", "FFMPEG" };
   static const char *const kLinkCounts[] = { "1", "2", "3", "4", "5", "6", "7", "8" };
   static int  s_links = 3;                         // index: 3 = 4 links
-  static int  s_mode[kMaxSlots + 1] = {};          // kModes
+  static int  s_mode[kMaxSlots + 1] = { M_NETLINK, M_NETLINK, M_NETLINK, M_NETLINK, M_NETLINK, M_NETLINK, M_NETLINK, M_NETLINK, M_NETLINK };   // kModes
   static int  s_botChar[kMaxSlots + 1] = {};       // kBotChars (a BOT slot)
-  static int  s_botFill[kMaxSlots + 1] = {};       // kBotFills (a STREAM / NETLINK / REMOTE slot while nobody plays it)
+  static int  s_botFill[kMaxSlots + 1] = {};       // kBotFills (a NETLINK slot while nobody plays it)
   static int  s_route = 0, s_route2 = 0, s_route3 = 1;
   static bool s_botGate = true;                    // BOT OPENS GATE
   static bool s_botRandom = true;                  // BOT RANDOM CHAR
   static bool s_headless = false;                  // HEADLESS BOT/NL
-  static bool s_minimize = true;                   // MINIMIZE STREAM
-  static int  s_codec = 0, s_encoder = 0;
+  static bool s_minimize = true;                   // MINIMIZE NETLINK (was MINIMIZE STREAM; ini key StreamMinimized)
 
   static bool Streamed(int mode)
   {
-    return mode == M_STREAM || mode == M_NETLINK || mode == M_REMOTE;
+    return mode == M_NETLINK;   // (an online slot)
   }
 
   // --- games ---
@@ -167,8 +166,6 @@ namespace HostScreen
       else if (key == "BotRandomContinue") s_botRandom = atoi(val.c_str()) != 0;
       else if (key == "BotHeadless")       s_headless = atoi(val.c_str()) != 0;
       else if (key == "StreamMinimized")   s_minimize = atoi(val.c_str()) != 0;
-      else if (key == "Codec")        s_codec = val == "H265" ? 1 : 0;
-      else if (key == "VideoEncoder") s_encoder = val == "NVENC" ? 1 : val == "FFMPEG" ? 2 : 0;
       else
       {
         auto pick = [&](const char *name, int *arr, const char *const *items, int count) {
@@ -180,7 +177,7 @@ namespace HostScreen
               arr[key[n] - '0'] = k;
           return true;
         };
-        if (!pick("Mode", s_mode, kModes, 5) && !pick("BotChar", s_botChar, kBotChars, 5))
+        if (!pick("Mode", s_mode, kModes, 3) && !pick("BotChar", s_botChar, kBotChars, 5))
           pick("BotFill", s_botFill, kBotFills, 6);
       }
     }
@@ -203,7 +200,6 @@ namespace HostScreen
       ofs << "AIRoute = " << s_route << "\nAIRoute2 = " << s_route2 << "\nAIRoute3 = " << s_route3 << "\n";
       ofs << "BotCanOpenGate = " << (s_botGate ? 1 : 0) << "\nBotRandomContinue = " << (s_botRandom ? 1 : 0) << "\n";
       ofs << "BotHeadless = " << (s_headless ? 1 : 0) << "\nStreamMinimized = " << (s_minimize ? 1 : 0) << "\n";
-      ofs << "Codec = " << kCodecs[s_codec] << "\nVideoEncoder = " << kEncoders[s_encoder] << "\n";
       ofs << "NetBuffer = " << s_netBuffer << "\n";
       ofs << "ShowConsole = " << (s_showConsole ? 1 : 0) << "\n";
       ofs << "DiscordPost = " << (s_discordPost ? 1 : 0) << "\n";
@@ -597,8 +593,6 @@ namespace HostScreen
     set("ServerName", Clean(s_hostName));
     set("StreamPassword", Clean(s_password));
     set("VSync", "0");
-    set("Codec", kCodecs[s_codec]);
-    set("VideoEncoder", kEncoders[s_encoder]);
     set("NetlinkBuffer", std::to_string(s_netBuffer));
     set("AIRoute", std::to_string(s_route));
     set("AIRoute2", std::to_string(s_route2));
@@ -608,7 +602,7 @@ namespace HostScreen
       if (s_mode[k] != M_BOT)
         allBot = false;
     set("BotCanOpenGate", allBot || s_botGate ? "1" : "0");   // all BOT: always on
-    set("NetlinkServe", m == M_NETLINK ? "1" : m == M_REMOTE ? "2" : "0");
+    set("NetlinkServe", m == M_NETLINK ? "1" : "0");
     set("Headless", s_headless && i != 1 && (m == M_BOT || (m == M_NETLINK && n >= 2)) ? "1" : "0");
     set("StartMinimized", s_minimize && Streamed(m) ? "1" : "0");
     std::string aiChar;
@@ -923,8 +917,8 @@ namespace HostScreen
     PonUI::Separator();
   }
 
-  // 12/15 (owner): the Spikeout host's slots: MODE, the BOT's CHAR (BOT) or the BOT while nobody plays (STREAM /
-  // NETLINK / REMOTE), the player (from the lobby) and KICK
+  // 12/15 (owner): the Spikeout host's slots: MODE, the BOT's CHAR (BOT) or the BOT while nobody plays
+  // (NETLINK), the player (from the lobby) and KICK
   static void DrawSpikeSlots(float scale, float labelW, bool running)
   {
     Section("SLOTS");
@@ -946,7 +940,7 @@ namespace HostScreen
       PonUI::Label(name, slotLabelW - 8.0f);
       ImGui::SameLine(slotLabelW);
       ImGui::BeginDisabled(running);
-      PonUI::PillChoice("##mode", &s_mode[i], kModes, 5, pillW);
+      PonUI::PillChoice("##mode", &s_mode[i], kModes, 3, pillW);
       ImGui::SameLine(0, gap);
       const int m = running ? s_runMode[i] : s_mode[i];
       if (m == M_BOT)
@@ -1041,8 +1035,6 @@ namespace HostScreen
       PonUI::Choice("LINKS", &s_links, kLinkCounts, kMaxSlots);
       static const char *const kBuffers[] = { "0 (LOWEST LATENCY)", "1", "2 (SMOOTHEST)" };
       PonUI::Choice("NET BUFFER", &s_netBuffer, kBuffers, 3);
-      PonUI::Choice("CODEC", &s_codec, kCodecs, 2);
-      PonUI::Choice("ENCODER", &s_encoder, kEncoders, 3);
       const float routeW = 260.0f * scale;   // (the route names are long: a wider pill, so they are not shrunk)
       PonUI::Choice("ROUTE", &s_route, kRoutes, 4, routeW);
       PonUI::Choice("ROUTE2", &s_route2, kRoutes2, 2, routeW);
@@ -1050,7 +1042,7 @@ namespace HostScreen
       PonUI::Toggle("BOT OPENS GATE", &s_botGate);
       PonUI::Toggle("BOT RANDOM CHAR", &s_botRandom);
       PonUI::Toggle("HEADLESS BOT/NL", &s_headless);
-      PonUI::Toggle("MINIMIZE STREAM", &s_minimize);
+      PonUI::Toggle("MINIMIZE NETLINK", &s_minimize);
       PonUI::Toggle("SHOW CONSOLE", &s_showConsole);
       PonUI::Toggle("POST TO DISCORD", &s_discordPost);
       ImGui::EndDisabled();

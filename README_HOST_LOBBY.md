@@ -45,8 +45,8 @@ PonLuncher や StreamReceiver は使いません。
 
 ### 必要な ROM
 
-- **NETPLAY のゲーム** と **スパイクアウトの NETLINK の席**：そのゲームの ROM が自分の `Roms` フォルダに必要です。ゲームは自分の PC で動きます。
-- **スパイクアウトの STREAM の席**：ROM はいりません。ホストから映像が届きます。
+- **NETPLAY のゲーム** と **スパイクアウトの席**：そのゲームの ROM が自分の `Roms` フォルダに必要です。ゲームは自分の PC で動きます。
+- ホストから映像を受け取って遊ぶ STREAM はありません。古いホストの STREAM の席は、ロビーで押せない灰色になります。
 - **WATCH**：そのゲームの ROM が必要です。
 
 ### 遊んでいる間のキー
@@ -113,13 +113,11 @@ PonMi\
 | **HOST NAME / PASSWORD** | NETPLAY HOST と同じ |
 | **LINKS** | 筐体の数（1〜8）。はじめは 4 |
 | **NET BUFFER** | NETLINK の席の入力を待つフレームの数 |
-| **CODEC** | STREAM の映像（H264 / H265） |
-| **ENCODER** | 映像を作るもの（AUTO / NVENC / FFMPEG）。FFMPEG は CPU で作ります |
 | **ROUTE / ROUTE2 / ROUTE3** | BOT の進むルート（ROUTE：FRONT MALL / BACK MALL / FRONT SHIP / BACK SHIP、ROUTE2：OTHER SIDE / TOY SHOP、ROUTE3：COURTYARD / DIRECT） |
 | **BOT OPENS GATE** | BOT が扉を開けてよいか（全部の席が BOT のときは、いつもオン） |
 | **BOT RANDOM CHAR** | BOT がコンティニューのときにキャラを選び直す |
 | **HEADLESS BOT/NL** | BOT と NETLINK の筐体を、窓なしで動かす |
-| **MINIMIZE STREAM** | STREAM の筐体の窓を最小化して始める |
+| **MINIMIZE NETLINK** | NETLINK の筐体の窓を最小化して始める |
 | **SHOW CONSOLE** | 筐体のコンソールを出す |
 | **POST TO DISCORD** | 席の様子を Discord のチャンネルに書く |
 
@@ -127,12 +125,11 @@ PonMi\
 
 | MODE | 説明 | 横の選択 |
 |---|---|---|
-| **STREAM** | ネットの人が映像で遊ぶ席（ROM なしで入れる） | だれもいない間に動く BOT |
 | **LOCAL** | この PC のパッドで遊ぶ席 | ― |
 | **BOT** | BOT が遊ぶ席 | BOT のキャラ |
 | **NETLINK** | ネットの人が自分の ROM で遊ぶ席（遅れが少ない） | だれもいない間に動く BOT |
-| **REMOTE** | 入る人が STREAM（映像）か NETLINK（自分の ROM）かを選べる席 | だれもいない間に動く BOT |
 
+- MODE は LOCAL / BOT / NETLINK の 3 つです。はじめは NETLINK です。
 - ネットの席には、入っている人の Discord 名が出ます（5 秒ごとに読みます）。だれもいないときは `OPEN TO THE LOBBY` です。
 - **KICK** で、その席の人を外せます。
 
