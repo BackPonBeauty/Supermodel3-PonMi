@@ -54,6 +54,9 @@
  *		ROM 600000-7FFFFF -> E00000-FFFFFF
  */
 
+#include <mutex>
+#include <cmath>
+#include "DevEnv.h"
 #include "SoundBoard.h"
 
 #include "Supermodel.h"
@@ -375,6 +378,30 @@ int CSoundBoard::NextFrameSamples(void)
 	return numSamples;
 }
 
+// 12/21 Spikers Battle's voices (Model3.cpp SBVoiceSend): one at a time per player, mixed into the front speakers with the
+// SCSP's sound (so SoundVolume applies). The main thread starts them, the sound thread plays them.
+static std::mutex s_sbVoiceLock;
+int g_sbVoiceMark = 0;	// TEMP 12/21
+static struct { const INT16 *pcm; UINT32 n; double pos, step; float vol; } s_sbVoice[8];
+void SBVoicePlay(int player, const INT16 *pcm, UINT32 samples, UINT32 rate, float vol)
+{
+	std::lock_guard<std::mutex> l(s_sbVoiceLock);
+	s_sbVoice[player & 7] = { pcm, samples, 0.0, rate / 44100.0, vol };
+}
+static void SBVoiceMix(float *fl, float *fr, int n)
+{
+	constexpr float kGain = 0.31f;	// measured against the players' own voices (12/21)
+	std::lock_guard<std::mutex> l(s_sbVoiceLock);
+	for (auto &v : s_sbVoice)
+		for (int i = 0; i < n && v.pcm; i++)
+		{
+			const UINT32 p = (UINT32) v.pos;
+			if (p + 1 >= v.n) { v.pcm = nullptr; break; }
+			const float t = (float) (v.pos - p), s = (v.pcm[p] * (1.0f - t) + v.pcm[p + 1] * t) * v.vol * kGain;
+			fl[i] += s; fr[i] += s; v.pos += v.step;
+		}
+}
+
 bool CSoundBoard::RunFrame(void)
 {
 	// One frame of sound lasts as long as one displayed frame: 735 samples at 60 Hz, 766.6 at 57.524 Hz (766 and 767
@@ -396,6 +423,12 @@ bool CSoundBoard::RunFrame(void)
 		memset(audioRL, 0, numSamples * sizeof(float));
 		memset(audioRR, 0, numSamples * sizeof(float));
 	}
+
+	static FILE *sl = DevEnv("PONMI_SNDLOG") ? fopen("sndlog.txt", "w") : nullptr;	// TEMP 12/21: the voices' level
+	auto rms = [&] { double a = 0; for (int i = 0; i < numSamples; i++) a += audioFL[i] * audioFL[i]; return sqrt(a / numSamples); };
+	const double r0 = sl ? rms() : 0;
+	SBVoiceMix(audioFL, audioFR, numSamples);
+	if (sl) { fprintf(sl, "%.0f %.0f %d\n", r0, rms(), g_sbVoiceMark); g_sbVoiceMark = 0; fflush(sl); }
 
 	// Base SCSP gain boost (SCSP outputs lower volume in updated core)
 	float baseScspGain = 2.5f;

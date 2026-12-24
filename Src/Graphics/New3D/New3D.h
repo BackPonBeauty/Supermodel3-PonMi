@@ -240,6 +240,9 @@ private:
 	int	GetTexFormat(int originalFormat, bool contour) const;
 	void SetMeshValues(SortingMesh *currentMesh, PolyHeader &ph);
 	void CacheModel(Model *m, const UINT32 *data);
+	void SBWeldPass();	// 12/21: Spikers Battle's joint welds on its characters' parts (New3D.cpp)
+	void ArenaPass();		// 12/23 (Arena.h)
+	void UploadSBTextures();
 	void CopyVertexData(const R3DPoly& r3dPoly, std::vector<FVertex>& vertexArray);
 	void GetCoordinates(int width, int height, UINT16 uIn, UINT16 vIn, float uvScale, float& uOut, float& vOut) const;
 
@@ -318,7 +321,7 @@ private:
 	std::vector<FVertex> m_polyBufferRam;		// dynamic polys
 	std::vector<FVertex> m_polyBufferRom;		// rom polys
 	std::unordered_map<UINT32, std::shared_ptr<std::vector<Mesh>>> m_romMap;	// a hash table for all the ROM models. The meshes don't have model matrices or tex offsets yet
-	TextureBank			m_textureBank[4];	// 0-1 texture RAM pages, 2-3 Spikeout ghost pages
+	TextureBank			m_textureBank[14];	// 0-1 texture RAM pages, 2-3 Spikeout ghost pages, 4-5 (12/20 dev) Spikers Battle textures, 6-9 (12/21) their clothes in 8 colours, 10-13 (12/22) the third set's
 
 	GLuint m_vao;
 	VBO m_vbo;								// large VBO to hold our poly data, start of VBO is ROM data, ram polys follow

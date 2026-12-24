@@ -285,6 +285,8 @@
   * -- one for A/A' and another for B/B'. These are passed to the renderer.
   */
 
+#include "DevEnv.h"
+#include "Model3/SBPack.h"
 #include "Render2D.h"
 #include <algorithm>
 
@@ -399,6 +401,7 @@ static const char s_titleFragmentShader[] = R"glsl(
 static const char s_charSelTextShader[] = R"glsl(
 	#version 410 core
 	uniform sampler2D tex1;
+	uniform int sb;
 	in vec2 fsTexCoord;
 	out vec4 fragColor;
 	void main()
@@ -409,6 +412,7 @@ static const char s_charSelTextShader[] = R"glsl(
 		bool right = x >= 270.0 && y >= 66.0 && y < 334.0;
 		// the faces: 2 x 2 squares (x 24-143 / 144-263, rows 63-198 / 199-335). The selected one is in colour in the game: a
 		// square with coloured points (8 x 8 samples) is drawn whole from the game.
+		if (sb != 0 && x >= 21.0 && x < 268.0 && y >= 62.0 && y < 339.0) { fragColor = vec4(c.rgb, 1.0); return; }   // 12/21: the Spikers Battle four - all from the layer (and the picture's edges)
 		if (x >= 24.0 && x < 264.0 && y >= 63.0 && y < 336.0)
 		{
 			float x0 = x < 144.0 ? 24.0 : 144.0, y0 = y < 199.0 ? 63.0 : 199.0;
@@ -491,6 +495,8 @@ static const char s_scrollFragmentShader[] = R"glsl(
 void CRender2D::RenderFrameBottom(void)
 {
 	Setup2D(true);
+	if (m_sel8.on && DrawSel8())   // 12/22 (owner): Spikers Battle's select, all 8
+		return;
 	if (m_charSelOn && DrawTitle(2))   // 12/01 (owner): the character select screen = Config\CharSel.png (all of it, owner)
 	{
 		DrawCharSelText();   // 12/01 (owner): with the game's texts on it
@@ -634,6 +640,125 @@ bool CRender2D::DrawTitle(int idx)
 	return true;
 }
 
+// 12/22 (owner: a character select like Spikers Battle's, all 8 characters at once). The places are those of its 640 x 480 screen, the
+// pictures its own (sel8.bin, twice as large): white, the names drifting behind in grey, the title, 2 x 4 faces (dim, the chosen one bright in
+// the red frame), TIME and the seconds, the name below the figure - which is the game's own 3D, drawn after this.
+bool CRender2D::Sel8Available(void)
+{
+	if (m_sel8State == 0)
+	{
+		m_sel8State = -1;
+		if (FILE *f = SBFile("partover/sel8.bin"))
+		{
+			char id[4]; unsigned h[3];
+			if (fread(id, 1, 4, f) == 4 && !memcmp(id, "SEL8", 4) && fread(h, 4, 3, f) == 3 && h[2] == 47 && h[0] <= 4096 && h[1] <= 4096)
+			{
+				m_sel8W = (int)h[0]; m_sel8H = (int)h[1]; m_sel8Rect.resize(47 * 4); m_sel8Px.resize((size_t)h[0] * h[1] * 4);
+				if (fread(m_sel8Rect.data(), 4, m_sel8Rect.size(), f) == m_sel8Rect.size() && fread(m_sel8Px.data(), 1, m_sel8Px.size(), f) == m_sel8Px.size()) m_sel8State = 1;
+			}
+			fclose(f);
+		}
+	}
+	return m_sel8State > 0;
+}
+
+bool CRender2D::DrawSel8(void)
+{
+	if (!Sel8Available() || !m_xPixels || !m_yPixels) return false;
+	if (!m_sel8Prog)
+	{
+		static const char *vs = "#version 410 core\nuniform vec4 dst; uniform vec4 src; out vec2 uv;\n"
+			"void main() { vec2 p = vec2(float(gl_VertexID & 1), float(gl_VertexID >> 1)); uv = mix(src.xy, src.zw, p); gl_Position = vec4(mix(dst.xy, dst.zw, p), 0.0, 1.0); }\n";
+		static const char *fs = "#version 410 core\nuniform sampler2D tex1; uniform vec4 col; uniform vec4 off; in vec2 uv; out vec4 o;\n"	// off.w: 1 = the picture, 2 = its negative, 0 = plain colour
+			"void main() { vec4 c = off.w > 0.5 ? texture(tex1, uv) : vec4(1.0); if (off.w > 1.5) c.rgb = 1.0 - c.rgb; c *= col; o = vec4(clamp(c.rgb + off.rgb, 0.0, 1.0), c.a); }\n";
+		auto sh = [](GLenum t, const char *src) { GLuint s = glCreateShader(t); glShaderSource(s, 1, &src, nullptr); glCompileShader(s); return s; };
+		const GLuint v = sh(GL_VERTEX_SHADER, vs), f = sh(GL_FRAGMENT_SHADER, fs);
+		m_sel8Prog = glCreateProgram(); glAttachShader(m_sel8Prog, v); glAttachShader(m_sel8Prog, f); glLinkProgram(m_sel8Prog); glDeleteShader(v); glDeleteShader(f);
+		GLint ok = 0; glGetProgramiv(m_sel8Prog, GL_LINK_STATUS, &ok);
+		if (!ok) { m_sel8State = -1; return false; }
+		const char *u[5] = { "dst", "src", "col", "off", "tex1" };
+		for (int i = 0; i < 5; i++) m_sel8U[i] = glGetUniformLocation(m_sel8Prog, u[i]);
+		glGenTextures(1, &m_sel8Tex); glBindTexture(GL_TEXTURE_2D, m_sel8Tex);
+		glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, m_sel8W, m_sel8H, 0, GL_RGBA, GL_UNSIGNED_BYTE, m_sel8Px.data());
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+	}
+	unsigned vx = 0, vy = 0, vw = m_totalXPixels, vh = m_totalYPixels;
+	if (!m_config["WideScreen"].ValueAsDefault<bool>(false)) { vx = m_xOffset; vy = m_yOffset; vw = m_xPixels; vh = m_yPixels; }
+	const float visW = (float)vw * 640.0f / (float)m_xPixels, visH = (float)vh * 480.0f / (float)m_yPixels;	// Spikers Battle pixels in the view
+	if (m_aaTarget) glBindFramebuffer(GL_FRAMEBUFFER, m_aaTarget);
+	glViewport(vx, vy, vw, vh);
+	glUseProgram(m_sel8Prog);
+	glUniform1i(m_sel8U[4], 0);
+	glBindVertexArray(m_vao);
+	glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, m_sel8Tex);
+	glEnable(GL_BLEND); glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE);
+	auto quad = [&](int sp, float x, float y, float w, float h, float r, float g, float b, float a, float mode)	// sp -1: plain
+	{
+		glUniform4f(m_sel8U[0], (x - 320.0f) / (visW * 0.5f), (240.0f - y) / (visH * 0.5f), (x + w - 320.0f) / (visW * 0.5f), (240.0f - y - h) / (visH * 0.5f));
+		if (sp >= 0) { const unsigned *q = &m_sel8Rect[sp * 4]; glUniform4f(m_sel8U[1], q[0] / (float)m_sel8W, q[1] / (float)m_sel8H, (q[0] + q[2]) / (float)m_sel8W, (q[1] + q[3]) / (float)m_sel8H); }
+		glUniform4f(m_sel8U[2], r, g, b, a);
+		glUniform4f(m_sel8U[3], m_sel8.off[0], m_sel8.off[1], m_sel8.off[2], mode);
+		glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+	};
+	// 12/22 (owner: 6 x 2): cell = y * 6 + x; columns 0-3 the first 8 (sprites 0-7, names 23-30), 4-5 the third set (31-34, names 35-38)
+	// 12/22 (owner: 4 more): 8 x 2, columns 6-7 set 3 (39-42, names 43-46)
+	auto faceSp = [](int c) { const int x = c % 8, y = c / 8; return x < 4 ? y * 4 + x : x < 6 ? 31 + y * 2 + x - 4 : 39 + y * 2 + x - 6; };
+	auto nameSp = [](int c) { const int x = c % 8, y = c / 8; return x < 4 ? 23 + y * 4 + x : x < 6 ? 35 + y * 2 + x - 4 : 43 + y * 2 + x - 6; };
+	auto end = [&]() { glDisable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA); glBindVertexArray(0); glUseProgram(0); if (m_aaTarget) glBindFramebuffer(GL_FRAMEBUFFER, 0); return true; };
+	if (m_sel8.cont)	// 12/22 (owner: the continue too): over the stage, all 8 in one row where the game has its 4
+	{
+		const float k = 35.0f / 79.0f, y = m_sel8.contY - 32.0f;	// 12/22: 16 in the row
+		auto face = [&](int c)
+		{
+			const float x = 25.0f + c * 37.0f; const bool me = c == m_sel8.cell; const float g = me ? 1.0f : m_sel8.faces ? 0.64f : 0.35f;
+			quad(-1, x - 1, y - 1, 79 * k + 2, 126 * k + 2, 0.12f, 0.12f, 0.12f, 1, 0);
+			quad(faceSp(c), x, y, 79 * k, 126 * k, g, me ? 1.0f : g * 0.93f, me ? 1.0f : g * 0.87f, 1, me && m_sel8.flash ? 2.0f : 1.0f);
+			if (me) quad(8, x - 4.5f * k, y - 4.5f * k, 88 * k, 135 * k, 1, 1, 1, 1, 1);
+		};
+		for (int c = 0; c < 16; c++) if (c != m_sel8.cell) face(c);
+		if (m_sel8.cell >= 0) face(m_sel8.cell);
+		return end();
+	}
+	static const bool s_bg = DevEnv("PONMI_SELBG") != nullptr;	// dev: only green behind the figure (the source of the team pictures)
+	if (s_bg) { quad(-1, 320.0f - visW, 240.0f - visH, visW * 2, visH * 2, 0.0f, 1.0f, 0.0f, 1.0f, 0.0f); return end(); }
+	auto W = [&](int sp) { return m_sel8Rect[sp * 4 + 2] * 0.5f; }; auto H = [&](int sp) { return m_sel8Rect[sp * 4 + 3] * 0.5f; };
+	quad(-1, 320.0f - visW, 240.0f - visH, visW * 2, visH * 2, 0.99f, 0.995f, 0.985f, 1.0f, 0.0f);
+	// the names behind: name, y, size, speed (pixels a frame), start
+	static const struct { int n; float y, s, v, x0; } kBack[] = {
+		{ 5, 90, 1.9f, 0.55f, 0 }, { 0, 118, 1.35f, -0.35f, 300 }, { 5, 140, 2.4f, -0.8f, 520 }, { 7, 190, 1.5f, 0.45f, 700 }, { 3, 170, 1.7f, 0.7f, 150 },
+		{ 1, 235, 2.1f, -0.5f, 60 }, { 2, 262, 1.9f, 0.6f, 420 }, { 6, 285, 2.0f, -0.4f, 610 }, { 4, 330, 2.3f, 0.75f, 200 }, { 4, 356, 1.3f, -0.6f, 480 }, { 0, 400, 1.8f, 0.5f, 90 }, { 7, 425, 2.2f, -0.7f, 330 } };
+	const float left = 320.0f - visW * 0.5f;
+	for (const auto &k : kBack)
+	{
+		const float w = W(23 + k.n) * k.s, span = visW + w; float x = std::fmod(k.x0 + k.v * (float)m_sel8.frame, span); if (x < 0) x += span;
+		quad(23 + k.n, left - w + x, k.y, w, H(23 + k.n) * k.s, 0.78f, 0.79f, 0.78f, 0.55f, 1.0f);
+	}
+	quad(9, 27, 16, W(9), H(9), 0, 0, 0, 1, 1); quad(10, 237, 16, W(10), H(10), 0, 0, 0, 1, 1); quad(11, 298, 16, W(11), H(11), 0, 0, 0, 1, 1);
+	if (m_sel8.faces)
+	{
+		const float k = 0.55f;	// 12/22 (owner): 8 x 2, smaller
+		for (int c = 0; c < 16; c++)
+		{
+			const float x = 22.0f + (c % 8) * 47.0f, y = 106.0f + (c / 8) * 78.0f; const bool me = c == m_sel8.cell; const int sp = faceSp(c);
+			quad(-1, x - 1, y - 1, W(sp) * k + 2, H(sp) * k + 2, 0.12f, 0.12f, 0.12f, 1, 0);
+			quad(sp, x, y, W(sp) * k, H(sp) * k, me ? 1.0f : 0.64f, me ? 1.0f : 0.59f, me ? 1.0f : 0.55f, 1, me && m_sel8.flash ? 2.0f : 1.0f);
+		}
+		const int c = m_sel8.cell; if (c >= 0) quad(8, 22.0f + (c % 8) * 47.0f - 4.5f * k, 106.0f + (c / 8) * 78.0f - 4.5f * k, W(8) * k, H(8) * k, 1, 1, 1, 1, 1);
+	}
+	if (m_sel8.time >= 0)
+	{
+		quad(12, 23, 378, W(12), H(12), 0, 0, 0, 1, 1);
+		const int t = m_sel8.time % 100; float x = 138.0f;
+		if (t >= 10) { quad(13 + t / 10, x, 374, W(13 + t / 10), H(13 + t / 10), 0, 0, 0, 1, 1); x += 74.0f; }
+		quad(13 + t % 10, x + (68.0f - W(13 + t % 10)) * 0.5f, 374 + (95.0f - H(13 + t % 10)) * 0.5f, W(13 + t % 10), H(13 + t % 10), 0, 0, 0, 1, 1);
+	}
+	const int nm = m_sel8.cell >= 0 ? nameSp(m_sel8.cell) : 23; if (m_sel8.cell >= 0) quad(nm, 492.0f - W(nm) * 0.5f, 428, W(nm), H(nm), 0, 0, 0, 1, 1);
+	return end();
+}
+
 void CRender2D::DrawCharSelText(void)
 {
 	if (!m_cstShaderOk)
@@ -641,12 +766,14 @@ void CRender2D::DrawCharSelText(void)
 		m_cstShaderOk = true;
 		m_cstShader.LoadShaders(s_vertexShader, s_charSelTextShader);
 		m_cstShader.GetUniformLocationMap("tex1");
+		m_cstShader.GetUniformLocationMap("sb");
 	}
 	if (m_aaTarget)
 		glBindFramebuffer(GL_FRAMEBUFFER, m_aaTarget);
 	glViewport(m_xOffset - m_correction, m_yOffset + m_correction, m_xPixels, m_yPixels);   // the game's 4:3 place (not stretched)
 	m_cstShader.EnableShader();
 	glUniform1i(m_cstShader.uniformLocMap["tex1"], 0);
+	glUniform1i(m_cstShader.uniformLocMap["sb"], m_charSelSB ? 1 : 0);
 	glDisable(GL_BLEND);
 	glBindVertexArray(m_vao);
 	glActiveTexture(GL_TEXTURE0);
@@ -717,6 +844,7 @@ void CRender2D::RenderFrameTop(void)
 		DrawTitle(m_titleIdx);   // 12/01 (owner): under layer 0's text (layer 2 is left out of the top surface)
 	Setup2D(false);
 	DrawSurface(m_textureIDs[1]);
+	if (m_sel8.cont) DrawSel8();
 }
 
 

@@ -84,8 +84,11 @@ namespace HostScreen
   // An old setting STREAM or REMOTE reads as NETLINK (the default).
   static const char *const kModes[] = { "LOCAL", "BOT", "NETLINK" };
   enum { M_LOCAL, M_BOT, M_NETLINK };
-  static const char *const kBotChars[] = { "ORIGINAL", "SPIKE", "LINDA", "TENSHIN", "WHITE" };
-  static const char *const kBotFills[] = { "NO BOT", "ORIGINAL", "SPIKE", "LINDA", "WHITE", "TENSHIN" };
+  static const char *const kBotChars[] = { "ORIGINAL", "SPIKE", "LINDA", "TENSHIN", "WHITE", "GORN", "ALBERTO", "HIKARU", "FENGLI",
+    "RUDOLF", "RAPHAEL", "KITTY", "SHENLONG", "CHAMP", "TSUKA", "BULLET", "CLAY" };
+  static const char *const kBotFills[] = { "NO BOT", "ORIGINAL", "SPIKE", "LINDA", "WHITE", "TENSHIN", "GORN", "ALBERTO", "HIKARU", "FENGLI",
+    "RUDOLF", "RAPHAEL", "KITTY", "SHENLONG", "CHAMP", "TSUKA", "BULLET", "CLAY" };
+  static const int kBotCharN = (int) (sizeof(kBotChars) / sizeof(kBotChars[0])), kBotFillN = (int) (sizeof(kBotFills) / sizeof(kBotFills[0]));
   static const char *const kRoutes[] = { "FRONT MALL", "BACK MALL", "FRONT SHIP", "BACK SHIP" };
   static const char *const kRoutes2[] = { "OTHER SIDE", "TOY SHOP" };
   static const char *const kRoutes3[] = { "COURTYARD", "DIRECT" };
@@ -177,8 +180,8 @@ namespace HostScreen
               arr[key[n] - '0'] = k;
           return true;
         };
-        if (!pick("Mode", s_mode, kModes, 3) && !pick("BotChar", s_botChar, kBotChars, 5))
-          pick("BotFill", s_botFill, kBotFills, 6);
+        if (!pick("Mode", s_mode, kModes, 3) && !pick("BotChar", s_botChar, kBotChars, kBotCharN))
+          pick("BotFill", s_botFill, kBotFills, kBotFillN);
       }
     }
   }
@@ -438,7 +441,8 @@ namespace HostScreen
     return PonMiRoot() / d;
   }
 
-  // the slots (1..8) whose supermodel.exe runs now, as a bit mask (bit i = slot i)
+  // the slots (1..8) whose supermodel.exe runs now, as a bit mask (bit i = slot i);
+  // this host itself is not counted (12/17: the host started from 01 blocked SLOT 1)
   static int RunningNodes()
   {
     std::string exes[kMaxSlots + 1];
@@ -455,7 +459,7 @@ namespace HostScreen
     pe.dwSize = sizeof(pe);
     for (BOOL ok = Process32First(snap, &pe); ok; ok = Process32Next(snap, &pe))
     {
-      if (_stricmp(pe.szExeFile, "supermodel.exe") != 0)
+      if (_stricmp(pe.szExeFile, "supermodel.exe") != 0 || pe.th32ProcessID == GetCurrentProcessId())
         continue;
       HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID);
       if (!p)
@@ -609,7 +613,7 @@ namespace HostScreen
     if (Streamed(m))
     {
       // BOT on the slot: a bot plays it while nobody is connected (and its character)
-      static const char *const fillChars[] = { "", "", "spike", "linda", "white", "tenshin" };
+      static const char *const fillChars[] = { "", "", "spike", "linda", "white", "tenshin", "gorn", "alberto", "hikaru", "fengli" };
       aiChar = fillChars[s_botFill[i]];
       set("Streaming", "1");
       set("StreamMuteLocal", "1");
@@ -944,9 +948,9 @@ namespace HostScreen
       ImGui::SameLine(0, gap);
       const int m = running ? s_runMode[i] : s_mode[i];
       if (m == M_BOT)
-        PonUI::PillChoice("##char", &s_botChar[i], kBotChars, 5, pillW);
+        PonUI::PillChoice("##char", &s_botChar[i], kBotChars, kBotCharN, pillW);
       else if (Streamed(m))
-        PonUI::PillChoice("##fill", &s_botFill[i], kBotFills, 6, pillW);
+        PonUI::PillChoice("##fill", &s_botFill[i], kBotFills, kBotFillN, pillW);
       else
         ImGui::Dummy(ImVec2(pillW, 1));
       ImGui::EndDisabled();

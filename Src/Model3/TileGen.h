@@ -50,6 +50,7 @@ public:
 	void EnemyOverlay(const struct EnemyHud *hud, int x0);   // 11/25 ini EnemyHud
 	void SetSkyScroll(bool on, float loops, float lagLoops, float lagLines);                                   // 12/03 (owner): the stretched background moves with the 3D
 	void SetTitle(int idx);                                                    // 12/01 (owner): TEAM SPIKEOUT PRESENTS (layer 2) -> title_white.png
+	void SetSel8Hold(bool on) { m_sel8Hold = on; }
 	void SetCharSel(bool on);   // 12/01 (owner): the character select screen (bottom layers) -> CharSel.png
 	void SetGateMode(bool on, bool canStart) { m_gateMode = on; m_gateCanStart = canStart; }   // 12/01 (owner): 06 00 / 07 01 / 07 08 (closing, shown, can start) and 07 09 (opening)
 	void SetA88(bool on) { m_a88 = on; }   // 12/01 (owner): stage 7 area 88 - the face over the clouds (layer 3 above the 3D) stretched
@@ -340,6 +341,10 @@ private:
 	};
 
 	ColourOffsetRegister m_colourOffsetRegs[2];
+	void TeamScan(void);	// 12/22: the screens after joining a running game (THE NEW TEAM, GAME SELECT)
+	struct { bool on = false, big = false, mid = false; int n = 0; int row[3] = {}; int own = -1; int body[3] = {}, sb[3] = {}; int gn = 0; struct { int x, y, body; } g[32]; } m_team;
+	bool m_sel8Hold = false;	// 12/22: the gate is closing over our select
+	bool m_sbSel = false;	// 12/21: the first character select shows the Spikers Battle four
 	bool m_titleSkipL2 = false;   // 12/01 (owner): layer 2 not drawn - our title picture shows instead
 	bool m_gateMode = false, m_gateCanStart = false, m_gateLatch = false;   // 12/01 (owner): the gate (layer 0) -> title_gate.png
 	bool m_a88 = false;

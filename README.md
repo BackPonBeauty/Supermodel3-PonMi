@@ -7,12 +7,14 @@
 **Start a host in the launcher, pick a slot in the lobby, and play.**
 **StreamReceiver, XinputReceiver and ViGEmBus are no longer needed.**
 
-> Build 20261216 / PonLuncher 3.0.6
+> Build 20261223 / PonLuncher 3.0.6
 
 ---
 
 ## 🆕 What's new
 
+- **Next release** — **support for 12 additional characters** in Spikeout Final Edition, when a character file (`sbchars.pak`) stands beside `spikeofe.zip`. The file is **not included** and holds game data, so please do not share it; without it the game has its own four characters. In link play every player must have the same file, or nobody: a player with it and one without it cannot join each other. Most of their "thanks / help / sorry" lines are synthetic speech (preset speakers of Qwen3-TTS, Apache-2.0), not recordings or copies of the actors
+- **20261223** — online slots are **NETLINK only**: the STREAM (video) slots are gone, so every player needs their own ROM (lines below that mention STREAM slots describe older releases). Hold **Start for 5 seconds** during play to put your own player down. Steadier 57.5 frames per second, more reliable link start-up, and bots that use doors which open by themselves
 - **NETLINK (new in 20261123)** — a second way to join over the internet: instead of video, the host sends the link data, and the client runs the game itself from its own ROM. Low latency (button → game about 22–24 ms on a nearby connection with NET BUFFER 1) and little traffic (about 20–50 kbit/s). In the lobby NETLINK slots are blue. Players without the ROM can still join the STREAM slots. Since 20261129: about 20 ms less from button to screen — the host sends each frame's inputs ahead of the rest of the link data, and the client starts the frame as soon as they arrive
 - **Spikeout Final Edition with up to 8 players** (2–8 links). Bots can play the cabinets nobody is using
 - **The client is the same supermodel.exe** — no StreamReceiver. Start it with `-lobby` and it opens straight in the lobby
@@ -25,7 +27,7 @@
 - **Automatic port forwarding with UPnP** — in most homes no router setup is needed
 - **NVENC (NVIDIA) without the CUDA Toolkit** — the NVIDIA driver is enough. On other GPUs the stream is encoded with FFmpeg (x264 / x265, CPU)
 - **H.264 / H.265** video, Opus audio
-- **Anti-abuse** — disconnect after 3 minutes without input, host-side kick, one client per PC, one PonLuncher per PC, one slot per Discord account, old versions cannot connect
+- **Anti-abuse** — disconnect after 3 minutes without input, host-side kick, one PonLuncher per PC, one slot per Discord account, old versions cannot connect
 - **Satellite node 09** (new in 20261120) — a spectator cabinet that shows one player after another, from the link data alone, with its own overlay (title, the player's name and life bar, STAGE - AREA, bosses with their names and life bars, a scrolling ticker). Since 20261121: the followed player's name in its HUD colour, allies on the left with their colours (`_BOT` on bot cabinets), `LOADING...` during joins and area / stage changes, and the timer held at 99 so the satellite never times out. Since 20261122: the camera is the game's own camera moved over to the shown player, following smoothly and gliding to the next one without going through walls; while a boss is out it shows the boss (every 10 s the next boss), with all 8 players in the ally list and ⚡ marks for their specials; the satellite also changes the cabinet it copies mid-game (only while the link is quiet and both players are alive). Since 20261125: the ally list on the left shows every player, the followed one too; the ticker reads `Welcome to PonMi's SPIKEOUT FE 8-Link ONLINE SYSTEM. ::: Current status Difficulty … ::: Stage …: Area … ::: …/… Player(s) ...` (the difficulty from slot 1's NVRAM); the overlay text has the font's dark edge on top as well
 - **Name tags (20261205)** — each player's name over their head (Discord name, or `CHARACTER_BOT` on bot cabinets), in the colour of their costume (black costumes in grey). Shown in the window, the stream picture, on the satellite and on NETLINK clients; **F4** turns them on / off. Since 20261206: a small HP bar under each name (green, yellow under 50 %, red under 25 %) and the special stock as small lightning marks
 - **WATCH (20261205)** — up to 4 spectators per host can watch from the lobby (entry ticket over the internet; TCP 55034, opened with UPnP)

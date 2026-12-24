@@ -174,6 +174,7 @@ struct Model
 	int textureOffsetX = 0;
 	int textureOffsetY = 0;
 	int page = 0;
+	int colour = 0;		// 12/21 Spikers Battle characters: the player's costume colour 0-7 (texture banks 6-9)
 
 	//matrices
 	float modelMat[16];

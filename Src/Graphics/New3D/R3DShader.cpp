@@ -150,6 +150,13 @@ bool R3DShader::LoadShader(const char* vertexShader, const char* fragmentShader)
 	m_locTextureBank[1]		= glGetUniformLocation(m_shaderProgram, "textureBank[1]");
 	m_locTextureBank[2]		= glGetUniformLocation(m_shaderProgram, "textureBank[2]");
 	m_locTextureBank[3]		= glGetUniformLocation(m_shaderProgram, "textureBank[3]");
+	m_locTextureBank[4]		= glGetUniformLocation(m_shaderProgram, "textureBank[4]");
+	m_locTextureBank[5]		= glGetUniformLocation(m_shaderProgram, "textureBank[5]");	// 12/21 second Spikers Battle sheet
+	m_locTextureBank[6]		= glGetUniformLocation(m_shaderProgram, "textureBank[6]");	// 12/21 their clothes, 2 colours a sheet
+	m_locTextureBank[7]		= glGetUniformLocation(m_shaderProgram, "textureBank[7]");
+	m_locTextureBank[8]		= glGetUniformLocation(m_shaderProgram, "textureBank[8]");
+	m_locTextureBank[9]		= glGetUniformLocation(m_shaderProgram, "textureBank[9]");
+	for (int i = 10; i < 14; i++) m_locTextureBank[i] = glGetUniformLocation(m_shaderProgram, ("textureBank[" + std::to_string(i) + "]").c_str());	// 12/22 the third set's clothes
 	m_locTexturePage		= glGetUniformLocation(m_shaderProgram, "texturePage");
 	m_locTexture1Enabled	= glGetUniformLocation(m_shaderProgram, "textureEnabled");
 	m_locTexture2Enabled	= glGetUniformLocation(m_shaderProgram, "microTexture");
@@ -258,6 +265,9 @@ void R3DShader::SetMeshUniforms(const Mesh* m)
 		glUniform1i(m_locTextureBank[1], 1);
 		glUniform1i(m_locTextureBank[2], 2);
 		glUniform1i(m_locTextureBank[3], 3);
+		glUniform1i(m_locTextureBank[4], 4);
+		glUniform1i(m_locTextureBank[5], 5);
+		for (int i = 6; i < 14; i++) glUniform1i(m_locTextureBank[i], i);
 	}
 
 	if (m_dirtyMesh || m->textured != m_textured1) {
@@ -275,6 +285,8 @@ void R3DShader::SetMeshUniforms(const Mesh* m)
 		// slot 4-7 costume, stored in the ghost pages (banks 2-3) by Real3D - see CReal3D::UploadTexture.
 		int pg = m->page ^ m_transPage;
 		if (g_texGhost && m->textured && (m->x + m_transX) >= 1024 && ((m->y + m_transY) & 1023) >= 512) pg += 2;
+		if (m->page >= 4) pg = m->page;	// 12/20: Spikers Battle textures (partover), no slot offset
+		if (m->page == 6 || m->page == 10) pg += m_modelColour >> 1;	// 12/21: clothes - the player's colour, two 1024x1024 cells a bank
 		if (g_texLog && m->textured) SpikeoutTexLog(m, m->x + m_transX, m->y + m_transY, pg, pg >= 2);
 		if (m_dirtyMesh || pg != m_texturePage) {
 			glUniform1i(m_locTexturePage, pg);
@@ -299,6 +311,7 @@ void R3DShader::SetMeshUniforms(const Mesh* m)
 		m_baseTexInfo[2] = m->width;
 		m_baseTexInfo[3] = m->height;
 
+		if (m->page >= 4) glUniform4i(m_locBaseTexInfo, m->x + (m->page == 6 || m->page == 10 ? (m_modelColour & 1) * 1024 : 0), m->y, m->width, m->height); else
 		glUniform4i(m_locBaseTexInfo, (m->x + m_transX), (m->y + m_transY), m->width, m->height);
 	}
 
@@ -453,6 +466,7 @@ void R3DShader::SetModelStates(const Model* model)
 	m_transX = model->textureOffsetX;
 	m_transY = model->textureOffsetY;
 	m_transPage = model->page;
+	m_modelColour = model->colour & 7;
 
 	// reset texture values
 	for (auto& i : m_baseTexInfo) { i = -1; }

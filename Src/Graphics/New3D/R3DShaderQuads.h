@@ -21,6 +21,10 @@
 #ifndef _R3DSHADERQUADS_H_
 #define _R3DSHADERQUADS_H_
 
+#ifndef R3D_TEXBANKS
+#define R3D_TEXBANKS "14"	// 12/20 dev: banks 4-5 = Spikers Battle textures for the partover replacement, 6-9 their clothes in 8 colours
+#endif
+
 static const char* vertexShaderR3DQuads = R"glsl(
 
 #version 410 core
@@ -259,7 +263,7 @@ static const char* fragmentShaderR3DQuads = R"glsl(
 
 #version 410 core
 
-uniform usampler2D textureBank[4];			// entire texture sheet
+uniform usampler2D textureBank[)glsl" R3D_TEXBANKS R"glsl(];			// entire texture sheet
 
 // texturing
 uniform bool	textureEnabled;

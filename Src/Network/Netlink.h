@@ -58,7 +58,8 @@ bool NetlinkClientWaitSettings(const std::string &host, int port, int timeoutMs,
 // with its settings. The state then goes zlib'ed ('N','L','S','2', u32 packed, u32 raw, data), and the ring data
 // as chunks: u32 packed size + one zlib stream (Z_SYNC_FLUSH each) of u8 type (0 bytes, 1 XOR with the last
 // frame) + payload - about 0.13 Mbps for an 8-link instead of 11.3.
-void NetlinkSetIdentity(const std::string &game, const std::vector<std::pair<const uint8_t *, size_t>> &romParts);
+// chars (12/24): the version of the additional characters' data in use (Model3/SBPack.h), 0 = none. It must be the same too.
+void NetlinkSetIdentity(const std::string &game, const std::vector<std::pair<const uint8_t *, size_t>> &romParts, unsigned chars);
 // 11/24 (owner): the joining timeline - "[NLT hh:mm:ss.mmm +<ms since this process started>] text" to the log
 // (and the console). Host and client logs line up by the wall clock.
 void NetlinkTime(const char *fmt, ...);

@@ -93,7 +93,12 @@ public:
 	void SetSkyScroll(bool on, float loops, float lagLoops, float lagLines) { m_skyScrollOn = on; m_skyScrollU = loops; m_skyLagU = lagLoops; m_skyLagV = lagLines; }   // 12/03 (owner): the stretched background moves with the 3D
 	bool TitleAvailable(int idx);                                // 12/01 (owner): picture idx (0 title_white.png, 1 title_yellow.png, 2 CharSel.png) found (loaded on the first ask)
 	void SetTitle(int idx) { m_titleIdx = idx; }                 // -1 = none
+	// 12/22 (owner: a character select like Spikers Battle's): all 8 at once from partover/sel8.bin (spkrbtl_work/sel8_gen.py)
+	struct Sel8 { bool on = false, faces = false, flash = false, cont = false; float contY = 0.0f; int cell = 0, time = -1; unsigned frame = 0; float off[3] = {}; };
+	bool Sel8Available(void);
+	void SetSel8(const Sel8 &s) { m_sel8 = s; }
 	void SetCharSel(bool on) { m_charSelOn = on; }
+	void SetCharSelSB(bool on) { m_charSelSB = on; }	// 12/21: the faces are all the game layer's (the Spikers Battle four)
 	void SetGate(bool on, int top, int bottom, bool full) { m_gateOn = on; m_gateTop = top; m_gateBot = bottom; m_gateFull = full; }   // 12/01 (owner): the gate before a game -> title_gate.png               // 12/01 (owner): the character select screen (bottom layers) -> CharSel.png
 	void SetTitleOffset(float r, float g, float b) { m_titleOff[0] = r; m_titleOff[1] = g; m_titleOff[2] = b; }
 	void SetGateOffset(float r, float g, float b) { m_gateOff[0] = r; m_gateOff[1] = g; m_gateOff[2] = b; }   // 12/01 (owner): layers 2 / 3 colour offset (fades)
@@ -239,6 +244,15 @@ private:
 	bool   DrawTitle(int idx);
 	int    m_titleIdx = -1;
 	bool   m_charSelOn = false;
+	bool   m_charSelSB = false;
+	Sel8   m_sel8;
+	bool   DrawSel8(void);
+	int    m_sel8State = 0;                  // 0 not tried, 1 there, -1 none
+	std::vector<unsigned char> m_sel8Px;
+	std::vector<unsigned> m_sel8Rect;        // x, y, w, h of every sprite
+	int    m_sel8W = 0, m_sel8H = 0;
+	GLuint m_sel8Tex = 0, m_sel8Prog = 0;
+	GLint  m_sel8U[5] = {};
 	void   DrawCharSelText(void);            // 12/01 (owner): the game's texts on CharSel.png
 	bool   m_cstShaderOk = false;
 	GLSLShader m_cstShader;

@@ -29,7 +29,8 @@
 #include "Stream/Protocol.h"
 #include "Netlink.h"
 #include <mutex>
-struct SpkSegName1 { bool ok, bot; char name[128]; uint8_t av[25]; };   // 12/11: av = +0x2DC, the Discord avatar   // 12/05: the name tags (Model3.cpp reads these under g_spkSegNamesMx)
+struct SpkSegName1 { unsigned char link, body; unsigned short game;	// 12/22: the link state (+4), the game (+0x3C), the body + 1 (SBChars)
+ bool ok, bot; char name[128]; uint8_t av[25]; uint8_t sb; };   // 12/20 sb: +0x2F8 SBChars (Model3.cpp)   // 12/11: av = +0x2DC, the Discord avatar   // 12/05: the name tags (Model3.cpp reads these under g_spkSegNamesMx)
 struct SpkSegNames { unsigned seq; SpkSegName1 n[8]; };
 extern std::mutex g_spkSegNamesMx;
 extern SpkSegNames g_spkSegNames;
@@ -337,6 +338,9 @@ Result CSimNetBoard::Init(uint8_t* netRAMPtr, uint8_t* netBufferPtr)
 	if (!m_server)
 		return ErrorLog("Net board requires the network server.");
 	m_link = std::make_unique<CNetBoardLink>(m_server, addr_out, port_out);
+	// 12/21 (owner: "the link does not form"): Main.cpp leaves the start to us - listening before the link's handlers were
+	// there, a neighbour's first message was refused as unknown, the connection closed and the ring never closed
+	m_server->Start();
 
 	return Result::OKAY;
 }
@@ -1177,6 +1181,9 @@ static void SpkSegName(const char *seg, size_t size, int node, SpkSegNames &out)
 	}
 	for (size_t i = 0; i < 25 && found + 0x2DC + i < sz; i++)
 		e.av[i] = at(found + 0x2DC + i);
+	if (((uint32_t)at(found + 0x2F8) << 8 | at(found + 0x2F9)) == 0x5342u)	// 12/20 SBChars: "SB", then 0 / 1
+	{ e.sb = at(found + 0x2FB) & 3; e.body = at(found + 0x2FA) & 15; }	// 12/22 (owner: the new four came as the old ones on the others): 2 = the third set
+	e.link = at(found + 4); e.game = (unsigned short) (at(found + 0x3C) << 8 | at(found + 0x3D));
 }
 static void SpkSegNamesPublish(const SpkSegNames &s)
 {

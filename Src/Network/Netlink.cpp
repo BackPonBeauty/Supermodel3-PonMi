@@ -351,6 +351,13 @@ namespace
       if (a != b)
         return std::string("different ") + what[i] + " (host " + a.substr(0, 16) + ", client " + b.substr(0, 16) + ")";
     }
+    // 12/24 (owner): the additional characters' moves and hits come from sbchars.pak, so with it on one side only the worlds
+    // would part. Both have the same one, or neither has it. (A player or a spectator; "0" = none)
+    const std::string mine = Field(s_identity, "chars"), other = Field(theirs, "chars");
+    if (mine != other)
+      return other == "0" ? "this host plays with the additional characters - sbchars.pak is needed to join" :
+             mine == "0"  ? "this host plays without the additional characters - take sbchars.pak out of the ROM folder to join" :
+                            "different sbchars.pak (host " + mine + ", client " + other + ")";
     return std::string();
   }
 
@@ -1240,7 +1247,7 @@ const char *const kNetlinkGameKeys[] = {
   "NetlinkBuffer" };   // 11/23 (owner): not a game value - the host's launcher picks how many frames the client keeps in hand
 const int kNetlinkGameKeyCount = (int) (sizeof(kNetlinkGameKeys) / sizeof(kNetlinkGameKeys[0]));
 
-void NetlinkSetIdentity(const std::string &game, const std::vector<std::pair<const uint8_t *, size_t>> &romParts)
+void NetlinkSetIdentity(const std::string &game, const std::vector<std::pair<const uint8_t *, size_t>> &romParts, unsigned chars)
 {
   Sha256 exe;
   char path[MAX_PATH] = {};
@@ -1261,8 +1268,8 @@ void NetlinkSetIdentity(const std::string &game, const std::vector<std::pair<con
     if (p.first && p.second)
       rom.Add(p.first, p.second);
   }
-  s_identity = "ver=" + std::to_string(kProtoVersion) + "\ngame=" + game + "\nexe=" + exe.Hex() + "\nrom=" + rom.Hex() + "\n";
-  printf("[Netlink] Identity: %s exe %s rom %s\n", game.c_str(), Field(s_identity, "exe").substr(0, 12).c_str(), Field(s_identity, "rom").substr(0, 12).c_str());
+  s_identity = "ver=" + std::to_string(kProtoVersion) + "\ngame=" + game + "\nexe=" + exe.Hex() + "\nrom=" + rom.Hex() + "\nchars=" + std::to_string(chars) + "\n";
+  printf("[Netlink] Identity: %s chars %u exe %s rom %s\n", game.c_str(), chars, Field(s_identity, "exe").substr(0, 12).c_str(), Field(s_identity, "rom").substr(0, 12).c_str());
 }
 
 bool NetlinkHostStart(int port, const std::string &settings)

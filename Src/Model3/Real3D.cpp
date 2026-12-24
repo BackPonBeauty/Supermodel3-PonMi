@@ -880,6 +880,7 @@ static constexpr unsigned decode8x2[16] =
 ******************************************************************************/
 
 bool g_costumeSwap = false;
+int g_spkSlotTex[8][3] = {};	// 12/20: slot -> costume place (page, x, y), set by Model3.cpp (CostumeSwap)
 
 bool g_costumeSpikeJr = false;                        // 11/23 SpikeJr=1: every Jr (Spike) in the 1P colour - no new colours for Spike
 static uint32_t s_csHdr[8][10];                       // slot 0-7 piece headers (11/14 col8: was 4-7)

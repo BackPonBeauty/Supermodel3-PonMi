@@ -212,7 +212,12 @@
  *
  */
 
+#include <unordered_map>
+#include "Arena.h"
+#include "Model3/SBPack.h"
+#include "DevEnv.h"
 #include "Model3.h"
+#include "SBTeam.h"
 
 #include <chrono>
 #include <system_error>
@@ -374,6 +379,308 @@ void SpikeoutSetNetlinkClientName(const std::string &name)
 static float g_nameTagHeight = 0.6f;   // ini NameTagHeight (12/05 owner: "a bit higher" 0.4 -> 0.6): the top of the head, this far above the Rob's position (y up; 12/05 measured: 0.4 = the hair); the tag goes a few pixels above it on the screen (Main.cpp)
 static int g_spikeoutAIChar = -1;   // AIChar (11/14): the character a bot picks on a new session's select screen - 0 Spike,
                                     // 1 White, 2 Linda, 3 Tenshin (or the names); -1 / empty = whatever the cursor is on
+// 12/20 (owner: "8 characters on the select screen, in link play too"): SBChars - Spikers Battle's Gorn, Alberto, Hikaru and
+// Fengli drawn on Spikeout's Spike, White, Linda and Tenshin (their bones and moves). On the character select Shift switches
+// this cabinet between the two (the renderer shows the pick at once); Beat picks as before. The choice goes into our own link
+// record +0x2F8 ("SB" 0x5342 in the high half, 1 = Spikers Battle; the game never reads +0x230..+0x2FF), so every linked
+// cabinet draws that player the same; g_sbSlot[slot] is the result for the renderer (New3D.cpp, which tells the slot by
+// the costume's texture offset). A bot takes AIChar gorn / alberto / hikaru / fengli (or 4-7).
+bool g_sbChars = false;
+static UINT8 s_sbOwn = 0;
+static int g_sbBotPick = 0;
+static bool g_sbForceAll = false;	// SBForceAll=1 (dev): every slot drawn as Spikers Battle
+volatile UINT8 g_sbColour[8] = {};	// 12/21: the players' costume colours 0-7, for the renderer (texture banks 6-9)
+volatile INT16 g_sbHand[8][2] = { { -1, -1 }, { -1, -1 }, { -1, -1 }, { -1, -1 }, { -1, -1 }, { -1, -1 }, { -1, -1 }, { -1, -1 } };	// 12/22: the new characters' hand shapes (SBGripTick): -1 none, else shape | 0x100 pointing hand
+volatile UINT8 g_sbSlot[8] = {};
+volatile UINT8 g_sbBody[8] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };	// 12/22: the players' bodies 0-3 for the mini map's icons (New3D.cpp); 0xFF = not in play
+volatile float g_sbPos[8][3] = {}; volatile int g_sbSelf = 0;	// and their places, and the own slot
+volatile int g_sbSelect = -1;	// on the select screen: our own choice (the renderer shows it on every character there); -1 elsewhere
+volatile int g_sbHudChar = -1;	// 12/20: the HUD's player (own node) is a Spikers Battle character: its Spikeout body (0 Spike, 1 White, 2 Linda,
+				// 3 Tenshin) - TileGen draws partover/hud_face_N / hud_name_N over the face and name tiles; -1 = none
+// 12/20: the name of slot s's character when it is a Spikers Battle one (ch = its Spikeout body 0-3), else nullptr
+static const char *SBCharName(unsigned ch, unsigned slot)
+{
+	static const char *const kSB[3][4] = { { "GORN", "ALBERTO", "HIKARU", "FENGLI" }, { "RUDOLF", "RAPHAEL", "KITTY", "SHENLONG" }, { "CHAMP", "TSUKA", "BULLET", "CLAY" } };	// 12/22: set 2
+	return (slot < 8 && ch <= 3 && g_sbSlot[slot]) ? kSB[(g_sbSlot[slot] - 1) % 3][ch] : nullptr;
+}
+static void SpikeoutSBCharsTick(UINT8 *ram);
+static bool Sel8Test(); extern volatile int g_sel8Cell, g_cont8Row; extern volatile bool g_sel8On;
+static void SpikeoutSBInput(const UINT8 *ram, UINT8 &data);
+// 12/21 (owner: "port the moves"): partover/sbmot_N.bin (N = body 0 Spike/Gorn, 1 White/Alberto, 2 Linda/Hikaru, 3 Tenshin/
+// Fengli; made by spkrbtl_work/sb2spk.py) holds Spikers Battle motions converted to Spikeout's motion format, each one standing
+// in for a Spikeout motion id and retimed to that motion's length (so the game's timing does not change). They go into an
+// empty part of CROM bank 12 (0xFF614000-0xFF7FBFFF, all 0xFF in the ROM; the motions live in that bank) with an own copy
+// of the motion table per character. When the game loads the table's address (lwz from 0xFFB00008) while r14 - the object
+// being animated - is a player who is a Spikers Battle character, Read32 gives that character's copy instead.
+// File: 'SBM1', u32 n, u32 base, u32 len, n x (u32 motion id, u32 p0..p5), then len bytes (big-endian) for 'base'.
+// 12/21 (owner: throws): ids 3401... = the thrown one's motions (any object plays them), so the tables are longer than the ROM's
+// 3400 entries and table 4 = the ROM's own motions + those, for everybody who is not a Spikers Battle player.
+static const UINT32 kSBMotMax = 3500;
+// 12/22 (owner: SB's motions for the new four): index = set 2 ? 4 + body : body; [8] = everybody else. The tables moved to the empty fixed
+// CROM 0xFF8A0000 (bank 12 holds the motions of both sets: set 1 0xFF620000-0xFF751000, set 2 from 0xFF751000; partover/v2/sbmot_N.bin).
+// set 3 (Champ Tsuka Bullet Clay, partover/v3): 8 + body; its motions in the gaps of the others, its hits and tables further on in the empty CROM
+static const int kSBSets = 12;
+static UINT32 g_sbMotTab[kSBSets + 1] = {};
+static UINT8 g_sbMotHas[kSBSets][3401];
+static const char *SBSetFile(char *nm, size_t sz, int c, const char *what);
+static int SBSetIdx(unsigned slot, unsigned body) { const UINT8 v = slot < 8 ? g_sbSlot[slot] : 0; return body > 3 || !v || v > 3 ? -1 : (v - 1) * 4 + (int) body; }	// motion id has a Spikers Battle stand-in (for the first-use log line)
+static const char *SBDataDir() { const char *e = DevEnv("PONMI_SBDIR"); return e && strlen(e) < 200 ? e : "partover"; }	// TEMP 12/21: test data
+static const char *SBSetFile(char *nm, size_t sz, int c, const char *what) { snprintf(nm, sz, "%s%s/%s_%d.bin", SBDataDir(), c < 4 ? "" : c < 8 ? "/v2" : "/v3", what, c & 3); return nm; }	// c = set x 4 + body
+static void SBMotLoad(UINT8 *crom)
+{
+	UINT8 *bank = crom + 0x800000 + 12 * 0x800000;
+	for (int i = 0x614000; i < 0x7FC000; i += 0x1000)
+		if (bank[i] != 0xFF || bank[i + 0x7FF] != 0xFF) { printf("SB motions: CROM bank 12 is not empty at %X - not used\n", i); return; }
+	for (int i = 0x0A0000; i < 0x0A0000 + (kSBSets + 1) * 0x15000; i++)
+		if (crom[i] != 0xFF) { printf("SB motions: the fixed CROM is not empty at %X - not used\n", i); return; }
+	auto tabOf = [&](int c) { return crom + 0x0A0000 + c * 0x15000; };	// 3500 x 24 = 0x14820 each
+	for (int c = 0; c <= kSBSets; c++)
+	{
+		for (UINT32 i = 0; i < kSBMotMax; i++)	// an id nobody filled in = motion 1
+			memcpy(tabOf(c) + i * 24, crom + 0x300010 + (i < 3400 ? i : 0) * 24, 24);
+	}
+	g_sbMotTab[kSBSets] = 0xFF8A0000 + kSBSets * 0x15000;
+	for (int c = 0; c < kSBSets; c++)
+	{
+		char nm[260]; SBSetFile(nm, sizeof(nm), c, "sbmot");
+		FILE *f = SBFile(nm);
+		if (!f) continue;
+		UINT32 h[4] = {};
+		if (fread(h, 4, 4, f) != 4 || h[0] != 0x314D4253 || h[1] > 3400 || h[2] < 0xFF614000 || h[2] + h[3] > 0xFF7FC000) { fclose(f); printf("SB motions: %s is not valid\n", nm); continue; }
+		const UINT32 tab = 0xFF8A0000 + c * 0x15000;
+		for (UINT32 i = 0; i < h[1]; i++)
+		{
+			UINT32 e[7];
+			if (fread(e, 4, 7, f) != 7) break;
+			if (e[0] >= 1 && e[0] <= 3400) { memcpy(tabOf(c) + (e[0] - 1) * 24, &e[1], 24); g_sbMotHas[c][e[0]] = 1; }
+			else if (e[0] > 3400 && e[0] <= kSBMotMax)
+				for (int k = 0; k <= kSBSets; k++) memcpy(tabOf(k) + (e[0] - 1) * 24, &e[1], 24);
+		}
+		for (UINT32 j = 0; j < h[3]; j++)
+		{
+			const int b = fgetc(f);
+			if (b < 0) break;
+			bank[((h[2] & 0x7FFFFF) + j) ^ 3] = (UINT8) b;
+		}
+		fclose(f);
+		g_sbMotTab[c] = tab;
+		printf("SB motions: set %d body %d, %u motions\n", c / 4 + 1, c & 3, h[1]);
+	}
+}
+// 12/21 (owner: "the rest of the moves too"): Spikeout's move scripts (byte code 0xFFF12000-0xFFF2A000, one block per character) with the
+// strings of the four Spikers Battle characters: partover/sbscr_N.bin (spkrbtl_work/sbscript.py) = 'SBC1', u32 n, n x (u32
+// address, u32 bytes, data). New code goes to the empty CROM 0xFF88F000 + N * 0x400; the rest are bytes that only a player who
+// is that character reads in place of the ROM's (r14 = the player, all through the interpreter).
+static std::unordered_map<UINT32, UINT8> g_sbScr[kSBSets];	// 12/24: every set (Raphael has strings of his own too)
+static UINT32 g_sbScrLo = 0xFFFFFFFFu, g_sbScrHi = 0;
+static void SBScrLoad(UINT8 *crom)
+{
+	for (int c = 0; c < kSBSets; c++)
+	{
+		char nm[260]; SBSetFile(nm, sizeof(nm), c, "sbscr");
+		FILE *f = SBFile(nm);
+		if (!f) continue;
+		UINT32 h[2] = {}, e[2];
+		if (fread(h, 4, 2, f) == 2 && h[0] == 0x31434253 && h[1] <= 200)
+			for (UINT32 i = 0; i < h[1] && fread(e, 4, 2, f) == 2 && e[1] <= 0x400; i++)
+				for (UINT32 k = 0; k < e[1]; k++)
+				{
+					const UINT32 a = e[0] + k; const int b = fgetc(f);
+					if (b < 0) break;
+					if (a >= 0xFF88F000u && a < 0xFF890000u) crom[(a & 0x7FFFFF) ^ 3] = (UINT8) b;
+					else if (a >= 0xFFF12000u && a < 0xFFF2A000u) { g_sbScr[c][a] = (UINT8) b; g_sbScrLo = std::min(g_sbScrLo, a); g_sbScrHi = std::max(g_sbScrHi, a); }
+				}
+		fclose(f);
+	}
+}
+// n bytes at addr as this player reads them; false = nothing of ours there
+static bool SBScrRead(const UINT8 *ram, UINT8 *crom, UINT32 addr, int n, UINT32 &out)
+{
+	static bool s_loaded = false;
+	if (!s_loaded) { s_loaded = true; SBScrLoad(crom); }
+	if (addr + n <= g_sbScrLo || addr > g_sbScrHi) return false;
+	const UINT32 r14 = ppc_get_gpr(14);
+	if (r14 < 0x1A0000 || r14 >= 0x1C0000 || (r14 & 0x3FFF) || !g_sbSlot[(r14 - 0x1A0000) >> 14]) return false;
+	const int ch = SBSetIdx((r14 - 0x1A0000) >> 14, ram[(r14 + 0x3F00) ^ 3]);
+	if (ch < 0 || g_sbScr[ch].empty()) return false;
+	bool any = false; UINT32 v = 0;
+	for (int k = 0; k < n; k++)
+	{
+		const auto it = g_sbScr[ch].find(addr + k);
+		if (it != g_sbScr[ch].end()) any = true;
+		v = v << 8 | (it != g_sbScr[ch].end() ? it->second : crom[((addr + k) & 0x7FFFFF) ^ 3]);
+	}
+	if (any) out = v;
+	return any;
+}
+// 12/21 (owner: the lose pose when nobody touches the lever for a while): it stands in for the game's warming-up and tired
+// motions. The game also starts the warming-up one on the character select and as a stage begins (no wait before it): there the
+// player keeps the body's own. Told apart by how long the motion before it - the stance - had lasted (it waits 200 frames or more).
+static unsigned s_sbPrevM[8] = {}; static UINT32 s_sbPrevF[8] = {}; static bool s_sbIdleOk[8] = {};
+static bool SBIdleMotion(unsigned m) { return m == 1044 || m == 2561 || m == 2486 || m == 751 || m == 3337 || m == 3338; }
+static bool SpikeoutInStage(const UINT8 *ram);
+static bool g_bjEnemy = false;	// TEMP 12/22
+static void SBIdleTick(const UINT8 *ram)	// once a frame
+{
+	const bool stage = SpikeoutInStage(ram);
+	for (unsigned k = 0; k < 8; k++)
+	{
+		const unsigned m = *(const UINT16 *) &ram[(0x1A003C + k * 0x4000) ^ 2];
+		if (m != s_sbPrevM[k] || !stage || ram[(0x1A1E0D + k * 0x4000) ^ 3] == 0) { s_sbPrevM[k] = m; s_sbPrevF[k] = g_ppcTraceFrame; }	// (+0x1E0D 0 = not in play yet: the loading and the map; the stance runs there too)
+	}
+}
+static bool SBIdleLose(unsigned nd)	// node nd (0-7) is in, or just starting, an idle motion: the lose pose?
+{
+	if (!SBIdleMotion(s_sbPrevM[nd])) s_sbIdleOk[nd] = g_ppcTraceFrame - s_sbPrevF[nd] >= 100;
+	return s_sbIdleOk[nd];
+}
+static UINT32 SBMotTable(const UINT8 *ram, UINT8 *crom)
+{
+	static bool s_loaded = false;
+	if (!s_loaded) { s_loaded = true; SBMotLoad(crom); }
+	const UINT32 r14 = ppc_get_gpr(14);
+	if (r14 < 0x1A0000 || r14 >= 0x1C0000 || (r14 & 0x3FFF)) return g_sbMotTab[kSBSets];	// 8 nodes
+	const unsigned nd = (r14 - 0x1A0000) >> 14;
+	const int ch = SBSetIdx(nd, ram[(r14 + 0x3F00) ^ 3]);
+	if (ch < 0 || !g_sbMotTab[ch]) return g_sbMotTab[kSBSets];
+	const unsigned m = *(const UINT16 *) &ram[(r14 + 0x3C) ^ 2];
+	static FILE *il = DevEnv("PONMI_IDLELOG") ? fopen("idlelog.txt", "w") : nullptr;	// TEMP 12/21
+	if (il && nd == 0 && SBIdleMotion(m)) { static UINT32 l = 0; static unsigned lm = 0; static UINT32 lf = 0; const UINT32 fr = *(const UINT32 *) &ram[r14 + 0x40];
+		if (g_ppcTraceFrame > l + 1 || m != lm || g_ppcTraceFrame - lf >= 60) { lf = g_ppcTraceFrame; fprintf(il, "%u m%u prev%u since%u act%08X lose%d |", g_ppcTraceFrame, m, s_sbPrevM[nd], s_sbPrevF[nd], *(const UINT32 *) &ram[r14 + 0x38], (int) SBIdleLose(nd)); for (int q = 0x3C; q < 0x80; q += 4) fprintf(il, " %08X", *(const UINT32 *) &ram[r14 + q]); fprintf(il, " lr %08X\n", ppc_get_lr()); fflush(il); }
+		l = g_ppcTraceFrame; lm = m; }
+	if (SBIdleMotion(m) && !SBIdleLose(nd)) return g_sbMotTab[kSBSets];
+	if (m >= 1 && m <= 3400 && g_sbMotHas[ch][m] == 1) { g_sbMotHas[ch][m] = 2; printf("SB motions: node %u (set index %d) plays Spikeout motion %u as Spikers Battle\n", nd + 1, ch, m); }
+	return g_sbMotTab[ch];
+}
+// 12/21 (owner: "the moves are a mess"): the hit records. Fixed CROM 0xFFAD0000 = one pointer per motion id; record: +14 hit
+// start, +16 hit end, +18 end (u16), +20 4, +21 the body part that hits (0x1E/0x1F hands, 0x14/0x15 feet; Spikers Battle has
+// the same numbers). A Spikers Battle move in a kick's place would still hit with the foot, so partover/sbhit_N.bin ('SBH1',
+// u32 n, n x (u32 motion id, u32 part)) gives the part: a copy of the record with that part goes to an empty (0xFF) piece of
+// the fixed CROM (0xFF880000) and the pointer read returns the copy for a player who is a Spikers Battle character.
+static UINT32 g_sbHitPtr[kSBSets][3401], g_sbHitNew[100];	// [SBSetIdx]; g_sbHitNew: ids 3401..., the thrown one's records
+static void SBHitLoad(UINT8 *crom)
+{
+	UINT32 at = 0x080000;
+	for (UINT32 i = at; i < at + 0x10000; i++)
+		if (crom[i] != 0xFF) { printf("SB hits: the CROM space is not empty at %X - not used\n", i); return; }
+	UINT32 lim = 0x08F000;	// set 1 up to the scripts (0x08F000); set 2 after them, 0x090000-0x0A0000 (12/22)
+	for (int i = 0x090000; i < 0x0A0000; i++)
+		if (crom[i] != 0xFF) { printf("SB hits: the CROM space is not empty at %X - set 2 not used\n", i); lim = 0; break; }
+	UINT32 at2 = 0x090000;
+	for (int c = 0; c < kSBSets; c++)
+	{
+		if (c == 4) { if (!lim) break; std::swap(at, at2); lim = 0x0A0000; }
+		if (c == 8)	// 12/22 set 3: 0x1C0000-0x1D0000 (after the motion tables)
+		{
+			at = 0x1C0000; lim = 0x1D0000; bool e = true;
+			for (UINT32 i = at; i < lim && e; i++) e = crom[i] == 0xFF;
+			if (!e) { printf("SB hits: the CROM space at 1C0000 is not empty - set 3 not used\n"); break; }
+		}
+		char nm[260]; SBSetFile(nm, sizeof(nm), c, "sbhit");
+		FILE *f = SBFile(nm);
+		UINT32 h[2] = {}, e[2];
+		if (f && fread(h, 4, 2, f) == 2 && h[0] == 0x31484253 && h[1] <= 200)
+			for (UINT32 i = 0; i < h[1] && fread(e, 4, 2, f) == 2; i++)
+			{
+				if (e[0] < 1 || e[0] > 3400) continue;
+				const UINT32 p = *(const UINT32 *) &crom[0x2D0000 + 4 * e[0]];
+				if (p < 0xFF800000 || p >= 0xFFFFFF80 || (p & 3)) continue;
+				// the record's own length: up to the next record (they differ; a cut one made the game run off, 12/21)
+				UINT32 end = 0xFFFFFFFF;
+				for (UINT32 m = 1; m <= 3400; m++)
+				{
+					const UINT32 q = *(const UINT32 *) &crom[0x2D0000 + 4 * m];
+					if (q > p && q < end) end = q;
+				}
+				const UINT32 len = (end - p + 3) & ~3u;
+				if (end == 0xFFFFFFFF || len > 0x400 || at + len > lim) continue;
+				memcpy(crom + at, crom + (p & 0x7FFFFF), len);
+				if (crom[(at + 20) ^ 3] != 4) continue;
+				crom[(at + 21) ^ 3] = (UINT8) e[1];
+				g_sbHitPtr[c][e[0]] = 0xFF800000 + at;
+				at += len;
+			}
+		if (f) fclose(f);
+		if ((c & 3) == 3)	// throws: whole records converted from Spikers Battle's (spkrbtl_work/sbthrow.py): partover/sbthr_N.bin = 'SBT1', u32 n,
+			for (int c2 = c - 3; c2 <= c; c2++)	// n x (u32 motion id, u32 bytes, big-endian data)
+	{
+		char nm[260]; SBSetFile(nm, sizeof(nm), c2, "sbthr");
+		FILE *f = SBFile(nm);
+		if (!f) continue;
+		UINT32 h[2] = {}, e[2];
+		if (fread(h, 4, 2, f) == 2 && h[0] == 0x31544253 && h[1] <= 200)
+			for (UINT32 i = 0; i < h[1] && fread(e, 4, 2, f) == 2; i++)
+			{
+				if (e[0] < 1 || e[0] > kSBMotMax || e[1] > 0x400 || at + e[1] + 4 > lim) break;
+				for (UINT32 k = 0; k < e[1]; k++) crom[(at + k) ^ 3] = (UINT8) fgetc(f);
+				(e[0] <= 3400 ? g_sbHitPtr[c2][e[0]] : g_sbHitNew[e[0] - 3401]) = 0xFF800000 + at;
+				at += (e[1] + 3) & ~3u;
+			}
+		fclose(f);
+	}
+	}
+}
+static UINT32 SBHitRead(const UINT8 *ram, UINT8 *crom, UINT32 addr)
+{
+	static bool s_loaded = false;
+	if (!s_loaded) { s_loaded = true; SBHitLoad(crom); }
+	const unsigned m = (addr - 0xFFAD0000) >> 2;
+	const UINT32 pc = ppc_get_pc();	// the four places that look the table up; other reads up here are the records themselves
+	if (pc != 0x20628 && pc != 0x20DA4 && pc != 0x21530 && pc != 0x22364) return 0;
+	if (m > 3400) return m <= kSBMotMax ? g_sbHitNew[m - 3401] : 0;
+	const UINT32 r14 = ppc_get_gpr(14);
+	const bool pl = r14 >= 0x1A0000 && r14 < 0x1C0000 && !(r14 & 0x3FFF);
+	static FILE *hl = DevEnv("PONMI_HITLOG") ? fopen("hitlog.txt", "w") : nullptr;	// TEMP 12/21: who reads the table
+	if (hl) { static UINT32 seen[256]; static int ns = 0; const UINT32 k = ppc_get_pc() | (pl ? 1 : 0); int i = 0; while (i < ns && seen[i] != k) i++; if (i == ns && ns < 256) { seen[ns++] = k; fprintf(hl, "PC %08X LR %08X m %u r14 %08X r15 %08X r13 %08X r3 %08X r31 %08X\n", ppc_get_pc(), ppc_get_lr(), m, r14, ppc_get_gpr(15), ppc_get_gpr(13), ppc_get_gpr(3), ppc_get_gpr(31)); fflush(hl); } }
+	if (!pl || m > 3400) return 0;
+	const unsigned nd = (r14 - 0x1A0000) >> 14; const int ch = SBSetIdx(nd, ram[(r14 + 0x3F00) ^ 3]);
+	if (ch >= 0 && SBIdleMotion(m) && !SBIdleLose(nd)) return 0;
+	return ch >= 0 ? g_sbHitPtr[ch][m] : 0;
+}
+// 12/21 (owner: Hikaru's knees and shoulders were missing): each Spikeout character's joint offsets (bone lengths) are
+// copied into the player object when it is set up (loop at 0x64680; the lfs at 0x646EC-0x646F4 read 12-byte vectors from
+// CROM, r14 = the player object). A Spikers Battle character has its own skeleton, so its parts only meet on it: while
+// that copy runs for such a player, the body's vectors are answered from partover/sbskel_N.bin ('BSK1', 22 x vec3 in
+// Spikers Battle's order, from its table 0x0C0BAA40). Linda's list starts at 0xFFF2CD7C; Spikeout has 3 extra vectors
+// (-1 below) that keep the Spikeout values.
+static float g_sbSkel[4][4][22][3];	// [set: 0 the body's own Spikers Battle self, 1 the second four, 2 the third (12/22)][body]
+static bool g_sbSkelHas[4][4];
+static const int kSBSkelLinda[25] = { 0,1,2,-1,3,4,5,6,7,8,9,10,11,12,13,14,15,16,-1,17,18,19,20,-1,21 };
+static bool SBSkelRead(const UINT8 *ram, UINT32 addr, UINT32 *out)
+{
+	static bool s_loaded = false;
+	if (!s_loaded)
+	{
+		s_loaded = true;
+		for (int v = 0; v < 4; v++)
+			for (int c = 0; c < 4; c++)
+			{
+				char nm[64]; snprintf(nm, sizeof(nm), v == 3 ? "partover/v3/sbskel_%d.bin" : v == 2 ? "partover/v2/sbskel_%d.bin" : v ? "partover/sbskel_%d.bin" : "partover/base/sbskel_%d.bin", c);
+				if (FILE *f = SBFile(nm))
+				{
+					UINT32 tag = 0;
+					if (fread(&tag, 4, 1, f) == 1 && tag == 0x314B5342 && fread(g_sbSkel[v][c], 4, 66, f) == 66) g_sbSkelHas[v][c] = true;
+					fclose(f);
+				}
+			}
+	}
+	const UINT32 pc = ppc_get_pc();
+	if (pc < 0x646EC || pc > 0x646F4) return false;
+	const UINT32 r14 = ppc_get_gpr(14);
+	if (r14 < 0x1A0000 || r14 >= 0x1C0000 || (r14 & 0x3FFF)) return false;
+	const unsigned nd = (r14 - 0x1A0000) >> 14;
+	if (nd >= 4 && nd >= ram[0x10065A ^ 3]) return false;	// nodes 5-8 only when that many play (enemies come after the players)
+	const unsigned v = g_sbSlot[nd] <= 3 ? g_sbSlot[nd] : 0;
+	const unsigned ch = ram[(r14 + 0x3F00) ^ 3];
+	if (ch > 3 || !g_sbSkelHas[v][ch]) return false;
+	// 12/21: the entry is the copy loop's counter (r6) and the component the load's place (every body, any list address)
+	// (lists: Spike 0xFFF2C998, White 0xFFF2CADC, Linda 0xFFF2CD64, Tenshin 0xFFF2CEA8; entries 2-4, 6-19, 21-24, 26 are read)
+	const unsigned j = ppc_get_gpr(6) - 2, k = (pc - 0x646EC) >> 2;
+	(void)addr;
+	if (j >= 25 || kSBSkelLinda[j] < 0) return false;
+	memcpy(out, &g_sbSkel[v][ch][kSBSkelLinda[j]][k], 4);
+	return true;
+}
 static bool g_spikeoutAIRandSel = true;   // AIrandSel (11/17): 1 = a continue's select picks a character at random (LEFT 0-3
                                           // times), 0 = keep the same one. Only without AIChar (a set AIChar never picks at random)
 static bool g_spikeoutAIShift = false;  // AIShift=1: hold Shift next to an enemy (off for now)
@@ -1222,8 +1529,401 @@ static void SpikeoutGenStopList(UINT8 *ram)
 	for (int i = 0; i < E.tagN; i++) if (E.tag[i].rem > 0) E.tag[i].rem = 0;
 	printf("[GenStop] all generators stopped: %d enemies beaten\n", n);
 }
+// 12/21 (owner: "take each character's voices out of SB and use them"): the game's sound queue routine 0x5830 (r3 = the command);
+// its "b 0x5910" at 0x5858 is an sc. A player's voice always comes with r14 = the player through 0x36740 (distance, one voice
+// at a time by priority) -> 0x36864. For a player who is a Spikers Battle character the command is dropped and SB's own voice
+// is mixed in by the sound board (SoundBoard.cpp); nothing of the game's state changes, so no effect on the link.
+// partover/sbvoc_N.bin (N = body, spkrbtl_work/sbvoice.py): 'SBV1', u32 n, 48 bytes SB voice slot -> voice (FF none), 8 bytes
+// damage voices light -> heavy, 8 bytes knocked out, n x (u32 rate, u32 volume 0-127, u32 samples, s16 samples).
+// Which one: the voice tag of the move's record (type 9: u8 Spikeout slot, u8 0x80 | SB slot in the converted ones).
+struct SBVoice { UINT32 rate, vol; std::vector<INT16> pcm; };
+static struct { bool ok; UINT8 slot[48], dm[8], ov[8]; std::vector<SBVoice> v; } g_sbVoc[kSBSets];	// [SBSetIdx]
+void SBVoicePlay(int player, const INT16 *pcm, UINT32 samples, UINT32 rate, float vol);	// SoundBoard.cpp
+static UINT8 *g_sbVoiceRam = nullptr, *g_sbVoiceCrom = nullptr;
+// 12/24 (owner: thanks, help and sorry spoken by each character): Assets/sbtalk.bin, made with a speech synthesizer's stock
+// speakers (no game data): 'SBT1', then per character [SBSetIdx] thanks, help, sorry: u32 rate, u32 volume 0-127, u32
+// samples (0 = the lines SBVoiceSend picks), s16 samples. No file = those for all
+static SBVoice g_sbTalk[12][3];
+static void SBTalkLoad(void)
+{
+	FILE *f = fopen("Assets/sbtalk.bin", "rb");
+	if (!f) return;
+	UINT32 h = 0, e[3];
+	bool ok = fread(&h, 4, 1, f) == 1 && h == 0x31544253;
+	for (int i = 0; ok && i < 36; i++)
+	{
+		ok = fread(e, 4, 3, f) == 3 && (!e[2] || (e[0] >= 4000 && e[0] <= 48000)) && e[2] <= 0x100000;
+		if (!ok) break;
+		SBVoice &x = g_sbTalk[i / 3][i % 3];
+		x.rate = e[0]; x.vol = e[1]; x.pcm.resize(e[2]);
+		ok = fread(x.pcm.data(), 2, e[2], f) == e[2];
+	}
+	if (!ok) for (auto &c : g_sbTalk) for (auto &x : c) x.pcm.clear();
+	fclose(f);
+	printf("sbtalk.bin %s\n", ok ? "loaded" : "is broken - off");
+}
+// which of the three a talk line (bank 0x15) is, by the game's own names of its lines; -1 = another
+static int SBTalkKind(unsigned i)
+{
+	switch (i)
+	{
+	case 0x08: case 0x09: case 0x16: case 0x1E: case 0x23: case 0x24: case 0x32: return 0;	// STh1, STh2, WThanks, TThank, Lthanks1 / 2, kthankyou
+	case 0x44: case 0x45: return 2;	// WsorryB1 / B2
+	case 0x46: case 0x47: return 1;	// WheelpB1 / B2
+	}
+	return i >= 0x34 && i <= 0x3D ? 2 : i >= 0x3E && i <= 0x43 ? 1 : -1;	// Lsorry1 - Wsorry10, Lhelp1 - Whelp2
+}
+static void SBVoiceLoad(void)
+{
+	SBTalkLoad();
+	for (int c = 0; c < kSBSets; c++)
+	{
+		char nm[260]; SBSetFile(nm, sizeof(nm), c, "sbvoc");
+		FILE *f = SBFile(nm);
+		if (!f) continue;
+		UINT32 h[2] = {}, e[3];
+		bool ok = fread(h, 4, 2, f) == 2 && h[0] == 0x31564253 && h[1] <= 64 && fread(g_sbVoc[c].slot, 1, 48, f) == 48 && fread(g_sbVoc[c].dm, 1, 8, f) == 8 && fread(g_sbVoc[c].ov, 1, 8, f) == 8;
+		for (UINT32 i = 0; ok && i < h[1]; i++)
+		{
+			ok = fread(e, 4, 3, f) == 3 && e[0] >= 4000 && e[0] <= 48000 && e[2] <= 0x100000;
+			if (!ok) break;
+			g_sbVoc[c].v.push_back({ e[0], e[1], std::vector<INT16>(e[2]) });
+			ok = fread(g_sbVoc[c].v.back().pcm.data(), 2, e[2], f) == e[2];
+		}
+		g_sbVoc[c].ok = ok;
+		fclose(f);
+	}
+}
+// true = the command is not to be queued
+static bool SBVoiceSend(UINT8 *ram)
+{
+	const UINT32 r3 = ppc_get_gpr(3), r14 = ppc_get_gpr(14), bank = (r3 >> 8) & 0xFF;
+	if (r14 < 0x1A0000 || r14 >= 0x1C0000 || (r14 & 0x3FFF) || ppc_get_lr() != 0x36864 || (r3 >> 16) != 0xA0) return false;
+	extern int g_sbVoiceMark; if (bank >= 0x1F && bank <= 0x25) g_sbVoiceMark = 1;	// TEMP 12/21
+	const unsigned nd = (r14 - 0x1A0000) >> 14, body = ram[(r14 + 0x3F00) ^ 3];
+	const int ci = SBSetIdx(nd, body);
+	if (ci < 0) return false;
+	const unsigned ch = (unsigned) ci;
+	static bool s_loaded = false;
+	if (!s_loaded) { s_loaded = true; SBVoiceLoad(); }
+	if (!g_sbVoc[ch].ok) return false;
+	// the game's slot(s) with this voice (table 0x91FE8: slot -> 4 words, one per body; a voice may be in more than one)
+	int gs = 0;
+	for (int i = 1; i <= 0x24 && !gs; i++)
+	{
+		const UINT32 p = *(UINT32 *) &ram[0x91FE8 + 4 * i];
+		if (p >= 0x1000 && p < 0x7FFFF0 && !(p & 3) && *(UINT32 *) &ram[p + 4 * body] == r3) gs = i;
+	}
+	// who asked: the first return address after 0x36740's own (0x367F8)
+	UINT32 from = 0; const UINT32 r1 = ppc_get_gpr(1);
+	for (int i = 0, seen = 0; i < 24 && !from; i++)
+	{
+		const UINT32 w = *(UINT32 *) &ram[(r1 + 0x30 + 4 * i) & 0x7FFFFC];
+		if (w == 0x367F8) seen = 1; else if (seen && w >= 0x3000 && w < 0x90000 && !(w & 3)) from = w;
+	}
+	const UINT32 mot = *(UINT16 *) &ram[(r14 + 0x3C) ^ 2];
+	// Spikeout slot -> SB slot, from the moves both games have (spkrbtl_work/motion_notes.md)
+	static const UINT8 kSlot[0x25] = { 0, 1, 6, 3, 2, 0xC, 0x17, 0x18, 0x19, 6, 9, 0xC, 0x1A, 0x13, 0xA, 8, 0x1F, 0x22, 0x24, 0x23, 0x14, 0x15, 0x16, 5,
+		0, 0, 0, 0, 0, 0, 0, 0x21, 0x20, 0x21, 0x2F, 0x2F, 0x14 };
+	int v = 0xFF; bool drop = false;
+	if (from == 0x21B28)	// the move's record
+	{
+		const UINT32 r28 = ppc_get_gpr(28);
+		const UINT8 a = r28 >= 0xFF800000 ? g_sbVoiceCrom[((r28 + 4) & 0x7FFFFF) ^ 3] : 0, b = r28 >= 0xFF800000 ? g_sbVoiceCrom[((r28 + 5) & 0x7FFFFF) ^ 3] : 0;
+		if (a >= 1 && a <= 0x24) { gs = a; const int s = (b & 0x80) ? b & 0x7F : kSlot[a]; drop = true; if ((s || (b & 0x80)) && s < 48) v = g_sbVoc[ch].slot[s]; }	// 12/24: slot 0 is a voice too (the first punch), as SB's 0xC061FA0 plays it
+	}
+	const bool hasDm = g_sbVoc[ch].dm[0] != 0xFF;	// 12/22: set 2 has no damage voices picked yet: the body's own stay
+	if (gs >= 0x18 && gs <= 0x1B) { if (hasDm) { drop = true; v = g_sbVoc[ch].dm[gs - 0x18]; for (int k = gs - 0x18; v == 0xFF && k > 0; ) v = g_sbVoc[ch].dm[--k]; } }
+	else if (gs == 0x1C || gs == 0x1D) { if (hasDm) { drop = true; v = g_sbVoc[ch].ov[0]; } }
+	else if (gs == 0x1E) { if (hasDm) { drop = true; v = g_sbVoc[ch].dm[0]; } }
+	else if (gs && from != 0x21B28)
+	{
+		drop = true;	// a hit's own shout: SB has none, its moves carry their voice themselves
+		if (!(mot <= 3400 && g_sbHitPtr[ch][mot]) && kSlot[gs]) v = g_sbVoc[ch].slot[kSlot[gs]];
+	}
+	// 12/21 (owner: "the voices too"): the talk lines (bank 0x15: thanks, yes, sorry, help ...). Spikers Battle has no such
+	// lines, so they take its winning (..WIN) and appeal (..APL) voices by the line's sense, no / sorry / help the light
+	// damage one (which for which = my choice)
+	if (bank == 0x15 && (r3 & 0xFF) < 0x48 && ch < 12)	// 12/23 (owner): sets 2 and 3 too, not the body's own lines any more
+	{
+		static const UINT8 kWin[12][3] = { { 0x1C, 0x1D, 0x1E }, { 0x21, 0x22, 0x21 }, { 0x21, 0x22, 0x21 }, { 0x25, 0x26, 0x27 },	// Gorn, Alberto, Hikaru, Fengli
+			{ 0x13, 0x14, 0x13 }, { 0x14, 0x15, 0x14 }, { 0x12, 0x13, 0x12 }, { 0x17, 0x18, 0x17 },	// Rudolf, Raphael, Kitty, Shenlong
+			{ 0x11, 0x12, 0x13 }, { 0x14, 0x15, 0x16 }, { 0x13, 0x14, 0x13 }, { 0x11, 0x12, 0x13 } };	// Champ, Tsuka (White's ..PRD), Bullet, Clay
+		static const UINT8 kApl[12][3] = { { 0x1F, 0x20, 0x1F }, { 0x23, 0x24, 0x25 }, { 0x23, 0x24, 0x23 }, { 0x28, 0x29, 0x2A },
+			{ 0x15, 0x16, 0x15 }, { 0x16, 0x16, 0x16 }, { 0x14, 0x14, 0x14 }, { 0x19, 0x1A, 0x19 },
+			{ 0x14, 0x15, 0x14 }, { 0x17, 0x17, 0x17 }, { 0x15, 0x16, 0x18 }, { 0x14, 0x14, 0x14 } };
+		// per line 0x00-0x47: t = thanks, a = yes / come on / a call, n = no / sorry / help
+		static const char kLine[] = "aaaaannnttaaaaaaaaaaantaaaannnt" "aaantta" "aaaaaaaaa" "nna" "tannnnnnnnnnnnnnnnnnnnn";
+		const unsigned i = r3 & 0xFF; const char k = i < sizeof(kLine) - 1 ? kLine[i] : 'a';
+		drop = true;
+		v = k == 't' ? kWin[ch][i % 3] : k == 'n' ? g_sbVoc[ch].dm[0] : kApl[ch][i % 3];
+		const int tk = SBTalkKind(i);
+		if (tk >= 0 && !g_sbTalk[ch][tk].pcm.empty())	// 12/24 (owner): Hikaru speaks with her own again
+		{
+			const SBVoice &x = g_sbTalk[ch][tk];
+			SBVoicePlay(nd, x.pcm.data(), (UINT32) x.pcm.size(), x.rate, x.vol / 127.0f);
+			v = 0x100 + tk;	// (for the log; past every bank)
+		}
+		else if (ch == 1 && (tk == 0 || tk == 2)) v = g_sbVoc[ch].slot[tk ? 0x29 : 0x27];	// 12/24 (owner): Alberto's thanks and sorry are his two appeals
+		else if (tk >= 0)	// 12/24 (owner): thanks, help and sorry are White's lines (0x16, 0x47, 0x44) for the men, Linda's for Hikaru and Kitty
+		{
+			static const UINT8 kLines[2][3] = { { 0x16, 0x47, 0x44 }, { 0x23, 0x3E, 0x34 } };
+			ppc_set_gpr(3, (r3 & ~0xFFu) | kLines[ch == 2 || ch == 6][tk]);
+			drop = false; v = 0xFF;
+		}
+	}
+	if (drop && v < (int) g_sbVoc[ch].v.size())
+	{
+		const SBVoice &x = g_sbVoc[ch].v[v];
+		SBVoicePlay(nd, x.pcm.data(), (UINT32) x.pcm.size(), x.rate, x.vol / 127.0f);
+	}
+	static FILE *f = DevEnv("PONMI_VOICELOG") ? fopen("voicelog.txt", "w") : nullptr;	// TEMP 12/21
+	if (f) { fprintf(f, "nd %u ch %u code %06X mot %u from %05X gs %02X -> %s %d\n", nd, ch, r3, mot, from, gs, drop ? "sb" : "game", v); fflush(f); }
+	return drop;
+}
+// 12/21 (owner: the team list showed WHITE, LINDA ... for the Spikers Battle characters): the list (0x1AA98 on) draws the
+// name of player r23 (body r30) at column r25, row r24 of layer 0's copy in RAM (0x188000). Its letter tiles get numbers
+// that no tile uses (0x3E00 on = the name tables themselves): 0x3E00 + body x 0x40 + row x 9 + column = the Spikers
+// Battle name, 0x3F00 + n = the game's own tile 0x3500 + n (TileGen's own-HUD swap would change those too).
+static volatile UINT8 g_sbNode[8] = {};
+extern int SBHudNameTile(int body, int tile);
+extern volatile bool g_sbListOn;
+volatile int g_sbHudNameBase = 0x3500, g_sbHudFaceBase = 0x3300;	// 12/21: where the picture cache put the own name's letters and the faces (it moves with the stage)
+static int SBListBase(int n) { return 0x3E00 + n * 0x26; }	// 12/22: 12 characters (set x 4 + body): name 0..0x11, face 0x12..0x25; 0x3FC8 on = the game's own letters (TileGen SBHudRow)
+static void SBListName(UINT8 *ram)
+{
+	const unsigned p = ppc_get_gpr(23), body = ppc_get_gpr(30), x = ppc_get_gpr(25), y = ppc_get_gpr(24);
+	if (p > 7 || body > 3 || x > 54 || y > 62) return;
+	const bool sb = g_sbNode[p] != 0;	// 12/22 (owner: the link list bottom right): the third set too
+	if (!sb && g_sbHudChar < 0) return;
+	for (unsigned r = 0; r < 2; r++)
+		for (unsigned c = 0; c < 9; c++)
+		{
+			UINT16 &t = *(UINT16 *) &ram[(0x188000 + (y + r) * 128 + (x + c) * 2) ^ 2];
+			// 12/21 (8 linked): the name picture sits wherever the picture cache put it (0x3500, 0x2500, 0x2200 ... + letter,
+			// one per name colour); only the ones at 0x3500 are what TileGen's own-HUD swap would change
+			const int n = t & 0x3FFF, l = n & 0x7F;	// (the cache's places are 0x80 tiles apart)
+			if (n < 0x80 || n >= 0x3E00 || l < 1 || l > 0x38) continue;
+			const int k = sb ? SBHudNameTile((int) body, 0x3500 + l) : -1;
+			if (k < 0 && (n & ~0x7F) != g_sbHudNameBase) continue;
+			t = (UINT16) ((t & 0xC000) | (k >= 0 ? SBListBase((int) body + (g_sbNode[p] - 1) * 4) + k : 0x3FC8 + l - 1));
+		}
+}
+// 12/13 (owner): Start held 5 seconds in a game puts our own player down (HP 0). Setting HP to 0 alone leaves one
+// standing (the game only checks HP when a hit lands, see GenStop), so it goes as the game's own hit with no HP left
+// (0x20898..0x2090C): the damage routine 0x225B8 with its whole HP, then - only if the HP did run out (the routine
+// gives no damage in some scenes) - the action 0x06030196 (the fall). Done in the cave at 0x0EB0 from the hook at
+// 0x5ABB4 (inside the game's frame, like EnemyClone); the Rob is put at 0x0FD8 for it.
+// 12/13 later (owner: "the other cabinets never see it", then with a link-record request + 0x1000A8: "out of step"):
+// every cabinet runs every player, so all must do it in the same game frame - 0x1000A8 and the records go by screen
+// frames, not game frames (8 players: a game frame is longer). The game's own input sync is used instead: the cabinet
+// whose Start it is sends all four lever directions at once (port 0x08 bits 0xF0 - no real lever gives that) until
+// its player is down (at most 60 frames); the game carries that pad to every cabinet for the same game frame, and in
+// the game frame (the hook) every cabinet puts down a player (Rob 0-7 without the enemy bit) whose pad (Rob +0x2000,
+// the bits as port 0x08) has all four - the same on every cabinet.
+static UINT8 *g_selfDownRam = nullptr;   // set when the cave (and the hook) is in
+static unsigned g_selfDownHeld = 0;      // frames Start has been held
+static bool g_selfDownDone = false;      // done for this hold (Start must be let go first)
+static unsigned g_selfDownPad = 0;       // frames left to send the four directions
+static const unsigned kSelfDownFrames = 288;   // 5 s at 57.5 frames / s
+static bool SpikeoutSelfDownAlive(const UINT8 *ram, UINT32 rob)
+{
+	const UINT32 w0 = *(const UINT32 *) &ram[rob];
+	return (w0 & 1) && !(w0 & 0x04000000u) && (INT16) *(const UINT16 *) &ram[(rob + 0x3F02) ^ 2] > 0;
+}
+static void SpikeoutSelfDownTick(UINT8 *ram, bool startHeld)
+{
+	if (!g_selfDownRam || g_satClone.on) { g_selfDownHeld = 0; g_selfDownDone = false; g_selfDownPad = 0; return; }
+	const unsigned node = ram[0x10065B ^ 3];
+	const UINT32 rob = 0x1A0000 + ((node >= 1 && node <= 8 ? node : 1) - 1) * 0x4000;
+	if (g_selfDownPad && (g_selfDownPad--, !SpikeoutSelfDownAlive(ram, rob))) g_selfDownPad = 0;   // down: stop sending
+	if (!startHeld) { g_selfDownHeld = 0; g_selfDownDone = false; return; }
+	if (node < 1 || node > 8 || ram[0x140104 ^ 3] != 4) { g_selfDownHeld = 0; return; }   // own link state 4 = in a game
+	if (!SpikeoutSelfDownAlive(ram, rob)) { g_selfDownHeld = 0; return; }
+	if (g_selfDownDone) return;
+	if (++g_selfDownHeld >= kSelfDownFrames)
+	{
+		g_selfDownDone = true;
+		g_selfDownPad = 60;
+		printf("[SelfDown] Start held 5 s: player %u sends the down pad\n", node);
+	}
+}
+// port 0x08: the bits to press (active-low: the caller clears them)
+static inline UINT8 SpikeoutSelfDownPadBits() { return g_selfDownPad ? 0xF0 : 0x00; }
+// at the hook (0x5ABB4, the queue's head in headv): true = the cave runs (it loads r3 from 0x0F78 itself)
+static bool SpikeoutSelfDownGo(UINT8 *ram, UINT32 headv)
+{
+	UINT32 rob = 0;
+	for (unsigned k = 0; k < 8 && !rob; k++)
+	{
+		const UINT32 r = 0x1A0000 + k * 0x4000;
+		if ((*(const UINT32 *) &ram[r] & 2) || (ram[(r + 0x2000) ^ 3] & 0xF0) != 0xF0 || !SpikeoutSelfDownAlive(ram, r)) continue;
+		rob = r;
+		printf("[SelfDown] player %u down (frame %u)\n", k + 1, g_ppcTraceFrame);
+	}
+	if (!rob) return false;
+	*(UINT32 *) &ram[0x0FD8] = rob;
+	*(UINT32 *) &ram[0x0F78] = headv;
+	ppc_jump(0x0EB0);
+	return true;
+}
+static const Spikeout8LinkPatch s_selfDownCave[] =
+{
+	{ 0x00EB0, 0x00000000, 0x7C0802A6 },   // mflr r0
+	{ 0x00EB4, 0x00000000, 0x9421FF80 },   // stwu r1,-0x80(r1)
+	{ 0x00EB8, 0x00000000, 0x90010004 },   // stw r0,4(r1)
+	{ 0x00EBC, 0x00000000, 0xBC410008 },   // stmw r2,8(r1)
+	{ 0x00EC0, 0x00000000, 0x81C00FD8 },   // lwz r14,0x0FD8(0)    our Rob
+	{ 0x00EC4, 0x00000000, 0xA08E3F02 },   // lhz r4,0x3F02(r14)   its HP
+	{ 0x00EC8, 0x00000000, 0x480216F1 },   // bl 0x225B8           the damage routine
+	{ 0x00ECC, 0x00000000, 0xA06E3F02 },   // lhz r3,0x3F02(r14)
+	{ 0x00ED0, 0x00000000, 0x7C630735 },   // extsh. r3,r3
+	{ 0x00ED4, 0x00000000, 0x41810010 },   // bgt 0xEE4            HP left (no damage here): no fall
+	{ 0x00ED8, 0x00000000, 0x3C600603 },   // lis r3,0x603
+	{ 0x00EDC, 0x00000000, 0x60630196 },   // ori r3,r3,0x196
+	{ 0x00EE0, 0x00000000, 0x906E0034 },   // stw r3,0x34(r14)     action: motion 406 (the fall)
+	{ 0x00EE4, 0x00000000, 0xB8410008 },   // lmw r2,8(r1)
+	{ 0x00EE8, 0x00000000, 0x80010004 },   // lwz r0,4(r1)
+	{ 0x00EEC, 0x00000000, 0x7C0803A6 },   // mtlr r0
+	{ 0x00EF0, 0x00000000, 0x38210080 },   // addi r1,r1,0x80
+	{ 0x00EF4, 0x00000000, 0x80600F78 },   // lwz r3,0x0F78(0)     the queue's head the hook left there
+	{ 0x00EF8, 0x00000000, 0x48059CC0 },   // b 0x5ABB8
+};
+// 12/22 (owner: the name of the gauge top right): the gauge of the one we hit (0x1B2B8 on; r15 = its Rob, r28 = its slot) shows
+// a player as "PLAYER:", its face (4 x 5 tiles at column 0x39, row 2 + 5 x r21 of layer 0) and the name from the game's
+// table (CROM 0xFFF80A60 + Rob +0x15C x 4, printed "%+12s" - WHITE, LINDA ...). Its "lwzx r3,r3,r4" (0x1B4B0, the
+// name's pointer) is the sc: for a Spikers Battle player the pointer goes to the name written at 0x0B10 + body x 16 (the
+// unused vector 0xB00), and the face's tiles become 0x3E00 + body x 0x40 + 0x20 + row x 4 + column (TileGen SBHudRow).
+static void SBPanelName(UINT8 *ram, const UINT8 *crom)
+{
+	const UINT32 a = ppc_get_gpr(3) + ppc_get_gpr(4);
+	UINT32 v = a >= 0xFF800000u ? *(const UINT32 *) &crom[a & 0x7FFFFC] : *(const UINT32 *) &ram[a & 0x7FFFFC];
+	const UINT32 rob = ppc_get_gpr(15);
+	const unsigned slot = (rob - 0x1A0000) / 0x4000, body = ram[(rob + 0x3F00) ^ 3];
+	if (rob >= 0x1A0000 && slot < 8 && (rob & 0x3FFF) == 0 && body < 4 && g_sbNode[slot] != 0)
+	{
+		static const char *kSB[12] = { "GORN", "ALBERTO", "HIKARU", "FENGLI", "RUDOLF", "RAPHAEL", "KITTY", "SHENLONG", "CHAMP", "TSUKA", "BULLET", "CLAY" };	// 12/22: the third set too
+		const int n = (int) body + (g_sbNode[slot] - 1) * 4;
+		const UINT32 o = 0x0B10 + body * 16;
+		const size_t len = strlen(kSB[n]);
+		for (size_t i = 0; i < 16; i++) ram[(o + i) ^ 3] = (UINT8) (i < len ? kSB[n][i] : 0);
+		v = o;
+		const unsigned y0 = 2 + 5 * ppc_get_gpr(21);
+		for (unsigned r = 0; r < 5 && y0 + r < 64; r++)
+			for (unsigned c = 0; c < 4; c++)
+			{
+				UINT16 &t = *(UINT16 *) &ram[(0x188000 + (y0 + r) * 128 + (0x39 + c) * 2) ^ 2];
+				t = (UINT16) ((t & 0xC000) | (SBListBase(n) + 0x12 + r * 4 + c));
+			}
+	}
+	ppc_set_gpr(3, v);
+}
+// 12/22 (owner: "the Spikers Battle characters' hits are tight, they miss - make the spheres bigger"): the hit test 0x27908
+// (r14 / r15 = the two Robs; +0x19A8 = their 26 sphere radii, sphere i = mask bit 0x80000000 >> i; the victim's spheres are
+// all 26) loads the radius of r14's sphere (0x27BC4 "lfsx f26,r21,r3") and of r15's (0x27C58 / 0x27CA4 "lfsx f14,r22,r3").
+// Those are the sc. A Rob attacks in this test as the game decides it (0x27960): +0x1BDC has the other's bit (+0x72), or
+// +0x1E04 bit 0x00800000 with its motion frame (+0x3E) in +0x1E0C - 2 .. +0x1E0E + 8; its attack spheres are the move's
+// set, word 0x90878 + (+0x1E20) x 4 (r29 for r14, r30 for r15). Those spheres of a Spikers Battle player are g_sbHitScale
+// times larger (ini SBHitScale, default 1.0 = as the old four); its spheres as the one hit stay. Every cabinet does the same (g_sbNode is the same).
+// (The first try scaled spheres 14 - 25: those are the legs - a punch's spheres were not made bigger.)
+static float g_sbHitScale = 1.0f;	// 12/22 later (owner): the same as the old four (1.0); ini SBHitScale
+static bool SBAttacking(const UINT8 *ram, UINT32 rob, UINT32 other)
+{
+	const UINT32 hitMask = *(const UINT32 *) &ram[rob + 0x1BDC];
+	if (hitMask & (0x80000000u >> (ram[(other + 0x72) ^ 3] & 31))) return true;
+	if (!(*(const UINT32 *) &ram[rob + 0x1E04] & 0x00800000u)) return false;
+	const int f = *(const UINT16 *) &ram[(rob + 0x3E) ^ 2], a = *(const UINT16 *) &ram[(rob + 0x1E0C) ^ 2], b = *(const UINT16 *) &ram[(rob + 0x1E0E) ^ 2];
+	return f >= a - 2 && f < b + 9;
+}
+static inline UINT32 SBAttackSet(const UINT8 *ram, UINT32 rob) { return *(const UINT32 *) &ram[0x90878 + ram[(rob + 0x1E20) ^ 3] * 4]; }
+static void SBHitRadius(UINT8 *ram, unsigned fr, unsigned robReg, unsigned otherReg, unsigned baseReg, unsigned setReg)
+{
+	const UINT32 idx4 = ppc_get_gpr(3), a = ppc_get_gpr(baseReg) + idx4;
+	float r = *(const float *) &ram[a & 0x7FFFFC];
+	const UINT32 rob = ppc_get_gpr(robReg), slot = (rob - 0x1A0000) / 0x4000, i = idx4 >> 2;
+	if (rob >= 0x1A0000 && slot < 8 && i < 32 && (ppc_get_gpr(setReg) & (0x80000000u >> i)) && ram[(rob + 0x3F00) ^ 3] < 4 && g_sbNode[slot] != 0 &&
+	    SBAttacking(ram, rob, ppc_get_gpr(otherReg)))
+		r = r * g_sbHitScale;
+	ppc_set_fpr(fr, (double) r);
+}
+#ifdef PONMI_DEV
+// 12/24 (owner: "the arena without the boss, one fry that comes back"): ini ArenaTest = 2, in the arena's area only (stage 7,
+// area 75). At the queue routine (0x5ABB4, inside the game's frame, the same on every cabinet) the records waiting in the
+// spawn queue are dropped, but for the first plain fry (class 1, no id a script waits for) while no enemy is out. The
+// area's first enemy (id 88) never comes, so its script waits for it: no further waves, no boss, the way out stays shut.
+static UINT8 *g_dummyRam = nullptr;
+static const UINT32 kDummyHP = 80;
+static bool ArenaDummyArea(const UINT8 *ram) { return ram[0x10402C ^ 3] == 7 && ram[0x10402D ^ 3] == 75; }
+// 12/24 later (owner: "not at HP 0, but as it has fallen and vanishes"): the fry is beaten as usual; in the frame its slot is
+// free again a record with all its HP goes into the empty queue, at the place it lay, facing as before (entry move 0 = it just stands there).
+static struct { bool dead; float x, z; UINT32 face; } g_dummyLast;
+static void ArenaDummyQueue(UINT8 *ram, UINT32 scen)
+{
+	if (!ArenaDummyArea(ram) || scen < 0x10000 || scen > 0x7FF000) { g_dummyLast.dead = false; return; }
+	auto w = [ram](UINT32 a) -> UINT32 & { return *(UINT32 *) &ram[a & 0x7FFFFC]; };
+	const UINT32 ring = scen + 0x58, end = scen + 0x198, tail = w(scen + 0x198), used = w(scen + 0x44);
+	UINT32 head = w(scen + 0x48);
+	const bool out = used != 0;	// an enemy slot in use
+	if (out)
+	{
+		g_dummyLast.dead = false;
+		for (UINT32 s = 0; s < 16; s++)
+		{
+			const UINT32 rob = 0x1A0000 + (4 + s) * 0x4000;
+			if (!(used >> (31 - s) & 1) || !(w(rob) & 2)) continue;
+			g_dummyLast.dead = (INT16) *(const UINT16 *) &ram[(rob + 0x3F02) ^ 2] <= 0;
+			g_dummyLast.x = *(const float *) &ram[rob + 0x380]; g_dummyLast.z = *(const float *) &ram[rob + 0x388];
+			g_dummyLast.face = *(const UINT16 *) &ram[(rob + 0x74) ^ 2];
+			break;
+		}
+	}
+	else if (g_dummyLast.dead)
+	{
+		g_dummyLast.dead = false;
+		for (UINT32 o = 0; o < 0x28; o += 4) w(ring + o) = 0;
+		*(float *) &ram[ring + 4] = g_dummyLast.x; *(float *) &ram[ring + 8] = g_arena.floorY; *(float *) &ram[ring + 0xC] = g_dummyLast.z;
+		w(ring + 0x10) = g_dummyLast.face << 16 | kDummyHP;
+		w(ring + 0x14) = 0x17010000u | 35;
+		w(ring + 0x24) = 0x0F000000u;
+		w(scen + 0x198) = ring + 0x28;
+		w(scen + 0x48) = ring;
+		return;
+	}
+	if (head < ring || head >= end || (head - ring) % 0x28 || tail < ring || tail >= end) return;
+	for (int k = 0; k < 8 && head; k++)
+	{
+		const UINT32 cls = ram[(head + 0x15) ^ 3], id = *(const UINT16 *) &ram[(head + 0x16) ^ 2];
+		if (!out && cls == 1 && !SpikeoutEnemyCloneIsBoss(id, cls))
+		{	// 12/24 later (owner): it comes as HALL (area 86's fry: type 0x17, HP 80, id 35), where this one would
+			*(UINT16 *) &ram[(head + 0x12) ^ 2] = (UINT16) kDummyHP;
+			ram[(head + 0x14) ^ 3] = 0x17;
+			*(UINT16 *) &ram[(head + 0x16) ^ 2] = 35;
+			break;
+		}
+		head += 0x28;
+		if (head == end) head = ring;
+		if (head == tail) head = 0;
+	}
+	w(scen + 0x48) = head;
+}
+#endif
 static bool SpikeoutEnemyCloneHook(UINT32 pc)
 {
+#ifdef PONMI_DEV
+	if (pc == 0x5ABB4 && g_dummyRam) ArenaDummyQueue(g_dummyRam, ppc_get_gpr(12) & 0x7FFFFF);
+#endif
+	if (pc == 0x27BC4 && g_sbVoiceRam) { SBHitRadius(g_sbVoiceRam, 26, 14, 15, 21, 29); return true; }
+	if ((pc == 0x27C58 || pc == 0x27CA4) && g_sbVoiceRam) { SBHitRadius(g_sbVoiceRam, 14, 15, 14, 22, 30); return true; }
+	if (pc == 0x1B4B0 && g_sbVoiceRam) { SBPanelName(g_sbVoiceRam, g_sbVoiceCrom); return true; }
+	// 12/13 SelfDown without EnemyClone (GreatTyphoon 0): the hook at 0x5ABB4 is its own - the lwz, or the cave
+	if (pc == 0x5ABB4 && !g_enemyCloneRam && g_selfDownRam)
+	{
+		const UINT32 headv = *(const UINT32 *) &g_selfDownRam[(ppc_get_gpr(12) + 0x48) & 0x7FFFFC];
+		if (!SpikeoutSelfDownGo(g_selfDownRam, headv)) ppc_set_gpr(3, headv);
+		return true;
+	}
+	if (g_sbVoiceRam && (pc == 0x1AC58 || pc == 0x1AC5C)) { SBListName(g_sbVoiceRam); ppc_jump(0x1ACE4); return true; }
+	if (g_sbVoiceRam && (pc == 0x5858 || pc == 0x585C)) { ppc_jump(SBVoiceSend(g_sbVoiceRam) ? 0x5A04 : 0x5910); return true; }
 	if (pc == 0x0E04 && g_genStopRam) { SpikeoutGenStopList(g_genStopRam); return true; }
 	if (pc == 0x3DC8 && g_costumeRandRam) { ppc_set_gpr(0, 0); SpikeoutCostumeRandom(g_costumeRandRam); return true; }   // 12/06: its "li r0,0" is the sc
 	// 12/06 (owner: "the HUD name colour does not match the costume"): the colour byte the game stores (r3, was "xori r3,r18,4")
@@ -1280,6 +1980,7 @@ static bool SpikeoutEnemyCloneHook(UINT32 pc)
 	// the queue's head (0 = empty: the routine returns at once) - 0 while the queue is held (12/05, TOO MANY ROB OPEN)
 	const UINT32 headv = g_queueHold ? 0 : *(const UINT32 *) &g_enemyCloneRam[(ppc_get_gpr(12) + 0x48) & 0x7FFFFC];
 	if (g_copyFreeKill) { g_copyFreeKill = false; *(UINT32 *) &g_enemyCloneRam[0x0F78] = headv; ppc_jump(0x0E5C); return true; }   // the cave beats them, then loads r3 from 0x0F78 and goes back
+	if (g_selfDownRam && SpikeoutSelfDownGo(g_selfDownRam, headv)) return true;   // 12/13 SelfDown (a frame with copies to beat: the next one)
 	ppc_set_gpr(3, headv);
 	return true;
 }
@@ -2073,6 +2774,30 @@ static float SpikeoutDoorWidth(const UINT8 *ram, unsigned id)
 	float w = fabsf(*(const float *) &d[0x14]);
 	return (w == w && w < 20.0f) ? w : 0.0f;
 }
+// 12/22 (owner: "there is a sliding door, but the bot does not see it can go through"): a closed door that opens by itself or by
+// walking into it, as the game's door routine (0x3DE9C) has it: there (0x00400000), a swing door (dtype 0-2) or a sliding one
+// (5, opens when someone is near), and not still (0x1800 - unless 0xC000: the first push frees it). 0x40000000 is NOT needed: the
+// game clears it when the script frees a door (area 75's first room: 60401008 -> 20410008).
+static bool SpkDoorWalk(const UINT8 *ram, unsigned id)
+{
+	const UINT32 dw = *(const UINT32 *) &ram[0x10411C] & 0x7FFFFF;
+	if (dw < 0x10000 || dw >= 0x700000 || id == 0 || id > 128 || id > *(const UINT16 *) &ram[(dw + 0x800) ^ 2]) return false;
+	const UINT32 f = *(const UINT32 *) &ram[dw + 0x7EC + id * 0x18];
+	if (!(f & 0x00400000u) || ((f & 0x1800u) && !(f & 0xC000u))) return false;
+	const UINT8 *d = SpikeoutMapPtr(*(const UINT32 *) &ram[dw + 0x7EC + id * 0x18 + 4], 0x34);
+	if (!d) return false;
+	const unsigned t = d[0x2D ^ 3];
+	return t <= 2 || t == 5;
+}
+// The same for a wall of the live wall list: is it the leaf of such a door?
+static bool SpkWallIsDoorWalk(const UINT8 *ram, UINT32 wflg)
+{
+	if (!(wflg & 0x00010000u)) return false;
+	const UINT32 dw = *(const UINT32 *) &ram[0x10411C] & 0x7FFFFF;
+	if (dw < 0x10000 || dw + 0x6000 > 0x800000) return false;
+	const UINT8 tag = ram[(dw + 0x5F00 + ((wflg >> 8) & 0xFF)) ^ 3];
+	return tag != 0 && !(tag & 0x80) && SpkDoorWalk(ram, tag);
+}
 static bool SpikeoutMemGate(const UINT8 *ram, unsigned node, unsigned area, bool flagUp, float px, float pz, float *gx, float *gz, float *wx, float *wz, int *kind)
 {
 	float sx = 0.0f, sz = 0.0f; int n = 0; *kind = 0;
@@ -2257,7 +2982,7 @@ static bool SpikeoutAvoidWallOne(const UINT8 *ram, float px, float py, float pz,
 				else if (tag <= 128)
 				{
 					UINT32 dflg = *(const UINT32 *) &ram[dw + 0x7EC + (unsigned) tag * 0x18];
-					if (dflg & (0x00800000 | 0x00100000)) continue;     // lit exit door or player-openable door: don't avoid
+					if ((dflg & (0x00800000 | 0x00100000)) || SpkDoorWalk(ram, tag)) continue;     // lit exit door or player-openable door: don't avoid
 				}
 			}
 		}
@@ -2399,6 +3124,7 @@ static bool WnSolidAt(const UINT8 *ram, UINT32 wp, float py)
 {
 	UINT32 f = *(const UINT32 *) &ram[wp];
 	if (f & (0x80000000u | 0x01000000u | 0x00800000u)) return false;
+	if (SpkWallIsDoorWalk(ram, f)) return false;   // 12/22: a door that opens for us is no wall
 	float y0 = *(const float *) &ram[wp + 0x10], y1 = *(const float *) &ram[wp + 0x1C];
 	float h0 = *(const float *) &ram[wp + 0x24], h1 = *(const float *) &ram[wp + 0x28];
 	float lo = y0 < y1 ? y0 : y1, hi = (y0 + h0 > y1 + h1) ? y0 + h0 : y1 + h1;
@@ -2776,6 +3502,7 @@ static bool FnSegBlockedIn(const UINT8 *ram, int c, float ax, float az, float bx
 		UINT32 wp = g_fn.wlist[k];
 		UINT32 f = FnRw(ram, wp);
 		if (f & (0x80000000u | 0x01000000u | 0x00800000u)) continue;     // disabled / passable
+		if (SpkWallIsDoorWalk(ram, f)) continue;                         // 12/22: a door that opens for us
 		float y0 = FnRf(ram, wp + 0x10), y1 = FnRf(ram, wp + 0x1C), h0 = FnRf(ram, wp + 0x24), h1 = FnRf(ram, wp + 0x28);
 		float lo = y0 < y1 ? y0 : y1, hi = (y0 + h0 > y1 + h1) ? y0 + h0 : y1 + h1;
 		if (hi < fy + 0.3f || lo > fy + 1.8f) continue;                  // under the feet (a step face) / overhead
@@ -3132,7 +3859,7 @@ static int SpikeoutNearestDoor(const UINT8 *ram, float px, float py, float pz, f
 	{
 		UINT32 e = dw + 0x7EC + i * 0x18;
 		UINT32 flg = *(const UINT32 *) &ram[e];
-		if (!(flg & 0x40000000)) continue;                              // not active in this area
+		if (!(flg & 0x40000000) && !SpkDoorWalk(ram, i)) continue;                              // not active in this area
 		UINT32 dp = *(const UINT32 *) &ram[e + 4];
 		const UINT8 *d = SpikeoutMapPtr(dp, 0x34);
 		if (!d) continue;
@@ -3165,7 +3892,7 @@ static bool SpikeoutSwingDoorAhead(const UINT8 *ram, float px, float py, float p
 	{
 		UINT32 e = dw + 0x7EC + i * 0x18;
 		UINT32 flg = *(const UINT32 *) &ram[e];
-		if (!(flg & 0x40000000)) continue;                              // not active in this area
+		if (!(flg & 0x40000000) && !SpkDoorWalk(ram, i)) continue;                              // not active in this area
 		UINT32 dp = *(const UINT32 *) &ram[e + 4];
 		const UINT8 *d = SpikeoutMapPtr(dp, 0x34);
 		if (!d) continue;
@@ -3221,6 +3948,114 @@ static bool SpikeoutSwingDoorAhead(const UINT8 *ram, float px, float py, float p
 // RAM by the 8-player work is not in them. If the counter never gets there (not in a linked game) the
 // dump is written anyway after 180 frames.
 static bool g_floorDump = false;
+SpkArena g_arena;	// Arena.h: filled in the developer's builds only
+#ifdef PONMI_DEV
+// 12/23 ArenaTest (see Arena.h): the arena's floor and walls written over the stage's own, once per stage load.
+volatile bool g_arenaNow = false;
+static void ArenaLoad()
+{
+	FILE *f = fopen("arena/arena.bin", "rb");
+	if (!f) { fprintf(stderr, "ArenaTest: no arena/arena.bin - off\n"); return; }
+	char mg[4]; UINT32 n[4]; float h[11];
+	SpkArena a;
+	if (fread(mg, 1, 4, f) == 4 && !memcmp(mg, "ARN1", 4) && fread(n, 4, 4, f) == 4 && fread(h, 4, 11, f) == 11
+	    && n[0] <= 8 && n[1] == 256 && n[2] < 100000 && n[3] < 200)
+	{
+		a.texN = (int) n[0]; a.texSize = (int) n[1]; a.floorY = h[0];
+		memcpy(a.rect, h + 1, 16); memcpy(a.cut, h + 5, 24);
+		a.walls.resize(n[3] * 6); a.tris.resize(n[2] * 25); a.tex.resize((size_t) n[0] * n[1] * n[1]);
+		a.ok = fread(a.walls.data(), 4, a.walls.size(), f) == a.walls.size() && fread(a.tris.data(), 4, a.tris.size(), f) == a.tris.size()
+			&& fread(a.tex.data(), 2, a.tex.size(), f) == a.tex.size();
+	}
+	fclose(f);
+	fprintf(stderr, "ArenaTest: arena.bin %s\n", a.ok ? "loaded" : "is broken - off");
+	if (a.ok) g_arena = a;
+}
+// Floor: *(0x106168) = 0x480000: +0 the grid of cell pointers, +8 the wall pointers, +0xC the grid header. A cell's entry =
+// { u32 flags | zone, f32 y, nx, ny, nz, u32 -> its walls (u16 numbers, 0xFFFF ends) }, 0xFFFFFFFF ends (0x4FFE8, 0x50CBC).
+// The new entries go to 0x560000: the stage buffer, unused by stage 7 (its data ends at 0x54A84C).
+static bool ArenaTick(UINT8 *ram)	// true: just written
+{
+	auto w = [ram](UINT32 a) -> UINT32 & { return *(UINT32 *) &ram[a & 0x7FFFFC]; };
+	auto fl = [ram](UINT32 a) -> float & { return *(float *) &ram[a & 0x7FFFFC]; };
+	auto h = [ram](UINT32 a) -> UINT16 & { return *(UINT16 *) &ram[(a & 0x7FFFFE) ^ 2]; };
+	if (!g_arena.ok) return false;
+	const UINT32 H = 0x480000, NEW = 0x560000, NEWEND = 0x5A0000;
+	if (ram[0x10402C ^ 3] != 7 || w(0x106168) != H || w(H) != 0x512980 || w(H + 8) != 0x480020 || w(H + 12) != 0x48F880) { g_arenaNow = false; return false; }
+	const UINT32 gh = 0x48F880, grid = 0x512980;
+	const float gx = fl(gh + 8), gz = fl(gh + 12);
+	const int nx = (int) w(gh + 0x18), nz = (int) w(gh + 0x1C);
+	if (nx != 278 || nz != 206 || gx != -73.0f || gz != -36.0f) { g_arenaNow = false; return false; }
+	const float *R = g_arena.rect;
+	const int cx0 = (int) ((R[0] - gx) * 2), cx1 = (int) ((R[2] - gx) * 2), cz0 = (int) ((R[1] - gz) * 2), cz1 = (int) ((R[3] - gz) * 2);
+	const UINT32 first = grid + (UINT32) (cz0 * nx + cx0) * 4;
+	if (w(first) >= NEW && w(first) < NEWEND) { g_arenaNow = true; return false; }
+	// 1. the building's walls off; the doors between its rooms (flags of their own, switched by the game) lose their height
+	std::vector<UINT32> freeIds;
+	std::vector<bool> off(4096, false);
+	for (UINT32 i = 0; i < 4096 && w(0x480020 + i * 4) != 0xFFFFFFFFu; i++)
+	{
+		const UINT32 p = w(0x480020 + i * 4);
+		const float ax = fl(p + 0xC), az = fl(p + 0x14), bx = fl(p + 0x18), bz = fl(p + 0x20);
+		if (std::min(ax, bx) < R[0] - 0.01f || std::max(ax, bx) > R[2] + 0.6f || std::min(az, bz) < R[1] - 0.01f || std::max(az, bz) > R[3] + 0.01f) continue;
+		if ((w(p) & 0x00FF0000u) == 0x00050000u) continue;	// the way out's gate (both faces) stays the game's
+		off[i] = true;
+		if (w(p) == 0) freeIds.push_back(i);
+		w(p) |= 0x80000000u;
+		fl(p + 0x10) = fl(p + 0x1C) = -100.0f; fl(p + 0x24) = fl(p + 0x28) = 0.0f;
+	}
+	// 2. our walls in the records of plain ones
+	const size_t nw = g_arena.walls.size() / 6;
+	std::vector<UINT32> ids;
+	for (size_t k = 0; k < nw && k < freeIds.size(); k++)
+	{
+		const float *v = &g_arena.walls[k * 6];
+		const UINT32 p = w(0x480020 + freeIds[k] * 4);
+		const float dx = v[2] - v[0], dz = v[3] - v[1], L = std::sqrt(dx * dx + dz * dz);
+		fl(p + 4) = dz / L; fl(p + 8) = -dx / L;
+		fl(p + 0xC) = v[0]; fl(p + 0x10) = v[4]; fl(p + 0x14) = v[1]; fl(p + 0x18) = v[2]; fl(p + 0x1C) = v[4]; fl(p + 0x20) = v[3];
+		fl(p + 0x24) = fl(p + 0x28) = v[5];
+		w(p) = 0;
+		ids.push_back(freeIds[k]);
+	}
+	// 3. the floor cells: one flat layer of the big hall's zone; each cell's walls = its old ones still on + ours near it
+	auto dist = [](float px, float pz, const float *v) {
+		const float dx = v[2] - v[0], dz = v[3] - v[1];
+		const float t = std::max(0.0f, std::min(1.0f, ((px - v[0]) * dx + (pz - v[1]) * dz) / (dx * dx + dz * dz)));
+		return std::sqrt((v[0] + dx * t - px) * (v[0] + dx * t - px) + (v[1] + dz * t - pz) * (v[1] + dz * t - pz)); };
+	std::map<std::vector<UINT32>, UINT32> lists;
+	UINT32 at = NEW;
+	int cells = 0;
+	for (int z = cz0; z < cz1; z++)
+		for (int x = cx0; x < cx1; x++)
+		{
+			const UINT32 cp = grid + (UINT32) (z * nx + x) * 4, old = w(cp);
+			std::vector<UINT32> l;
+			if (w(old) != 0xFFFFFFFFu)
+				for (UINT32 q = w(old + 0x14), k = 0; k < 64 && h(q) != 0xFFFF; q += 2, k++)
+					if (h(q) < 4096 && !off[h(q)]) l.push_back(h(q));
+			for (size_t k = 0; k < ids.size(); k++)
+				if (dist(gx + x * 0.5f + 0.25f, gz + z * 0.5f + 0.25f, &g_arena.walls[k * 6]) < 1.9f) l.push_back(ids[k]);
+			UINT32 &lp = lists[l];
+			if (at + 28 + l.size() * 2 + 8 > NEWEND) break;
+			if (!lp)
+			{
+				lp = at;
+				for (UINT32 id : l) { h(at) = (UINT16) id; at += 2; }
+				h(at) = 0xFFFF; at += 2;
+				if (at & 2) { h(at) = 0xFFFF; at += 2; }
+			}
+			w(at) = 0x80000101u; fl(at + 4) = g_arena.floorY; fl(at + 8) = 0; fl(at + 12) = 1.0f; fl(at + 16) = 0; w(at + 20) = lp;
+			w(at + 24) = 0xFFFFFFFFu;
+			w(cp) = at;
+			at += 28;
+			cells++;
+		}
+	fprintf(stderr, "ArenaTest: %d cells, %u walls (%u of the building's off), up to %06X, frame %u\n", cells, (unsigned) ids.size(), (unsigned) std::count(off.begin(), off.end(), true), at, g_ppcTraceFrame);
+	g_arenaNow = true;
+	return true;
+}
+#endif
 static UINT32 g_floorDumpTarget = 0;
 #define SPIKEOUT_FLOORDUMP_REQ "../floordump_req.txt"
 static void SpikeoutFloorDumpRequest(const UINT8 *ram)
@@ -3869,6 +4704,77 @@ static inline bool SpkFlameOn(const UINT8 *ram, UINT32 er) { (void) ram; const U
 // first: while it lives nothing else is a target. PYTHON dead: only bosses while one lives; none: everyone, as in other areas.
 // 12/03 (owner, later): no boss first in area 75 any more - this and the stage 7 rule are off there (true = both back).
 static const bool kA75BossFirst = false;
+// 12/22 (owner: "Gorn can not leave the first room, it targets an enemy behind the wall; it must target the boss"): in area 75's
+// start room, small fry (class under 4) with a solid wall on the straight line from us are no targets, as long as there is something
+// else: a live boss or fry without a wall between (g_a75Walled, once a frame; kept 30 frames, so it does not flip at a corner).
+static bool g_a75Walled[20] = { false };
+static bool SpkWallBetween(const UINT8 *ram, float ax, float ay, float az, float bx, float bz)
+{
+	const UINT32 wt = WnWallList(ram);
+	if (!wt) return false;
+	for (unsigned i = 0; i < 2048 && wt + (i + 1) * 4 <= 0x800000; i++)
+	{
+		UINT32 wp = *(const UINT32 *) &ram[wt + i * 4];
+		if (wp == 0xFFFFFFFFu) break;
+		wp &= 0x7FFFFF;
+		if (wp < 0x10000 || wp + 0x2C > 0x800000) break;
+		if (!WnSolidAt(ram, wp, ay)) continue;
+		const float cx = *(const float *) &ram[wp + 0x0C], cz = *(const float *) &ram[wp + 0x14], dx = *(const float *) &ram[wp + 0x18], dz = *(const float *) &ram[wp + 0x20];
+		const float s1 = (bx - ax) * (cz - az) - (bz - az) * (cx - ax), s2 = (bx - ax) * (dz - az) - (bz - az) * (dx - ax);
+		const float s3 = (dx - cx) * (az - cz) - (dz - cz) * (ax - cx), s4 = (dx - cx) * (bz - cz) - (dz - cz) * (bx - cx);
+		if (s1 * s2 < 0.0f && s3 * s4 < 0.0f) return true;
+	}
+	return false;
+}
+static void SpkA75WallTick(const UINT8 *ram, UINT32 rob, unsigned estart)
+{
+	static UINT32 until[20] = { 0 }; static bool on = false;
+	const bool now = SpikeoutA75BossOnly(ram);
+	if (!now) { if (on) { on = false; memset(g_a75Walled, 0, sizeof(g_a75Walled)); memset(until, 0, sizeof(until)); } return; }
+	on = true;
+	const float x = *(const float *) &ram[rob + 0x380], y = *(const float *) &ram[rob + 0x384], z = *(const float *) &ram[rob + 0x388];
+#ifdef PONMI_DEV
+	if (DevEnv("PONMI_DOORLOG") && g_ppcTraceFrame % 120 == 0)	// TEMP 12/22: the doors of the area and the walls round us
+	{
+		static FILE *f = fopen("doorlog.txt", "w");
+		if (f)
+		{
+			fprintf(f, "== %u me %.2f %.2f %.2f\n", g_ppcTraceFrame, x, y, z);
+			for (unsigned e = estart; e < 20; e++) { const UINT32 er = 0x1A0000 + e * 0x4000; if (SpkEnemyLive(ram, er)) fprintf(f, " E%u class %u %.2f %.2f %.2f\n", e, ram[(er + 0x73) ^ 3], *(const float *) &ram[er + 0x380], *(const float *) &ram[er + 0x384], *(const float *) &ram[er + 0x388]); }
+			const UINT32 dw = *(const UINT32 *) &ram[0x10411C] & 0x7FFFFF; const unsigned cnt = *(const UINT16 *) &ram[(dw + 0x800) ^ 2];
+			for (unsigned i = 1; i <= cnt && i <= 128; i++)
+			{
+				const UINT32 en = dw + 0x7EC + i * 0x18; const UINT8 *d = SpikeoutMapPtr(*(const UINT32 *) &ram[en + 4], 0x34); if (!d) continue;
+				const float dx = *(const float *) &d[8], dz = *(const float *) &d[0x10]; if (fabsf(dx - x) + fabsf(dz - z) > 25.0f) continue;
+				fprintf(f, " D%u flg %08X type %u wall %u | def", i, *(const UINT32 *) &ram[en], d[0x2D ^ 3], d[0x2C ^ 3]);
+				for (int k = 0; k < 0x34; k += 4) { if (k >= 8 && k < 0x2C) fprintf(f, " %.2f", *(const float *) &d[k]); else fprintf(f, " %08X", *(const UINT32 *) &d[k]); }
+				fprintf(f, "\n");
+			}
+			const UINT32 wt = WnWallList(ram);
+			for (unsigned i = 0; wt && i < 2048; i++)
+			{
+				UINT32 wp = *(const UINT32 *) &ram[wt + i * 4]; if (wp == 0xFFFFFFFFu) break; wp &= 0x7FFFFF; if (wp < 0x10000 || wp + 0x2C > 0x800000) break;
+				const float *q = (const float *) &ram[wp + 0x0C]; if (std::min(fabsf(q[0] - x) + fabsf(q[2] - z), fabsf(q[3] - x) + fabsf(q[5] - z)) > 9.0f) continue;
+				const UINT32 fl = *(const UINT32 *) &ram[wp];
+				fprintf(f, " W%u %08X (%.2f %.2f %.2f)-(%.2f %.2f %.2f) h %.2f %.2f solid %d tag %02X\n", i, fl, q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7], WnSolidAt(ram, wp, y) ? 1 : 0, fl & 0x10000 ? ram[(dw + 0x5F00 + ((fl >> 8) & 0xFF)) ^ 3] : 0);
+			}
+			fflush(f);
+		}
+	}
+	if (DevEnv("PONMI_A75OLD")) return;
+#endif
+	bool other = false;
+	for (unsigned e = 0; e < 20; e++)
+	{
+		g_a75Walled[e] = false;
+		const UINT32 er = 0x1A0000 + e * 0x4000;
+		if (e < estart || !SpkEnemyLive(ram, er)) { until[e] = 0; continue; }
+		if (ram[(er + 0x73) ^ 3] >= 4) { other = true; continue; }
+		if (SpkWallBetween(ram, x, y, z, *(const float *) &ram[er + 0x380], *(const float *) &ram[er + 0x388])) until[e] = g_ppcTraceFrame + 30;
+		if (g_ppcTraceFrame < until[e]) g_a75Walled[e] = true; else other = true;
+	}
+	if (!other) memset(g_a75Walled, 0, sizeof(g_a75Walled));
+}
 static bool SpkA75Skip(const UINT8 *ram, unsigned estart, int sl)
 {
 	if (!kA75BossFirst || !SpikeoutA75BossOnly(ram)) return false;
@@ -4832,7 +5738,87 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram);
 static UINT8 SpikeoutAIOnce(const UINT8 *ram)
 {
 	static UINT32 f = ~0u; static UINT8 b = 0;
-	if (f != g_ppcTraceFrame) { f = g_ppcTraceFrame; b = SpikeoutAIInputBits(ram); }
+	if (f != g_ppcTraceFrame) { f = g_ppcTraceFrame; b = SpikeoutAIInputBits(ram);
+		static const bool s_cmb = DevEnv("PONMI_COMBO") != nullptr;	// TEMP 12/21: B-B-B, C-C-C, C+J, dash B+C in turn (looking at the motions)
+		if (s_cmb && g_ppcTraceFrame > 2000 && ram[0x10402D ^ 3])
+		{
+			const unsigned t = g_ppcTraceFrame % 960; b = 0;
+			auto on = [&](unsigned a, unsigned n) { return t >= a && t < a + n; };
+			if (on(0, 44) && t % 8 < 4) b = 0x01;	// B-B-B then C
+			if (on(44, 110) && t % 8 < 4) b = 0x02;
+			if (on(220, 130) && t % 8 < 4) b = 0x02;	// C string
+			if (on(400, 4)) b = 0x0A;	// C+J, C, C
+			if (on(404, 80) && t % 8 < 4) b = 0x02;
+			if (on(540, 4)) b = 0x03;	// B+C
+			if (on(700, 3) || on(707, 45)) b = 0x20;	// dash, C, C
+			if (on(746, 4)) b = 0x22;
+			if (on(756, 60) && t % 8 < 4) b = 0x02;
+			if (on(850, 3) || on(857, 45)) b = 0x20;	// dash, jump, C, C
+			if (on(886, 6)) b = 0x28;
+			if (on(900, 50) && t % 8 < 4) b = 0x02;
+			return b;
+		}
+		static const char *s_idle = DevEnv("PONMI_IDLE");	// TEMP 12/21: no input from this frame on
+		if (s_idle && g_ppcTraceFrame > (UINT32) atoi(s_idle)) { b = (g_ppcTraceFrame % 1500 < 20) ? 0x20 : 0; return b; }	// (a step now and then: does the pose let go?)
+		static const char *s_bj = DevEnv("PONMI_BJ");	// TEMP 12/22: B+J, C+J, B-B-B in turn; the player's height and joints each frame -> bjlog.txt
+		if (s_bj && g_ppcTraceFrame > 2060 && ram[0x10402D ^ 3])
+		{
+			const unsigned t = g_ppcTraceFrame % 600; const UINT8 bot = b; b = 0;
+			static const int s_bjm = atoi(s_bj);	// 2: B-B-B only, 3: C-C-C, every 200 frames (an enemy is put in front); 4: dash B+J
+			if ((s_bjm == 2 || s_bjm == 3) && (!g_bjEnemy || ram[0x10402C ^ 3] == 7)) return b = bot;	// the bot clears the prologue;	// (the bot walks on until an enemy is there)
+			if (s_bjm == 2 || s_bjm == 3) { const unsigned u = g_ppcTraceFrame % 200; static const unsigned s_bjEnd = DevEnv("PONMI_BJEND") ? atoi(DevEnv("PONMI_BJEND")) : 92; if (u >= 60 && u < s_bjEnd && u % 8 < 4) b = s_bjm == 2 ? 0x01 : 0x02; if (u >= 5 && u < std::max(170u, s_bjEnd) && !DevEnv("PONMI_BJNOSHIFT")) b |= 0x04; return b; }	// Shift held, as the owner plays
+			if (s_bjm == 4) { const unsigned u = g_ppcTraceFrame % 300; if ((u >= 100 && u < 103) || (u >= 107 && u < 150)) b = 0x20; if (u >= 130 && u < 134) b |= 0x09; return b; }
+			if (s_bjm == 6) { const unsigned u = g_ppcTraceFrame % 200, w = g_ppcTraceFrame / 200 % 3; if (w < 2) { const UINT8 d = g_ppcTraceFrame / 600 % 2 ? 0x10 : 0x20; if ((u >= 40 && u < 43) || (u >= 47 && u < 90)) b = d; if (u >= 70 && u < 74) b |= w ? 0x0A : 0x03; } else if (u >= 20 && u < 170 && u % 8 < 4) b = 0x01; return b; }	// 6: dash B+C, dash C+J, B-B-B-B-B-B (in the air)
+			if (s_bjm == 5) { const unsigned u = g_ppcTraceFrame % 400; if (u >= 100 && u < 104) b = 0x09; if (u >= 200 && u < 204) b = 0x03; if (u >= 300 && u < 304) b = 0x0A; return b; }	// 5: B+J, B+C, C+J
+			if (t >= 100 && t < 104) b = 0x09;
+			if (t >= 300 && t < 304) b = 0x0A;
+			if (t >= 450 && t < 500 && t % 8 < 4) b = 0x01;
+			return b;
+		}
+		static const bool s_emo = DevEnv("PONMI_EMOTE") != nullptr;	// TEMP 12/21: the lever once round (right, then left in turn) + B
+		if (s_emo && g_ppcTraceFrame > 2060 && ram[0x10402D ^ 3])
+		{
+			static const UINT8 kR[4] = { 0x40, 0x10, 0x80, 0x20 }, kL[4] = { 0x80, 0x10, 0x40, 0x20 };
+			const unsigned t = g_ppcTraceFrame % 500, r = t - 100; b = 0;
+			if (r < 24) { b = (g_ppcTraceFrame / 500 & 1 ? kL : kR)[r / 6]; if (r >= 20) b |= 0x01; }
+			return b;
+		}
+		static const bool s_thr = DevEnv("PONMI_THRBOT") != nullptr;	// TEMP 12/21: walk into the nearest enemy (the grab), then try the throw inputs in turn
+		if (s_thr && g_ppcTraceFrame > 2000 && ram[0x10402D ^ 3])	// not on the character select
+		{
+			const unsigned node = ram[0x10065B ^ 3], pc = ram[0x10065A ^ 3];
+			if (node >= 1 && node <= 8 && pc >= 1)
+			{
+				const UINT32 rob = 0x1A0000 + (node - 1) * 0x4000;
+				const float px = *(const float *) &ram[rob + 0x380], pz = *(const float *) &ram[rob + 0x388];
+				float bd = 2.2f, vx = 0, vz = 0;
+				for (unsigned r = pc; r < 20; r++)
+				{
+					const UINT32 rb = 0x1A0000 + r * 0x4000;
+					if (!(*(const UINT32 *) &ram[rb] & 0x80000000u) && *(const UINT32 *) &ram[rb] == 0) continue;
+					if ((short) *(const UINT16 *) &ram[(rb + 0x3F02) ^ 2] <= 0) continue;
+					const float dx = *(const float *) &ram[rb + 0x380] - px, dz = *(const float *) &ram[rb + 0x388] - pz, dd = sqrtf(dx * dx + dz * dz);
+					if (dd < bd) { bd = dd; vx = dx; vz = dz; }
+				}
+				auto lev = [&](float x, float z) -> UINT8 {
+					const float fw = x * g_stFx + z * g_stFz, rg = x * (-g_stFz) + z * g_stFx, th = 0.38f * sqrtf(x * x + z * z);
+					UINT8 q = 0; if (fw > th) q |= 0x20; else if (fw < -th) q |= 0x10; if (rg > th) q |= 0x40; else if (rg < -th) q |= 0x80; return q; };
+				static unsigned n = 0, held = 0;
+				const unsigned m = *(const UINT16 *) &ram[(rob + 0x3C) ^ 2];
+				if (*(const UINT32 *) &ram[rob + 0x48] & 0x00200000u)
+				{
+					if (!held) n++;
+					held++; b = 0;
+					// the owner: C = round to the back (not from a back hold), B = a hit in the hold (the third downs), lever + B = the throw
+					const bool back = m == 749 || (*(const UINT32 *) &ram[rob + 0x48] & 0x2000u);
+					if (held > 24 && (held & 15) < 4)
+						if (n >= 2) { b = 0x0B; g_aiSpecOkUntil = g_ppcTraceFrame + 30; } else switch ((n / 2) % 5) { case 1: b = (UINT8) (lev(vx, vz) | 0x01); break; case 2: b = 0x01; break; case 3: b = back ? 0x01 : 0x02; break;
+							case 4: b = back ? 0x08 : 0x02; break; case 0: b = (UINT8) (lev(-vx, -vz) | 0x01); break; }
+				}
+				else { held = 0; if (bd < 2.2f && (vx != 0 || vz != 0)) b = lev(vx, vz); }
+			}
+		}
+	}
 	return b;
 }
 // 12/02 (owner, Ⓥ): outside a planned special (crowd special, appeal, grab specials), B / C / J must not all come together within
@@ -4917,13 +5903,14 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 		if (d < bestd) { bestd = d; ex = cx; ez = cz; found = 1; tSlot = (int) e; }
 	}
 	SpkFlameTick(ram, rob, estart, node);
+	SpkA75WallTick(ram, rob, estart);
 	// 11/25 (owner, 3rd): the target is simply the nearest live enemy (Rob +0 bit 1, HP > 0). Left out only: one on another
 	// level we could not get to (held out 10 s while it stays there, g_aiHeightExclUntil) and, in area 75's start room,
 	// anything but PYTHON while it lives (SpkA75Skip) - the area's own rule.
 	{
 		const float myY = *(const float *) &ram[rob + 0x384];
-		auto hExcl = [&](int sl) { return sl >= 0 && sl < 20 && g_ppcTraceFrame < g_aiHeightExclUntil[sl] &&
-			fabsf(*(const float *) &ram[0x1A0000 + (unsigned) sl * 0x4000 + 0x384] - myY) > AI_HEIGHT_GAP; };   // 11/11: came down -> fair game again
+		auto hExcl = [&](int sl) { return sl >= 0 && sl < 20 && (g_a75Walled[sl] || (g_ppcTraceFrame < g_aiHeightExclUntil[sl] &&
+			fabsf(*(const float *) &ram[0x1A0000 + (unsigned) sl * 0x4000 + 0x384] - myY) > AI_HEIGHT_GAP)); };   // 11/11: came down -> fair game again
 		// 11/25 (owner, 4th): the pairing from before today back. Every cabinet sees the same game state, so each works out the
 		// same player <-> enemy pairs for EVERYONE: the closest free player and free enemy are paired, again and again (last
 		// frame's pairs count at a quarter of the distance, so they don't flip); players left over take the enemy nearest to
@@ -5863,7 +6850,7 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 				fpLog = ps;
 			}
 		}
-		if (mine >= 0 && mine < 20 && ign75[mine])             // area 75: one of the rules above still took a far one
+		if (mine >= 0 && mine < 20 && (ign75[mine] || g_a75Walled[mine]))             // area 75: one of the rules above still took a far one
 		{
 			mine = -1; bd = 1e30f;
 			for (int j = 0; j < ne; j++)
@@ -10794,7 +11781,8 @@ UINT8 CModel3::ReadInputs(unsigned reg)
       }
       // 11/15 (user: on a continue the character was fixed at once, the lever taps never counted): Start confirms the
       // character on the select screen - no coin / Start there (own link state 0x140104 = 2); Beat after the taps does it.
-      if (g_spikeoutAI && !SpkHumanHere() && SpikeoutAIWantsStart(ram) && ram[0x140104 ^ 3] != 2)   // AI player: one coin, then start, once a second (P4: not once a streaming client took the slot)
+      static const unsigned s_late = DevEnv("PONMI_LATE") ? atoi(DevEnv("PONMI_LATE")) : 0;	// TEMP test: join late
+      if (g_ppcTraceFrame >= s_late && g_spikeoutAI && !SpkHumanHere() && SpikeoutAIWantsStart(ram) && ram[0x140104 ^ 3] != 2)   // AI player: one coin, then start, once a second (P4: not once a streaming client took the slot)
       {
         unsigned t = g_aiContT0 ? (g_ppcTraceFrame - g_aiContT0) : g_ppcTraceFrame % 60;   // 11/15: a continue: once per attempt
         // 11/15 (user): no coin any more - the cabinets are on free play; Start only.
@@ -10853,9 +11841,11 @@ UINT8 CModel3::ReadInputs(unsigned reg)
       data &= ~(Inputs->charge->value<<1);    // Charge
       data &= ~(Inputs->jump->value<<3);      // Jump
 
+      data &= ~SpikeoutSelfDownPadBits();   // 12/13 (owner): Start held 5 s - the four lever directions (every cabinet puts us down)
+      SpikeoutSBInput(ram, data);   // 12/20 SBChars: Shift on the select screen
       if (g_spikeoutInputLog && !g_spikeoutAI) SpikeoutInputLogFrame(ram, (UINT8) ~data);   // 11/14 InputLog
 
-      if (g_spikeoutAI && !SpkHumanHere())   // AI player: override stick/beat for this cabinet (P4: stops for good once a streaming client took the slot)
+      if (g_spikeoutAI && !SpkHumanHere() && !(Sel8Test() && (ram[0x140104 ^ 3] == 2 || g_cont8Row >= 0)))   // AI player: override stick/beat for this cabinet (P4: stops for good once a streaming client took the slot)
       {
         g_spikeoutCrom = crom; g_spikeoutCromBank = cromBank; g_spikeoutRam = ram;
         if (g_spikeoutAIProfile)   // 11/23 AIProfile
@@ -11540,7 +12530,11 @@ UINT8 CModel3::Read8(UINT32 addr)
     if (addr < 0xFF800000)
       return cromBank[(addr & 0x7FFFFF) ^ 3];
     else
+    {
+      UINT32 v;
+      if (g_sbChars && addr >= 0xFFF12000 && addr < 0xFFF2A000 && SBScrRead(ram, crom, addr, 1, v)) return (UINT8) v;
       return crom[(addr & 0x7FFFFF) ^ 3];
+    }
 
   // Real3D DMA
   case 0xC2:
@@ -11672,7 +12666,10 @@ UINT16 CModel3::Read16(UINT32 addr)
     if (addr < 0xFF800000)
       return *(UINT16 *) &cromBank[(addr&0x7FFFFF)^2];
     else
-      return *(UINT16 *) &crom[(addr&0x7FFFFF)^2];
+    {
+      UINT32 v;
+      if (g_sbChars && addr >= 0xFFF12000 && addr < 0xFFF2A000 && SBScrRead(ram, crom, addr, 2, v)) return (UINT16) v;
+      return *(UINT16 *) &crom[(addr&0x7FFFFF)^2]; }
 
   // Various
   case 0xF0:
@@ -11807,7 +12804,23 @@ UINT32 CModel3::Read32(UINT32 addr)
     if (addr < 0xFF800000)
       return *(UINT32 *) &cromBank[(addr&0x7FFFFF)];
     else
+    {
+      if (g_sbChars && addr >= 0xFFF12000 && addr < 0xFFF2A000)
+      {
+        UINT32 v;
+        if (SBScrRead(ram, crom, addr, 4, v)) return v;
+      }
+      if (addr == 0xFFB00008 && g_sbChars)
+        if (const UINT32 t = SBMotTable(ram, crom)) return t;
+      if (g_sbChars && addr >= 0xFFAD0000 && addr < 0xFFAD0000 + (kSBMotMax + 1) * 4)
+        if (const UINT32 t = SBHitRead(ram, crom, addr)) return t;
+      if (g_sbChars && addr >= 0xFF800000)
+      {
+        UINT32 v;
+        if (SBSkelRead(ram, addr, &v)) return v;
+      }
       return *(UINT32 *) &crom[(addr&0x7FFFFF)];
+    }
 
   // Real3D registers
   case 0x84:
@@ -13001,6 +14014,26 @@ static void SatelliteCloneApply(UINT8 *ram)
 void CModel3::RunPPC(unsigned cycles)
 {
   ppc_execute(cycles);
+  {	// TEMP 12/21: where the game hangs
+    static const bool on = DevEnv("PONMI_THRBOT") != nullptr; static UINT32 lf = 0; static int same = 0;
+    if (on)
+    {
+      if (g_ppcTraceFrame != lf) { lf = g_ppcTraceFrame; same = 0; }
+      else if (++same >= 200 && same < 240)
+      {
+        printf("HANG f%u pc=%08X lr=%08X", lf, ppc_get_pc(), ppc_get_lr());
+        for (int k = 0; k < 32; k++) printf(" r%d=%X", k, ppc_get_gpr(k));
+        printf("\n");
+        if (same == 200)
+        {
+          const UINT32 sp = ppc_get_gpr(1); printf("HANGSTACK");
+          for (UINT32 q = sp & ~3u; q < sp + 0x300 && q < 0x800000; q += 4) printf(" %X", *(UINT32 *) &ram[q]);
+          printf("\n"); FILE *f = fopen("hang_ram.bin", "wb"); if (f) { fwrite(ram, 1, 0x800000, f); fclose(f); }
+        }
+        fflush(stdout);
+      }
+    }
+  }
 
   // The MIDI port USART's clock: 16 x 31.25 kbaud (the games set the 8251's x16
   // mode, 4E), as MAME's Model 2 (the same uPD71051 to the SCSP)
@@ -13048,7 +14081,12 @@ void CModel3::RunMainBoardFrame(void)
 	// cabinet is not in a game (own link state != 4) the record is emptied, so a (re)join sends every costume again.
 	if (m_game.name == "spikeofe" && g_spikeofe8task && ram[0x140104 ^ 3] != 4)
 		memset(&ram[0x3C24], 0, 8 * 4);
-	if (m_game.name == "spikeofe") { const int m8 = ram[0x104008 ^ 3], m9 = ram[0x104009 ^ 3]; TileGen.SetCharSel(m8 == 5 && (m9 == 1 || m9 == 4 || m9 == 5)); TileGen.SetA88(ram[0x10402C ^ 3] == 7 && ram[0x10402D ^ 3] == 88); TileGen.SetGateMode((m8 == 6 && m9 == 0) || (m8 == 7 && (m9 == 1 || m9 == 8 || m9 == 9)), (m8 == 6 && m9 == 0) || (m8 == 7 && (m9 == 1 || m9 == 8)));   // 12/01 (owner): the gate before a game -> title_gate.png   // 12/01 (owner): character select (05 01 / 05 04 / 05 05, logged) -> CharSel.png
+	if (m_game.name == "spikeofe") { const int m8 = ram[0x104008 ^ 3], m9 = ram[0x104009 ^ 3]; 
+	  const bool hold8 = ((m8 == 5 && m9 == 2) || (m8 == 6 && m9 == 0) || (m8 == 7 && m9 == 1)) && g_sel8On;	// 05 02: the close-up when joining a game that runs TileGen.SetSel8Hold(hold8);
+	  { static const bool vd = DevEnv("PONMI_VDUMP") != nullptr; static int n = 0; static bool was = false; if (m8 == 5 && m9 == 3) was = true;	// TEMP dev: the 2D memory and the RAM after joining, every 40 frames
+	    if (vd && was && n < 45 && g_ppcTraceFrame % 40 == 0) { char nm[64]; snprintf(nm, sizeof(nm), "vd_%02d.bin", n); if (FILE *f = fopen(nm, "wb")) { fwrite(TileGen.SatVRAM(), 1, 0x120000, f); fwrite(TileGen.SatRegs(), 4, 64, f); fwrite(ram, 1, 0x200000, f); fclose(f); } printf("vd %d: mode %d %d link %d\n", n++, m8, m9, ram[0x140104 ^ 3]); } }
+	  { static int l8 = -1; const int now = m8 << 16 | m9 << 8 | ram[0x140104 ^ 3]; if (DevEnv("PONMI_SELLOG") && now != l8) { l8 = now; if (FILE *f = fopen("sel8log.txt", "a")) { fprintf(f, "%u mode %d %d link %d sel8 %d cell %d body %d sb %d\n", g_ppcTraceFrame, m8, m9, ram[0x140104 ^ 3], (int) g_sel8On, g_sel8Cell, ram[(0x1A3F00) ^ 3], (int) g_sbSlot[0]); fclose(f); } } }
+	  TileGen.SetCharSel(hold8 || (m8 == 5 && (m9 == 1 || m9 == 4 || m9 == 5))); TileGen.SetA88(ram[0x10402C ^ 3] == 7 && ram[0x10402D ^ 3] == 88); TileGen.SetGateMode((m8 == 6 && m9 == 0) || (m8 == 7 && (m9 == 1 || m9 == 8 || m9 == 9)), (m8 == 6 && m9 == 0) || (m8 == 7 && (m9 == 1 || m9 == 8)));   // 12/01 (owner): the gate before a game -> title_gate.png   // 12/01 (owner): character select (05 01 / 05 04 / 05 05, logged) -> CharSel.png
 	  TileGen.SetTitle(m8 != 3 ? -1 : (m9 >= 1 && m9 <= 7) ? 0 : ((m9 >= 9 && m9 <= 0x0C) || (m9 >= 0x0E && m9 <= 0x10)) ? 1 : -1); }   // the attract loop (03 00-03 11, logged): 03 01-03 07 TEAM SPIKEOUT PRESENTS (faded in from red / out to black by the colour offset), 03 09-03 0C and 03 0E-03 10 SPIKEOUT FINAL EDITION (twice a loop) -> title_yellow.png; only while layer 2 is on and above the 3D   // 12/01 (owner): TEAM SPIKEOUT PRESENTS -> title_white.png (03 03; 03 01 = the red / white screen before it, owner: red too)
 	if (g_satView.on && g_satView.inGame && m_config["SatelliteFontDump"].ValueAsDefault<bool>(false))
 	{
@@ -13071,6 +14109,11 @@ void CModel3::RunMainBoardFrame(void)
 	if (g_spikeoutAIProfile) SpikeoutAIProfFrame(ram);   // 11/23 AIProfile
 	if (g_spikeoutScenarioLog) SpikeoutScenarioLog(ram);
 	if (g_spikeoutItemLog) SpikeoutItemLog(ram);
+#ifdef PONMI_DEV
+	if (ArenaTick(ram)) g_fn.ok = false;   // 12/23: the bots' floor map is made again
+#endif
+	SpikeoutSBCharsTick(ram);   // 12/20 SBChars
+	if (m_game.name == "spikeofe") SpikeoutSelfDownTick(ram, Inputs && Inputs->start[0] && Inputs->start[0]->value != 0);   // 12/13 (owner): Start held 5 s -> own player down
 	SpikeoutP1StateTick(ram);   // bot cabinets mark their link record, so the bots can tell a started human (bots must not start a game on their own)
 	SpikeoutSessionTick(ram);   // 11/17: the games in the link, for the lobby / Discord
 	if (g_floorDump && SpikeoutFloorDumpDue(ram))
@@ -13638,14 +14681,614 @@ struct SpkCloneRec { uint8_t b[0x300]; };   // 12/05: SimNetBoard.cpp - the "NAM
 extern SpkCloneRec g_spkCloneRecs[4];
 extern volatile int g_spkCloneRecN;
 extern volatile unsigned g_spkCloneOwnSeq;
-struct SpkSegName1 { bool ok, bot; char name[128]; uint8_t av[25]; };   // 12/05: SimNetBoard.cpp - every node's name / bot mark from its segment
+struct SpkSegName1 { unsigned char link, body; unsigned short game;	// 12/22: the link state (+4), the game (+0x3C), the body + 1 (SBChars)
+ bool ok, bot; char name[128]; uint8_t av[25]; uint8_t sb; };   // 12/05: SimNetBoard.cpp - every node's name / bot mark from its segment   // 12/20 sb: +0x2F8 SBChars
 struct SpkSegNames { unsigned seq; SpkSegName1 n[8]; };
 extern SpkSegNames g_spkSegNames;
 extern std::mutex g_spkSegNamesMx;
+// 12/20 SBChars (see g_sbChars): Shift on the select screen switches our pick (a human; a bot keeps its AIChar)
+// 12/21 (owner: only the old four could be picked on a continue): a continue's select is a picture over the stage (link state 4):
+// 4 faces of 10 x 10 tiles on layer 0, columns 8 / 20 / 32 / 44, numbers B + 14 / 0 / 1E / A; bit 15 = the pick is made
+// 12/22 (owner: 6 x 2, Shenlong Rudolf Raphael Kitty): the grid's cell = y * 6 + x. Columns 0-3 are SB's own 2 x 4 (row 0 Spike White
+// Linda Tenshin, row 1 Alberto Hikaru Gorn Fengli: set = row); columns 4-5 the third set (row 0 Shenlong Rudolf, row 1 Raphael Kitty)
+void SB12Of(int c, int &set, int &body)
+{
+	static const int kB8[8] = { 0, 1, 2, 3, 1, 2, 0, 3 }, kB2[4] = { 3, 0, 1, 2 }, kB3[4] = { 2, 3, 0, 1 };	// 12/22 (owner: 4 more): 8 x 2, columns 6-7 Bullet Clay / Champ Tsuka
+	const int x = c % 8, y = c / 8;
+	if (x < 4) { set = y; body = kB8[y * 4 + x]; } else if (x < 6) { set = 2; body = kB2[y * 2 + x - 4]; } else { set = 3; body = kB3[y * 2 + x - 6]; }
+}
+int SB12Cell(int set, int body)
+{
+	for (int c = 0; c < 16; c++) { int s2, b2; SB12Of(c, s2, b2); if (s2 == set && b2 == body) return c; }
+	return 0;
+}
+static int s_sbContRow = -1; static bool s_sbContDone = false;
+volatile int g_sbContFace = -1;	// the row of the faces while the Spikers Battle four are the choice (TileGen draws theirs)
+volatile int g_cont8Row = -1, g_cont8Cell = -1, g_cont8Body = -1; volatile bool g_cont8Done = false; extern volatile bool g_sel8Have;	// 12/22 (owner): all 8 on the continue too (partover/sel8.bin)
+static void SBContSelect(const UINT8 *ram)
+{
+	const int row0 = g_cont8Row; g_cont8Row = -1;
+	s_sbContRow = -1; s_sbContDone = false; g_sbContFace = -1;
+	if (ram[0x140104 ^ 3] != 4 || ram[0x104008 ^ 3] != 7) return;
+	auto t = [&](int x, int y) { return (int) *(const UINT16 *) &ram[(0x188000 + y * 128 + x * 2) ^ 2]; };
+	for (int y = 10; y <= 30; y++)
+	{
+		const int b = t(20, y) & 0x3FFF;
+		if ((t(8, y) & 0x3FFF) != b + 0x14 || (t(32, y) & 0x3FFF) != b + 0x1E || (t(44, y) & 0x3FFF) != b + 0xA || (t(21, y) & 0x3FFF) != b + 1) continue;
+		s_sbContRow = y; s_sbContDone = ((t(8, y) | t(20, y) | t(32, y) | t(44, y)) & 0x8000) != 0;
+		if (g_sel8Have)
+		{
+			if (row0 < 0) g_cont8Body = -1;
+			for (int k = 0; k < 4; k++) { const int f = t(7 + 12 * k, y) & 0x3FFF; if (f && f != 0x20) g_cont8Body = k; }	// the game's frame stands around it
+			g_cont8Row = y; g_cont8Done = s_sbContDone; g_cont8Cell = g_sel8Cell >= 0 ? (int) g_sel8Cell : g_cont8Body >= 0 ? SB12Cell(s_sbOwn, g_cont8Body) : -1;
+		}
+		else if (s_sbOwn) g_sbContFace = y;
+		return;
+	}
+}
+// 12/22 (owner: all 8 on one screen): our own cursor on Spikers Battle's grid of 4 x 2; the game's cursor (4 faces) is led to the body
+// that belongs to it, a button counts only when it is there. PONMI_SELTEST: a made-up player for the test
+volatile int g_sel8Cell = -1; extern volatile int g_selBody; extern volatile bool g_sel8On;
+static bool Sel8Test() { static const bool s = DevEnv("PONMI_SELTEST") != nullptr; return s; }
+static bool s_sel8New = false;	// 12/22 (owner: on the second continue the lever did nothing): set when a select (or a continue) starts
+static void Sel8Input(UINT8 &data, bool cont)
+{
+	static const int kX[4] = { 0, 1, 1, 0 }, kY[4] = { 0, 1, 0, 1 };	// body: Spike White Linda Tenshin -> the game's 2 x 2
+	static UINT32 lastF = 0xFFFFFFFFu, t = 0; static UINT8 held = 0xFF, out = 0, wait = 0; static int phase = 0, fire = 0; static bool done = false;
+	UINT8 in = (UINT8) ~data;
+	if (g_ppcTraceFrame != lastF)
+	{
+		if (g_ppcTraceFrame - lastF > 30 || s_sel8New) { s_sel8New = false; g_sel8Cell = -1; held = 0xFF; phase = 0; fire = 0; wait = 0; t = 0; done = false; }	// a new select
+		lastF = g_ppcTraceFrame; t++;
+		if (Sel8Test())
+		{
+			static const UINT8 kS[] = { 0x40, 0x40, 0x40, 0x10, 0x80, 0x80, 0x80, 0x20, 0x10, 0x40 };	// along the first row, down, back, up, down, one to the right: Hikaru
+			static const char *want = DevEnv("PONMI_SELTEST"); const int c = want[1] && want[2] ? -1 : want[1] ? (want[0] - '0') * 10 + want[1] - '0' : want[0] - '0';	// one or two digits: that cell (0-11)
+			if (c >= 0) { if (g_sel8Cell >= 0) in = t % 12 >= 4 || t < 60 ? 0 : (g_sel8Cell / 8) != (c / 8) ? 0x10 : (g_sel8Cell % 8) != (c % 8) ? 0x40 : DevEnv("PONMI_SELBG") ? 0 : 0x01; }
+			else {
+			const unsigned k = (t - 60) / 40; in = t >= 60 && k < sizeof(kS) && (t - 60) % 40 < 6 ? kS[k] : 0; if (t >= 500 && t < 506) in = 0x01; }
+		}
+		const int at = cont ? g_cont8Body : g_selBody;	// where the game's cursor is
+		if (g_sel8Cell < 0 && at >= 0) g_sel8Cell = SB12Cell(s_sbOwn, at);
+		const UINT8 edge = (UINT8) (in & ~held); held = in; out = 0;
+		if (g_sel8Cell >= 0)
+		{
+			int x = g_sel8Cell % 8, y = g_sel8Cell / 8;
+			if (!wait && !fire && (!done || cont))	// 12/22 (owner): once decided the lever no longer moves the cursor (not on a continue: the game goes on at once)
+			{
+				if (edge & 0x40) x = (x + 1) % 8; if (edge & 0x80) x = (x + 7) % 8;
+				if (edge & (0x20 | 0x10)) y ^= 1;	// up / down: the other row (12/22 owner: Shift no longer switches)
+				if (cont && (edge & 0xC0)) { const int c = (g_sel8Cell + ((edge & 0x40) ? 1 : 15)) % 16; x = c % 8; y = c / 8; }	// one row of 16
+				g_sel8Cell = y * 8 + x; { int st, bd; SB12Of(g_sel8Cell, st, bd); s_sbOwn = (UINT8) st; } wait = (UINT8) ((edge & 0x0B) | ((edge & 0x04) ? 0x01 : 0));	// 12/22 (owner): Shift decides too (as B)
+			}
+			int wantSet, want; SB12Of(g_sel8Cell, wantSet, want);
+			if (phase > 0) phase--;
+			if (at >= 0 && at != want) { static UINT8 dir = 0; if (!phase) { phase = 8; dir = cont ? (want > at ? 0x40 : 0x80) : kX[at] != kX[want] ? (kX[want] ? 0x40 : 0x80) : (kY[want] ? 0x10 : 0x20); } if (phase > 4) out = dir; }
+			else if (!phase && wait) { if (++fire > 4) { fire = 0; wait = 0; done = true; } else out = wait; }
+		}
+	}
+	data = (UINT8) ~out;
+}
+static void SpikeoutSBInput(const UINT8 *ram, UINT8 &data)
+{
+	static int lastKind = 0;
+	const int kind = (g_sbChars && ram[0x140104 ^ 3] == 2 && (!g_spikeoutAI || SpkHumanHere() || Sel8Test()) && g_sel8On) ? 1
+		: (g_sbChars && g_cont8Row >= 0 && !s_sbContDone && (!g_spikeoutAI || SpkHumanHere() || Sel8Test())) ? 2 : 0;
+	if (kind != lastKind && kind) s_sel8New = true;	// a new select: its own cursor, not locked
+	lastKind = kind;
+	if (kind) { Sel8Input(data, kind == 2); return; }
+	if (!g_sbChars || (ram[0x140104 ^ 3] != 2 && (s_sbContRow < 0 || s_sbContDone))) return;
+	if (g_spikeoutAI && !SpkHumanHere()) { s_sbOwn = (UINT8) g_sbBotPick; return; }
+	// 12/22 (owner): Shift no longer switches old / new characters (all 8 are on the select screen)
+}
+// every frame: our choice into our link record, and every slot's choice for the renderer
+// 12/22 (owner: "SB's hands open and close"): Spikers Battle's grip, ported. Each hand has a value 0-255 (0 = the fist) that
+// moves to a target in a number of frames along a 3-key curve (SB 0x0C03E2F0: the middle key at (0.5 + ease / 256) of the
+// time, valued target + (start - target) x that share - here straight lines between the keys). When a motion starts SB picks a
+// preset (table 0x0C1713C0: flags, frames, target, ease) from the motion record's flags (0x0C03DDF0, +0x29C / +0x2A0 = f0 / f8);
+// the record's events (op 0x1D: frame, flags, frames, target, ease; handler 0x0C03A1D0 -> 0x0C03E240) set one or both hands
+// (flags bit 0 / 1) on their frame; flags 0x10 = take that preset's values; 4 / 8 = the open (gp) / pointing (gf) shapes, a
+// change between them starts again from 0; motions SB has no record for keep the game's own hand. Presets 8 and 10 go back to the default after 20 frames (0x0C03E130). The shape
+// is value x (n + 1) / 255, at most n (0x0C03DD00). Alberto (SB kind 7) has the open hand (preset 5) where the others have
+// the fist (4). Data: partover/sbgrip.bin (spkrbtl_work/sbgrip_build.py), the shapes' models partover/sbhand.bin (mkhand.py).
+struct SBGripMot { UINT32 f0 = 0, f8 = 0; std::vector<std::array<int, 5>> ev; };
+struct SBGripBody { UINT32 kind7 = 0, ngp = 0, ngf = 0; std::unordered_map<UINT32, SBGripMot> mot; };
+static void SBGripTick(UINT8 *ram, const UINT8 *sl)
+{
+	static bool s_load = false, s_oks[3] = {};
+	static UINT8 s_pre[64][4];
+	static SBGripBody s_bs[3][4];	// 12/22: [1] = the third set (partover/v2)
+	for (int set = 0; set < 3 && !s_load; set++)
+	{
+		bool &s_ok = s_oks[set];
+		SBGripBody *s_b = s_bs[set];
+		char nm[260]; snprintf(nm, sizeof(nm), set == 2 ? "%s/v3/sbgrip.bin" : set ? "%s/v2/sbgrip.bin" : "%s/sbgrip.bin", SBDataDir());
+		if (FILE *f = SBFile(nm))
+		{
+			UINT32 h[2] = {}, nb = 0;
+			bool ok = fread(h, 4, 2, f) == 2 && h[0] == 0x31474253 && h[1] <= 64 && fread(s_pre, 4, h[1], f) == h[1] && fread(&nb, 4, 1, f) == 1 && nb <= 4;
+			for (UINT32 b = 0; ok && b < nb; b++)
+			{
+				UINT32 w[5];
+				ok = fread(w, 4, 5, f) == 5 && w[0] < 4 && w[4] < 5000;
+				if (!ok) break;
+				SBGripBody &B = s_b[w[0]]; B.kind7 = w[1]; B.ngp = w[2]; B.ngf = w[3];
+				for (UINT32 k = 0; ok && k < w[4]; k++)
+				{
+					UINT32 m[6]; ok = fread(m, 4, 6, f) == 6 && m[5] < 64;
+					if (!ok) break;
+					SBGripMot &M = B.mot[m[0]]; M.f0 = m[1]; M.f8 = m[2];
+					for (UINT32 e = 0; ok && e < m[5]; e++)
+					{
+						UINT8 r[8]; ok = fread(r, 1, 8, f) == 8;
+						M.ev.push_back({ r[0] | (r[1] << 8), r[2], r[3], r[4], (int) (INT8) r[5] });
+					}
+				}
+			}
+			fclose(f);
+			s_ok = ok;
+			printf("SB grip: %s %s\n", nm, ok ? "loaded" : "not valid");
+		}
+	}
+	s_load = true;
+	struct Hand { int flags = 4; float v = 0, v0 = 0, vm = 0, v1 = 0; int t = 0, mid = 0, dur = 0; };
+	static Hand H[8][2];
+	static UINT16 s_m[8] = {}, s_f[8] = {};
+	static int s_pc[8] = {}, s_since[8] = {};
+	static bool s_on[8] = {};
+	for (int i = 0; i < 8; i++)
+	{
+		const UINT32 rob = 0x1A0000 + i * 0x4000;
+		const unsigned body = ram[(rob + 0x3F00) ^ 3];
+		if (sl[i] < 1 || sl[i] > 3 || !s_oks[sl[i] - 1]) { s_on[i] = false; g_sbHand[i][0] = g_sbHand[i][1] = -1; continue; }
+		if (body >= 4) { g_sbHand[i][0] = g_sbHand[i][1] = -1; continue; }
+		const SBGripBody &B = s_bs[sl[i] - 1][body];
+		const UINT16 m = *(const UINT16 *) &ram[(rob + 0x3C) ^ 2], fr = *(const UINT16 *) &ram[(rob + 0x3E) ^ 2];
+		auto setHand = [&](int h, int flags, int dur, int target, int ease)	// 0x0C03E2F0
+		{
+			Hand &x = H[i][h];
+			if (((x.flags & 4) && (flags & 8)) || ((x.flags & 8) && (flags & 4))) x.v = 0;
+			x.flags = flags;
+			if (dur <= 0) { x.v = (float) target; x.dur = 0; return; }
+			x.v0 = x.v; x.v1 = (float) target; x.dur = dur; x.t = 0;
+			x.mid = (int) ((ease / 256.0f + 0.5f) * dur);
+			x.vm = target + (x.v0 - target) * x.mid / dur;
+		};
+		auto apply = [&](int flags, int dur, int target, int ease)	// 0x0C03E240
+		{
+			if (flags & 0x10) { const UINT8 *p = s_pre[dur & 63]; flags = p[0] | (flags & 3); dur = p[1]; target = p[2]; ease = (INT8) p[3]; }
+			if (flags & 1) setHand(0, flags, dur, target, ease);
+			if (flags & 2) setHand(1, flags, dur, target, ease);
+		};
+		const int def = B.kind7 ? 5 : 4;
+		auto preset = [&](int P, int hands) { const UINT8 *p = s_pre[P & 63]; apply(p[0] | hands, p[1], p[2], (INT8) p[3]); s_pc[i] = P; };
+		if (!s_on[i]) { s_on[i] = true; s_m[i] = 0xFFFF; for (Hand &x : H[i]) x = Hand(); H[i][0].v = H[i][1].v = B.kind7 ? 255.0f : 0.0f; }
+		const bool start = m != s_m[i] || fr < s_f[i];
+		auto it = B.mot.find(m);
+		if (start)	// 0x0C03DDF0
+		{
+			const UINT32 f0 = it != B.mot.end() ? it->second.f0 : 0, f8 = it != B.mot.end() ? it->second.f8 : 0;
+			int P;
+			if (f0 & 0x400000) P = (f8 & 0x40) ? def : 6;
+			else if (f0 & 0x800000) P = (f0 & 0x800) ? 9 : 7;
+			else if ((f0 & 0x200) && !(f0 & 0x800)) P = def;
+			else if (f0 & 4) P = def;
+			else if (f0 & 0x400) P = 8;
+			else if (f0 & 0x800) P = 9;
+			else if (f0 & 0x20000) P = 10;
+			else P = def;
+			preset(P, 3);
+			s_since[i] = 0;
+			s_f[i] = 0;
+		}
+		if (it != B.mot.end())	// the record's events on their frame (SB's own length: the motions keep it)
+			for (const auto &e : it->second.ev)
+				if ((int) e[0] > (start ? -1 : (int) s_f[i]) && (int) e[0] <= (int) fr) apply(e[1], e[2], e[3], e[4]);
+		s_m[i] = m; s_f[i] = fr;
+		if ((s_pc[i] == 8 || s_pc[i] == 10) && ++s_since[i] > 20) preset(def, 3);	// 0x0C03E130
+		for (int h = 0; h < 2; h++)
+		{
+			Hand &x = H[i][h];
+			if (x.dur > 0)
+			{
+				x.t++;
+				if (x.t >= x.dur) { x.v = x.v1; x.dur = 0; }
+				else if (x.t <= x.mid) x.v = x.mid > 0 ? x.v0 + (x.vm - x.v0) * x.t / x.mid : x.vm;
+				else x.v = x.vm + (x.v1 - x.vm) * (x.t - x.mid) / (x.dur - x.mid);
+			}
+			const bool gf = (x.flags & 8) != 0;
+			const int n = (int) (gf ? B.ngf : B.ngp);
+			int k = n > 0 ? (int) std::max(0.0f, std::min(255.0f, x.v)) * (n + 1) / 255 : 0;
+			if (k > n) k = n;
+			g_sbHand[i][h] = it == B.mot.end() ? -1 : (INT16) (k | (gf ? 0x100 : 0));	// a motion with no Spikers Battle record (hit, down, hold - Spikeout's own): the game's own hand (its partover holds the SB shape)
+		}
+	}
+}
+#ifdef PONMI_DEV
+// 12/24 StartHP=N (owner: start a game in the HELP state, to check it; 0 = off): the own player's HP (Rob +0x3F02) goes down
+// to N as a game started from the title begins and after each continue (HELP = 1-149). Held for the first 2 seconds, as the game fills it there.
+// One cabinet only: in a link the others would not know of it.
+static int g_startHP = 0;
+static void SpikeoutStartHPTick(UINT8 *ram)
+{
+	static bool armed = true; static UINT32 first = 0;
+	if (g_startHP <= 0 || ram[0x10065A ^ 3] > 1) return;
+	if (ram[0x140104 ^ 3] == 1) { armed = true; first = 0; return; }	// title / attract
+	const unsigned node = ram[0x10065B ^ 3];
+	const UINT32 rob = 0x1A0000 + (node >= 1 && node <= 8 ? node - 1 : 0) * 0x4000;
+	UINT16 &hp = *(UINT16 *) &ram[(rob + 0x3F02) ^ 2];
+	if (!SpikeoutInStage(ram) || !(*(const UINT32 *) &ram[rob] & 1)) return;
+	if ((INT16) hp <= 0) { armed = true; first = 0; return; }	// beaten: the continue starts so too (owner, 12/24)
+	if (!armed) return;
+	static const bool s_hold = DevEnv("PONMI_HOLDHP") != nullptr;	// test: stay there, never beaten (the enemies untouched)
+	if (s_hold) { hp = (UINT16) g_startHP; return; }
+	if (!first) { first = g_ppcTraceFrame; printf("StartHP: %d -> %d (frame %u)\n", hp, g_startHP, g_ppcTraceFrame); }
+	if (g_ppcTraceFrame - first > 120) { armed = false; return; }
+	if ((INT16) hp > g_startHP) hp = (UINT16) g_startHP;
+}
+#endif
+static void SpikeoutSBCharsTick(UINT8 *ram)
+{
+#ifdef PONMI_DEV
+	SpikeoutStartHPTick(ram);
+	{	// 12/21 dev: ramdump.req in the working folder -> the 8 MB PowerPC RAM to ramdump_N.bin (the request file is removed)
+		static int s_k = 0, s_n = 0;
+		if ((++s_k % 30) == 0)
+			if (FILE *rq = fopen("ramdump.req", "rb"))
+			{
+				fclose(rq); remove("ramdump.req");
+				char nm[64]; snprintf(nm, sizeof(nm), "ramdump_%d.bin", s_n++);
+				if (FILE *fp = fopen(nm, "wb")) { fwrite(ram, 1, 0x800000, fp); fclose(fp); printf("ramdump: %s (frame %u)\n", nm, g_ppcTraceFrame); }
+			}
+	}
+	{	// 12/21 dev: motuse.txt - which motion ids each character plays (character, motion, frames seen), rewritten every 10 s
+		static unsigned s_use[5][4096]; static int s_t = 0;
+		for (unsigned nd = 0; nd < 4; nd++)
+		{
+			const UINT32 rob = 0x1A0000 + nd * 0x4000;
+			const unsigned chr = ram[(rob + 0x3F00) ^ 3];
+			const unsigned m = *(const UINT16 *) &ram[(rob + 0x3C) ^ 2];
+			if (chr < 5 && m < 4096) s_use[chr][m]++;
+		}
+		if (DevEnv("PONMI_WEAK") && SpikeoutInStage(ram))	// TEMP 12/21: every enemy has 1 HP (quick clears), the players are full
+			for (unsigned nd = 0; nd < 20; nd++)
+			{
+				UINT16 &hp = *(UINT16 *) &ram[(0x1A0000 + nd * 0x4000 + 0x3F02) ^ 2];
+				if (nd >= std::max<unsigned>(1, ram[0x10065A ^ 3]) && (short) hp > 1) hp = 1;
+				static const int s_tired = atoi(DevEnv("PONMI_WEAK"));	// 2 = our own HP low (the tired pose)
+				if (nd == 0) hp = s_tired == 2 ? 20 : 200;
+				if (s_tired == 3 && nd >= std::max<unsigned>(1, ram[0x10065A ^ 3])) *(float *) &ram[0x1A0000 + nd * 0x4000 + 0x380] = 300.0f;	// 3 = the enemies far away
+			}
+		// 12/22 the owner: the prologue room (stage 7) is no measure (its enemies stand bent, its boss has a flame thrower): 1 HP there, the test starts behind its gate
+		if (DevEnv("PONMI_BJ") && atoi(DevEnv("PONMI_BJ")) / 2 == 1 && SpikeoutInStage(ram) && ram[0x10402C ^ 3] == 7)
+			for (unsigned nd = 0; nd < 20; nd++) { UINT16 &hp = *(UINT16 *) &ram[(0x1A0000 + nd * 0x4000 + 0x3F02) ^ 2]; if (nd == 0) hp = 200; else if (nd >= std::max<unsigned>(1, ram[0x10065A ^ 3]) && (short) hp > 1) hp = 1; }
+		if (DevEnv("PONMI_BJ") && atoi(DevEnv("PONMI_BJ")) / 2 == 1 && g_ppcTraceFrame > 2060 && SpikeoutInStage(ram) && ram[0x10402C ^ 3] != 7)	// TEMP 12/22: one enemy held in front of the player at 0.7-1.9 m, the others far; hits -> reach.txt
+		{
+			static FILE *rf = fopen("reach.txt", "w"); static unsigned s_e = 0; static short s_hp = 0; static float fx, fz, ox, oz; static unsigned s_last = 0; static bool s_spot = false; static float s_sp[3], s_p0[3]; static UINT16 s_yaw = 0, s_y0 = 0;	// a place without a wall: every trial goes back there
+			auto G = [&](UINT32 o) -> float & { return *(float *) &ram[0x1A0000 + o]; };
+			const unsigned u = g_ppcTraceFrame % 200, n = g_ppcTraceFrame / 200; const float D = 0.7f + 0.2f * (n % (DevEnv("PONMI_BJHOLD") ? 5 : 7));
+			auto HP = [&](unsigned e) -> UINT16 & { return *(UINT16 *) &ram[(0x1A0000 + e * 0x4000 + 0x3F02) ^ 2]; };
+			HP(0) = 200;
+			if (u == 0) { s_e = 0; for (unsigned e = 1; e < 20 && !s_e; e++) if (*(UINT32 *) &ram[0x1A0000 + e * 0x4000] && (short) HP(e) > 0 && ram[(0x1A0000 + e * 0x4000 + 0x73) ^ 3] < 4 && std::abs(G(e * 0x4000 + 0x380) - G(0x380)) < 12 && std::abs(G(e * 0x4000 + 0x388) - G(0x388)) < 12) s_e = e; if (!s_spot && n % 12 >= 7) s_e = 0; g_bjEnemy = s_e != 0; }
+			if (s_spot && std::abs(s_sp[0] - G(0x380)) + std::abs(s_sp[2] - G(0x388)) > 15) s_spot = false;	// another area
+			if (s_spot && s_e && u >= 34 && u < 60) { G(0x380) = s_sp[0]; G(0x384) = s_sp[1]; G(0x388) = s_sp[2]; *(UINT16 *) &ram[(0x1A0000 + 0x2A) ^ 2] = s_yaw; }
+			// 12/22 (the owner: it does not face the enemy): the opponent is the one Shift turned the player to, and it is put where the player looks NOW
+			auto FE = [&](unsigned e) { return (INT16) (UINT16) (*(const UINT16 *) &ram[(0x1A0000 + 0x2A) ^ 2] - *(const UINT16 *) &ram[(0x1A0000 + 0x3260 + 2 * e) ^ 2]); };
+			if (u == 38 && s_e) { int best = 99999; for (unsigned e = 1; e < 20; e++) if (*(UINT32 *) &ram[0x1A0000 + e * 0x4000] && (short) HP(e) > 0 && ram[(0x1A0000 + e * 0x4000 + 0x73) ^ 3] < 4 && std::abs(G(e * 0x4000 + 0x380) - G(0x380)) < 12 && std::abs(G(e * 0x4000 + 0x388) - G(0x388)) < 12 && !(*(const UINT32 *) &ram[0x1A0000 + e * 0x4000 + 0x44] & 0x08038001u)) { const float dx = G(e * 0x4000 + 0x380) - G(0x380), dz = G(e * 0x4000 + 0x388) - G(0x388); const int l = (int) (100 * std::sqrt(dx * dx + dz * dz)); if (l < best) { best = l; s_e = e; } } }
+			if (u >= 40 && u < 62)	// the way the player looks = both feet's ankle to toe
+			{
+				{ const float y = (short) *(const UINT16 *) &ram[(0x1A0000 + 0x2A) ^ 2] * 3.14159265f / 32768.0f; fx = -sinf(y); fz = -cosf(y); } ox = G(0x380); oz = G(0x388); s_p0[0] = ox; s_p0[1] = G(0x384); s_p0[2] = oz; s_y0 = *(const UINT16 *) &ram[(0x1A0000 + 0x2A) ^ 2];
+			}
+			if (s_e && u >= 40 && u < 180) for (unsigned e = 1; e < 20; e++) if (e != s_e && *(UINT32 *) &ram[0x1A0000 + e * 0x4000])	// all the others behind it on the same line: Shift can only turn that way
+			{
+				float dx = G(s_e * 0x4000 + 0x380) - G(0x380), dz = G(s_e * 0x4000 + 0x388) - G(0x388); const float l = std::sqrt(dx * dx + dz * dz);
+				if (u < 62 || l < 0.05f) { dx = fx; dz = fz; } else { dx /= l; dz /= l; }
+				const float w = std::max(l, D) + 3.0f; G(e * 0x4000 + 0x380) = G(0x380) + dx * w; G(e * 0x4000 + 0x388) = G(0x388) + dz * w; G(e * 0x4000 + 0x384) = G(0x384);
+			}
+			if (s_e)
+			{
+				if (u < 40) HP(s_e) = 150;
+				else if (u < 62) { G(s_e * 0x4000 + 0x380) = ox + fx * D; G(s_e * 0x4000 + 0x388) = oz + fz * D; G(s_e * 0x4000 + 0x384) = G(0x384); HP(s_e) = 150; s_hp = 150; }
+				static const bool s_hold = DevEnv("PONMI_BJHOLD") != nullptr;	// the enemy stays at D from the player through the whole string
+				static float s_push = 0, s_pin[2]; if (u == 62) s_push = 0;	// how far the game moved it away from there (a wall)
+				static int s_nh = 0, s_miss = 0; if (u == 62) s_nh = 0;	// hits in this trial: only a place where the punches got through is kept (not through a gate)
+				if (u == 179) { s_miss = s_nh ? 0 : s_miss + 1; if (s_miss >= 3) { s_spot = false; s_miss = 0; } }
+				if (u == 179 && s_nh >= 2 && !s_spot) { s_spot = true; memcpy(s_sp, s_p0, sizeof(s_sp)); s_yaw = s_y0; fprintf(rf, "%u D%.1f SPOT\n", g_ppcTraceFrame, D); }
+				if (s_hold && u >= 63 && u < 180) { const float qx = G(s_e * 0x4000 + 0x380) - s_pin[0], qz = G(s_e * 0x4000 + 0x388) - s_pin[1]; s_push = std::max(s_push, std::sqrt(qx * qx + qz * qz)); }
+				if (s_hold && u >= 62 && u < 180) { G(s_e * 0x4000 + 0x380) = G(0x380) + fx * D; G(s_e * 0x4000 + 0x388) = G(0x388) + fz * D; G(s_e * 0x4000 + 0x384) = G(0x384); s_pin[0] = G(s_e * 0x4000 + 0x380); s_pin[1] = G(s_e * 0x4000 + 0x388); }
+				const unsigned m = *(UINT16 *) &ram[0x1A003C ^ 2];
+				if (rf && u >= 62 && u < 180)
+				{
+					const float dx = G(s_e * 0x4000 + 0x380) - G(0x380), dz = G(s_e * 0x4000 + 0x388) - G(0x388);
+					const UINT32 er = 0x1A0000 + s_e * 0x4000; const bool can = !(*(const UINT32 *) &ram[er + 0x44] & 0x08038001u) && *(const UINT16 *) &ram[(er + 0x3F22) ^ 2] == 0;	// it can be hit (SpkAtkPlan's test)
+					if (m != s_last) { fprintf(rf, "%u D%.1f M %u d%.2f %s\n", g_ppcTraceFrame, D, m, std::sqrt(dx * dx + dz * dz), !can ? "inv" : s_push > 0.45f ? "wall" : "ok"); fprintf(rf, "# push %.2f\n%u FACE %u %d body %u area %u\n", s_push, g_ppcTraceFrame, m, (int) FE(s_e) * 360 / 65536, (unsigned) *(const UINT16 *) &ram[(0x1A0000 + s_e * 0x4000 + 0x3F00) ^ 2], (unsigned) ram[0x10402D ^ 3]); s_last = m; }
+					{	// every frame: the enemy's motion, state, body (waist, chest, head) and the player's hands
+						static FILE *vf = fopen("vic.txt", "w"); auto J = [&](unsigned r, unsigned j, unsigned k) { return *(const float *) &ram[0x1A0000 + r * 0x4000 + 0x38C + j * 0x30 + 36 + k * 4]; };
+						if (vf) { fprintf(vf, "%u %u %u %u %08X %d", g_ppcTraceFrame, m, s_e, (unsigned) *(const UINT16 *) &ram[(er + 0x3C) ^ 2], *(const UINT32 *) &ram[er + 0x44], (int) FE(s_e) * 360 / 65536);
+						for (unsigned r = 0; r < 2; r++) for (unsigned j : { 0u, 1u, 2u, 5u, 9u, 13u, 17u }) fprintf(vf, " %.3f %.3f %.3f", J(r ? s_e : 0, j, 0), J(r ? s_e : 0, j, 1), J(r ? s_e : 0, j, 2)); fprintf(vf, "\n"); }
+					}
+					if ((short) HP(s_e) != s_hp) { fprintf(rf, "%u D%.1f HIT %u -%d d%.2f\n", g_ppcTraceFrame, D, m, s_hp - (short) HP(s_e), std::sqrt(dx * dx + dz * dz)); s_hp = (short) HP(s_e); s_nh++; if (s_hold) { HP(s_e) = 150; s_hp = 150; } }
+					fflush(rf);
+				}
+			}
+		}
+		if (DevEnv("PONMI_BJ") && g_ppcTraceFrame > 2060)	// TEMP 12/22
+		{
+			static FILE *bl = fopen("bjlog.txt", "w");
+			if (bl)
+			{
+				const UINT32 rob = 0x1A0000; auto F = [&](UINT32 o) { return *(const float *) &ram[rob + o]; };
+				fprintf(bl, "%u %u %.3f %.3f %.3f |", g_ppcTraceFrame, (unsigned) *(const UINT16 *) &ram[(rob + 0x3C) ^ 2], F(0x380), F(0x384), F(0x388));
+				for (int j = 0; j < 28; j++) { for (int k = 0; k < 12; k++) fprintf(bl, " %.3f", F(0x38C + j * 0x30 + k * 4)); fprintf(bl, " ;"); }
+				fprintf(bl, "\n"); fflush(bl);
+			}
+		}
+		if (const char *rd = DevEnv("PONMI_RAMDUMP"))	// TEMP 12/21: "f1,f2,.." = the work RAM at these frames
+		{
+			static UINT32 s_done = 0;
+			for (const char *q = rd; q; q = strchr(q, ','), q = q ? q + 1 : nullptr)
+				if ((UINT32) atoi(q) == g_ppcTraceFrame && s_done != g_ppcTraceFrame)
+				{
+					s_done = g_ppcTraceFrame; char fnm[40]; sprintf(fnm, "ramd_%05u.bin", g_ppcTraceFrame);
+					if (FILE *fp = fopen(fnm, "wb")) { fwrite(&ram[0x100000], 1, 0xA8000, fp); fclose(fp); }
+				}
+		}
+		if (DevEnv("PONMI_MOTSEQ"))	// TEMP 12/21: each player's motion changes in order (for pairing move slots)
+		{
+			static FILE *ms = fopen("motseq.txt", "w"); static unsigned s_last[20];
+			static UINT32 s_st = ~0u; const UINT32 st = (UINT32) SpikeoutInStage(ram) << 16 | ram[0x10402C ^ 3] << 8 | ram[0x140104 ^ 3] | ram[0x1A1E0D ^ 3] << 24;
+			if (ms && st != s_st) { s_st = st; fprintf(ms, "%u S %06X\n", g_ppcTraceFrame, st); fflush(ms); }
+			for (unsigned nd = 0; ms && nd < 20; nd++)
+			{
+				const UINT32 rob = 0x1A0000 + nd * 0x4000;
+				const unsigned m = *(const UINT16 *) &ram[(rob + 0x3C) ^ 2];
+				if (m == s_last[nd]) continue;
+				s_last[nd] = m;
+				fprintf(ms, "%u %u %u %u %08X\n", g_ppcTraceFrame, nd, (unsigned) ram[(rob + 0x3F00) ^ 3], m, *(const UINT32 *) &ram[rob + 0x38]);
+				fflush(ms);
+			}
+		}
+		static const bool s_mu = DevEnv("PONMI_MOTUSE") != nullptr;	// 12/22 (owner: short stops in link play): only when asked for
+		if (s_mu && ++s_t % 600 == 0)
+			if (FILE *fp = fopen("motuse.txt", "w"))
+			{
+				for (int c = 0; c < 5; c++) for (int m = 1; m < 4096; m++) if (s_use[c][m]) fprintf(fp, "%d %d %u\n", c, m, s_use[c][m]);
+				fclose(fp);
+			}
+	}
+#endif
+#ifdef PONMI_DEV
+	if (const char *sp = DevEnv("PONMI_SYNCLOG"))	// TEMP 12/21: the state of all 20 fighters per game frame, to find where a cabinet leaves the others
+	{
+		static FILE *f = fopen(sp, "wb"); static UINT32 last = 0;
+		const UINT32 sy = *(const UINT32 *) &ram[0x1000A8];
+		if (f && sy != last)
+		{
+			last = sy;
+			UINT32 r[4 + 28 + 20 * 8] = {}; int n = 0;
+			r[n++] = 0x31434E53; r[n++] = sy; r[n++] = g_ppcTraceFrame; r[n++] = (ram[0x140104 ^ 3] << 24) | (ram[0x10402C ^ 3] << 16) | (ram[0x10402D ^ 3] << 8) | ram[0x10065B ^ 3];
+			for (int i = 0; i < 28; i++) r[n++] = *(const UINT32 *) &ram[0x100040 + 4 * i];
+			for (int k = 0; k < 20; k++)
+			{
+				const UINT32 b = 0x1A0000 + k * 0x4000;
+				static const UINT16 o[6] = { 0x0, 0x380, 0x384, 0x388, 0x3C, 0x44 };
+				for (int i = 0; i < 6; i++) r[n++] = *(const UINT32 *) &ram[b + o[i]];
+				r[n++] = *(const UINT32 *) &ram[b + 0x3F00];
+				r[n++] = k < 8 ? g_sbSlot[k] : 0;
+			}
+			fwrite(r, 4, n, f); if (sy % 60 == 0) fflush(f);
+		}
+	}
+#endif
+#ifdef PONMI_DEV
+	if (DevEnv("PONMI_CONT"))	// TEMP 12/21: get knocked out at frame 2400, and what changes until we are back
+	{
+		static FILE *f = fopen("cont.txt", "w"); static UINT8 last[24] = {};
+		const UINT32 rob = 0x1A0000 + (ram[0x10065B ^ 3] >= 1 && ram[0x10065B ^ 3] <= 8 ? ram[0x10065B ^ 3] - 1 : 0) * 0x4000;
+		UINT16 &hp = *(UINT16 *) &ram[(rob + 0x3F02) ^ 2];
+		if (g_ppcTraceFrame >= (UINT32) atoi(DevEnv("PONMI_CONT")) && g_ppcTraceFrame < 4000 && (short) hp > 1 && SpikeoutInStage(ram)) hp = 1;
+		UINT8 v[24] = {}; for (int i = 0; i < 16; i++) v[i] = ram[(0x104008 + i) ^ 3];
+		v[16] = ram[0x140104 ^ 3]; v[17] = ram[0x10402C ^ 3]; v[18] = ram[0x10402D ^ 3]; v[19] = ram[(rob + 0) ^ 3]; v[20] = ram[(rob + 3) ^ 3]; v[21] = (short) hp > 0; v[22] = ram[(rob + 0x3F00) ^ 3]; v[23] = ram[0x14002C ^ 3];
+		if (f && memcmp(v, last, 24)) { memcpy(last, v, 24); fprintf(f, "%u:", g_ppcTraceFrame); for (int i = 0; i < 24; i++) fprintf(f, "%s%02X", i % 4 ? "" : " ", v[i]); fprintf(f, " t%d\n", g_aiContT0 ? (int) (g_ppcTraceFrame - g_aiContT0) : -1); fflush(f); }
+		static int s_up = 0; if (s_sbContRow < 0) s_up = 0; else if (++s_up == 20) g_sbBotPick ^= 1;	// (the test's Shift)
+		if (g_aiContT0 && g_ppcTraceFrame - g_aiContT0 < 200 && (g_ppcTraceFrame - g_aiContT0) % 25 == 10)
+		{ char nm[64]; snprintf(nm, sizeof(nm), "cont_%d.bin", (int) (g_ppcTraceFrame - g_aiContT0)); if (FILE *fp = fopen(nm, "wb")) { fwrite(ram, 1, 0x800000, fp); fclose(fp); } }
+	}
+#endif
+	if (!g_sbChars) return;
+	SBIdleTick(ram);
+	if (g_spikeoutAI && !SpkHumanHere() && !Sel8Test()) s_sbOwn = (UINT8) g_sbBotPick;
+	{	// 12/21 (owner: the close-up after the pick showed the old character): the own link state leaves 2 at the pick, the
+		// game's select mode (0x104008 = 5) lasts until the close-up is over
+		static bool sel = false;
+		if (ram[0x140104 ^ 3] == 2) sel = true; else if (ram[0x104008 ^ 3] != 5) sel = false;
+		g_sbSelect = sel ? s_sbOwn : -1; if (!sel && s_sbContRow < 0) g_sel8Cell = -1;
+	}
+	// 12/21: on a continue the choice counts from the pick on (the one lying there stays who it was until then)
+	SBContSelect(ram);
+	static UINT8 s_pub = 0;
+	if (s_sbContRow < 0 || s_sbContDone) s_pub = s_sbOwn;
+	const bool spectator = g_satClone.on && !s_linkNameClient;	// the satellite: the followed node's own choice comes with it
+	if (!spectator) *(UINT32 *) &ram[0x140100 + 0x2F8] = 0x53420000u | s_pub | (ram[0x140104 ^ 3] == 4 ? (UINT32) (ram[(0x1A3F00 + ((ram[0x10065B ^ 3] >= 1 && ram[0x10065B ^ 3] <= 8 ? ram[0x10065B ^ 3] - 1 : 0) * 0x4000)) ^ 3] % 4 + 1) << 8 : 0);	// 12/22: bits 8-11 = the body of who plays + 1 (for GAME SELECT's faces)
+	UINT8 sl[8] = {};
+	const unsigned total = ram[0x10065A ^ 3], self = ram[0x10065B ^ 3];
+	if (total < 1 || total > 8 || self < 1 || self > total) sl[0] = s_pub;
+	else
+	{
+		SpkSegNames seg;
+		{
+			std::lock_guard<std::mutex> lk(g_spkSegNamesMx);
+			seg = g_spkSegNames;
+		}
+		static unsigned seqLast = 0; static int still = 0;
+		if (seg.seq == seqLast) still++; else { still = 0; seqLast = seg.seq; }
+		const bool segFresh = seg.seq != 0 && still < 30;
+		for (unsigned n = 0; n < total; n++)
+		{
+			UINT32 rec = 0x140100;
+			if (n)
+			{
+				rec = *(const UINT32 *) &ram[0x150060 + 4 * n];
+				if (rec < 0x150000 || rec > 0x160000 - 0x300 || (rec & 3)) continue;
+			}
+			const unsigned node = ((self - 1 + 8 * total - n) % total) + 1;
+			UINT8 f = 0;
+			if (n == 0 && !spectator) f = s_pub;
+			else if (segFresh && seg.n[node - 1].ok) f = seg.n[node - 1].sb;
+			else { const UINT32 w = *(const UINT32 *) &ram[rec + 0x2F8]; if ((w >> 16) == 0x5342u) f = (UINT8) (w & 3); }
+			sl[node - 1] = f;
+		}
+	}
+	// 12/21 (owner, 8 linked: "05 is in another session"): the moves, hits and bones of a player hang on this flag, so one
+	// frame of a wrong value on one cabinet puts that cabinet out of step. In a stage a flag only changes after 60 frames in
+	// a row of the new value (it is settled long before, on the select screen)
+	{
+		static UINT8 s_held[8] = {}; static int s_cnt[8] = {}; static bool s_alive[8] = {};	// alive: seen alive in this stage
+		const bool inStage = SpikeoutInStage(ram);
+		for (int k = 0; k < 8; k++)
+		{
+			if (!inStage) s_alive[k] = false; else if ((short) *(const UINT16 *) &ram[(0x1A0000 + k * 0x4000 + 0x3F02) ^ 2] > 0) s_alive[k] = true;
+			if (sl[k] == s_held[k]) { s_cnt[k] = 0; continue; }
+			// (a player who is down - a continue - 20 frames: they are back ~60 frames after the pick)
+			const bool down = s_alive[k] && (short) *(const UINT16 *) &ram[(0x1A0000 + k * 0x4000 + 0x3F02) ^ 2] <= 0;
+			if (inStage && ++s_cnt[k] < (down ? 20 : 60))
+			{
+				if (s_cnt[k] == 1) { printf("SBChars: player %d flag %u -> %u in the stage, sync %u (held)\n", k + 1, s_held[k], sl[k], *(const UINT32 *) &ram[0x1000A8]); fflush(stdout); }
+				sl[k] = s_held[k];
+			}
+			else { s_held[k] = sl[k]; s_cnt[k] = 0; }
+		}
+	}
+	if (g_sbForceAll) for (int k = 0; k < 8; k++) sl[k] = 1;	// dev check: every player (the attract too)
+	for (int k = 0; k < 8; k++) g_sbSlot[k] = sl[k];
+	g_sbSelf = self >= 1 && self <= 8 ? (int) self - 1 : 0;
+	for (int k = 0; k < 8; k++)
+	{
+		const UINT32 r = 0x1A0000 + k * 0x4000;
+		g_sbBody[k] = (*(const UINT32 *) &ram[r] & 1) && (INT16) *(const UINT16 *) &ram[(r + 0x3F04) ^ 2] > 0 ? ram[(r + 0x3F00) ^ 3] : 0xFF;
+		for (int i = 0; i < 3; i++) g_sbPos[k][i] = *(const float *) &ram[r + 0x380 + 4 * i];
+	}
+	{	// 12/22: for the screens after joining a running game
+		SBTeamInfo ti = {}; const bool lk = total >= 1 && total <= 8 && self >= 1 && self <= total; const unsigned me = lk ? self - 1 : 0;
+		ti.ownSB = sl[me]; ti.gameSelect = ram[0x104008 ^ 3] == 5 && (ram[0x104009 ^ 3] == 3 || ram[0x104009 ^ 3] == 6);
+		// from what each cabinet sent (the game's own list of the others can hold ourselves come round instead of one of them)
+		UINT8 bd[8]; memset(bd, 255, sizeof(bd)); int gm[8] = {};
+		int id[8]; for (int &v : id) v = -1;	// the running game of every cabinet; -2 = on the select / joining the game gm
+		SpkSegNames sg; { std::lock_guard<std::mutex> g(g_spkSegNamesMx); sg = g_spkSegNames; }
+		for (unsigned k = 0; lk && k < total; k++)
+		{
+			const UINT8 st = k == me ? ram[0x140104 ^ 3] : sg.n[k].ok ? sg.n[k].link : 0;
+			gm[k] = k == me ? *(const UINT16 *) &ram[(0x140100 + 0x3C) ^ 2] : sg.n[k].game;
+			id[k] = st == 4 ? gm[k] : st == 2 ? -2 : -1;
+			const UINT8 b = k == me ? (UINT8) ((*(const UINT32 *) &ram[0x140100 + 0x2F8] >> 8) & 15) : sg.n[k].ok ? sg.n[k].body : 0; if (b >= 1 && b <= 4) bd[k] = b - 1;
+		}
+		for (unsigned k = 0; k < 8; k++)
+		{
+			if (k != me && id[k] != -1 && gm[k] == gm[me]) { ti.join[ti.n] = id[k] < 0; ti.body[ti.n] = bd[k]; ti.sb[ti.n++] = sl[k]; }
+			if (id[k] < 0) continue;
+			if (std::find(id, id + k, id[k]) != id + k) continue;	// the game is in the list
+			for (unsigned j = k; j < 8; j++) if (id[j] == id[k]) { ti.gbody[ti.ng][ti.gn[ti.ng]] = bd[j]; ti.gsb[ti.ng][ti.gn[ti.ng]++] = sl[j]; }
+			ti.ng++;
+		}
+		g_sbTeam = ti;
+	}
+	// 12/21 (owner: the clothes in the 8 colours too): the game's own colour bytes (fa_player +0xA0 + slot, 0-7 in pick order)
+	{
+		const UINT32 fa = *(const UINT32 *) &ram[0x104114] & 0x7FFFFF;
+		static const char *test = DevEnv("PONMI_SBCOL");	// dev check: 1-8 = every player in that colour, 9 = one after the other
+		for (int k = 0; k < 8; k++)
+		{
+			UINT8 c = (fa >= 0x100000 && fa < 0x7FFF00) ? ram[(fa + 0xA0 + k) ^ 3] : 0;
+			if (c > 7) c = 0;	// 0xFF = not picked yet (the select screen): red, as before
+			const UINT8 lk = g_costumeRandRam ? ram[(0x0FE0 + k) ^ 3] : 0; if (lk >= 1 && lk <= 16) c = (lk - 1) & 7;	// CostumeRandom
+			if (test) { const int t = atoi(test); c = (UINT8) (t == 9 ? (g_ppcTraceFrame / 60 + k) & 7 : (t - 1) & 7); }
+			g_sbColour[k] = c;
+		}
+	}
+	// 12/20 (owner: the HUD's name and face): the own node's character id (Rob +0x3F00: 0 Spike, 1 White, 2 Linda, 3 Tenshin)
+	{
+		const unsigned me = (total >= 1 && total <= 8 && self >= 1 && self <= total) ? self : 1;
+		const int chr = (int) ram[(0x1A0000 + (me - 1) * 0x4000 + 0x3F00) ^ 3];
+		g_sbHudChar = (sl[me - 1] && chr >= 0 && chr <= 3) ? chr + (sl[me - 1] - 1) * 4 : -1;	// 12/22: 4-7 the third set (TileGen's pictures 4-7)
+		for (int i = 0; i < 8; i++) g_sbNode[i] = sl[i];
+		g_sbListOn = ram[0x140104 ^ 3] == 4;	// own link state: in a game
+		SBGripTick(ram, sl);
+		// 12/22 (owner: after the appeal the body broke when nobody touched the lever): Spikers Battle's appeal is longer than the
+		// thanks it stands in for and its record's end op does not run, so the action never ended and the motion ran past its last
+		// frame. On its last frame we do what the thanks' end op does (0x15: Rob +0x38 = (+0x38 & 0xDF00) | 0x0100 = the stance);
+		// the game then goes to the stance motion as after its own thanks. Every cabinet does it on the same frame.
+		for (int i = 0; i < 8; i++)
+		{
+			if (!sl[i]) continue;
+			const UINT32 rob = 0x1A0000 + i * 0x4000;
+			const unsigned body = ram[(rob + 0x3F00) ^ 3], m = *(const UINT16 *) &ram[(rob + 0x3C) ^ 2], fr = *(const UINT16 *) &ram[(rob + 0x3E) ^ 2];
+			UINT16 &act = *(UINT16 *) &ram[(rob + 0x38) ^ 2];
+			// 12/24: the appeals are the special with the lever turned round now (SBMotions.cpp Special). Their lengths:
+			static const unsigned kM[4] = { 3383, 3349, 2808, 3382 };
+			static const unsigned kL[3][4] = { { 330, 240, 252, 394 }, { 186, 408, 248, 244 }, { 248, 245, 303, 230 } };
+			unsigned last = sl[i] <= 3 && body < 4 && m == kM[body] ? kL[sl[i] - 1][body] : 0;
+			if (sl[i] == 1 && body == 1) { if (m == 2024) last = 304; else if (m == 3314) last = 134; }	// Alberto: a win pose there, the appeals are his thanks and sorry
+			if (last && fr >= last - 1 && act == 0) act = (UINT16) ((act & 0xDF00) | 0x0100);
+		}
+		// 12/21 (8 linked: from stage 2 on the new characters had the old names and faces): the own name is at 5,1 (2 rows)
+		// and the face at 1,2 (4 x 5) of layer 0 - read where their tiles are now
+		if (g_sbHudChar >= 0)
+		{
+			auto tile = [&](int x, int y) { return (int) (*(const UINT16 *) &ram[(0x188000 + y * 128 + x * 2) ^ 2] & 0x3FFF); };
+			const int nb = tile(5, 1) & ~0x7F, nc = chr == 3 ? 9 : 7;
+			bool ok = nb != 0;
+			for (int r = 0; r < 2 && ok; r++)
+				for (int c = 0; c < nc && ok; c++) { const int t = tile(5 + c, 1 + r); ok = (t & ~0x7F) == nb && SBHudNameTile(chr, 0x3500 + (t & 0x7F)) >= 0; }
+			if (ok) g_sbHudNameBase = nb;
+			const int fb = tile(4, 2) & ~0x7F;
+			ok = fb != 0;
+			for (int r = 0; r < 5 && ok; r++) ok = tile(4, 2 + r) == fb + r * 0x10 + chr * 4 + 3;
+			if (ok) g_sbHudFaceBase = fb;
+		}
+	}
+}
 SpkNameTags g_spkNameTagHist[4] = {};   // 12/05: the last 4 (the picture is drawn from one of them: Main.cpp picks it by the camera)
 volatile unsigned g_spkNameTagHi = 0;
 static int g_nameTagDelay = 0;
 static float g_nameTagSmooth = 0.0f;   // ini NameTagSmooth: 0 = the raw position; 1 = steadied (12/05, owner: "it sways - keep it fixed")   // ini NameTagDelay: frames (0-3) - the picture is drawn from the frame before (12/05: the tags swayed)
+// 12/22 (owner: "show the Spikers Battle characters' special's hit spheres - they seem narrow"): ini HitSpheres = 1 - the
+// spheres the hit test 0x27908 uses (Rob +0x1700 -> 4 + sphere i x 12 = its centre, +0x19A8 + i x 4 its radius, +0x1BD4 the
+// spheres in use): a player's move's attack spheres while they hit (SBAttackSet; a Spikers Battle player's g_sbHitScale times
+// larger, as the test does) and the enemies' spheres as the ones hit (all 26). Main.cpp draws them, picked by the tags' camera.
+struct SpkHitViz { int n; float p[320][4]; uint8_t kind[320]; };	// kind 1 = SB player attack, 2 = other player attack, 3 = enemy body
+SpkHitViz g_spkHitVizHist[4] = {};
+bool g_spkHitViz = false;
+static void SpkHitVizFill(const UINT8 *ram, SpkHitViz &v)
+{
+	v.n = 0;
+	for (unsigned slot = 0; slot < 20; slot++)
+	{
+		const UINT32 rob = 0x1A0000 + slot * 0x4000, w0 = *(const UINT32 *) &ram[rob];
+		if (!(w0 & 1) || (short) *(const UINT16 *) &ram[(rob + 0x3F02) ^ 2] <= 0) continue;
+		const UINT32 ptr = *(const UINT32 *) &ram[rob + 0x1700] & 0x7FFFFF, mask = *(const UINT32 *) &ram[rob + 0x1BD4];
+		if (ptr < 0x1000 || ptr > 0x7FF000) continue;
+		const bool player = slot < 8 && !(w0 & 2);
+		const bool sb = player && ram[(rob + 0x3F00) ^ 3] < 4 && g_sbNode[slot] != 0;
+		// a player: the spheres of its move while it hits (the window of 0x27960); an enemy: its spheres as the one hit
+		UINT32 set = 0xFFFFFFC0u;
+		if (player)
+		{
+			const int f = *(const UINT16 *) &ram[(rob + 0x3E) ^ 2], a = *(const UINT16 *) &ram[(rob + 0x1E0C) ^ 2], b = *(const UINT16 *) &ram[(rob + 0x1E0E) ^ 2];
+			set = ((*(const UINT32 *) &ram[rob + 0x1E04] & 0x00800000u) && f >= a - 2 && f < b + 9) ? SBAttackSet(ram, rob) : 0;
+		}
+		for (unsigned i = 0; i < 26 && v.n < 320; i++)
+		{
+			const UINT32 bit = 0x80000000u >> i;
+			if (!(set & bit) || !(mask & bit)) continue;
+			float r = *(const float *) &ram[rob + 0x19A8 + i * 4];
+			if (!(r > 0.001f && r < 5.0f)) continue;
+			if (sb) r *= g_sbHitScale;
+			const UINT32 a = ptr + 4 + i * 12;
+			v.p[v.n][0] = *(const float *) &ram[a]; v.p[v.n][1] = *(const float *) &ram[a + 4]; v.p[v.n][2] = *(const float *) &ram[a + 8]; v.p[v.n][3] = r;
+			v.kind[v.n++] = (UINT8) (sb ? 1 : player ? 2 : 3);
+		}
+	}
+}
 static void SpikeoutNameTagsUpdate(const UINT8 *ram, const UINT8 *crom)
 {
 	SpkNameTags nt = {};
@@ -13657,6 +15300,7 @@ static void SpikeoutNameTagsUpdate(const UINT8 *ram, const UINT8 *crom)
 		hist[hi & 3] = nt;
 		g_spkNameTags = hist[(hi - (unsigned) g_nameTagDelay) & 3];
 		g_spkNameTagHist[hi & 3] = nt;
+		if (g_spkHitViz) SpkHitVizFill(ram, g_spkHitVizHist[hi & 3]);
 		hi++;
 		g_spkNameTagHi = hi;
 	};
@@ -13750,7 +15394,8 @@ static void SpikeoutNameTagsUpdate(const UINT8 *ram, const UINT8 *crom)
 		if (t.bot)
 		{
 			unsigned ch = ram[(r + 0x3F00) ^ 3];
-			snprintf(t.name, sizeof(t.name), "%s_BOT", ch < 5 ? kChar[ch] : "PLAYER");
+			const char *sbn = SBCharName(ch, (node - 1) & 7);   // 12/20: a Spikers Battle character
+			snprintf(t.name, sizeof(t.name), "%s_BOT", sbn ? sbn : ch < 5 ? kChar[ch] : "PLAYER");
 		}
 		else if (useSeg)
 		{
@@ -13892,6 +15537,7 @@ static void SatelliteHudUpdate(const UINT8 *ram, const UINT8 *crom)
 		unsigned ch = ram[(me + 0x3F00) ^ 3];
 		nameOf(ch <= 4 ? ch : 0, h.name);
 		if (ch > 4) snprintf(h.name, sizeof(h.name), "P%d", node);
+		if (const char *sbn = SBCharName(ch, (node - 1) & 7)) snprintf(h.name, sizeof(h.name), "%s", sbn);   // 12/20
 	}
 	for (int slot = 8; slot < 20 && h.nBoss < 4; slot++)
 	{
@@ -13999,6 +15645,7 @@ static void SatelliteHudUpdate(const UINT8 *ram, const UINT8 *crom)
 		unsigned ch = ram[(r + 0x3F00) ^ 3];
 		nameOf(ch <= 4 ? ch : 0, a.name);
 		if (ch > 4) snprintf(a.name, sizeof(a.name), "P%d", slot + 1);
+		if (const char *sbn = SBCharName(ch, (unsigned) slot)) snprintf(a.name, sizeof(a.name), "%s", sbn);   // 12/20
 	}
 	if (hudBoss >= 0)
 	{
@@ -15095,6 +16742,25 @@ Result CModel3::Init(const Game &game, const ROMSet &rom_set)
     else if (ch == "white" || ch == "1") g_spikeoutAIChar = 1;
     else if (ch == "linda" || ch == "2") g_spikeoutAIChar = 2;
     else if (ch == "tenshin" || ch == "3") g_spikeoutAIChar = 3;
+    // 12/20 SBChars: the Spikers Battle characters on their Spikeout bodies
+    g_sbBotPick = 0;
+    if (ch == "gorn" || ch == "4") { g_spikeoutAIChar = 0; g_sbBotPick = 1; }
+    else if (ch == "alberto" || ch == "5") { g_spikeoutAIChar = 1; g_sbBotPick = 1; }
+    else if (ch == "hikaru" || ch == "6") { g_spikeoutAIChar = 2; g_sbBotPick = 1; }
+    else if (ch == "fengli" || ch == "7") { g_spikeoutAIChar = 3; g_sbBotPick = 1; }
+    else if (ch == "rudolf" || ch == "8") { g_spikeoutAIChar = 0; g_sbBotPick = 2; }	// 12/22: the third set
+    else if (ch == "raphael" || ch == "9") { g_spikeoutAIChar = 1; g_sbBotPick = 2; }
+    else if (ch == "kitty" || ch == "10") { g_spikeoutAIChar = 2; g_sbBotPick = 2; }
+    else if (ch == "shenlong" || ch == "11") { g_spikeoutAIChar = 3; g_sbBotPick = 2; }
+    else if (ch == "champ" || ch == "12") { g_spikeoutAIChar = 0; g_sbBotPick = 3; }	// 12/22: set 3
+    else if (ch == "tsuka" || ch == "13") { g_spikeoutAIChar = 1; g_sbBotPick = 3; }
+    else if (ch == "bullet" || ch == "14") { g_spikeoutAIChar = 2; g_sbBotPick = 3; }
+    else if (ch == "clay" || ch == "15") { g_spikeoutAIChar = 3; g_sbBotPick = 3; }
+    g_sbChars = game.name == "spikeofe" && m_config["SBChars"].ValueAsDefault<bool>(true);
+#ifdef PONMI_DEV
+    g_sbForceAll = g_sbChars && m_config["SBForceAll"].ValueAsDefault<bool>(false);
+#endif
+    s_sbOwn = (UINT8) g_sbBotPick;
     g_spikeoutAIRandSel = m_config["AIrandSel"].ValueAsDefault<bool>(true);   // 11/17 (owner); default = as before (random)
   }
   g_spikeoutWaypointRecord = (game.name == "spikeofe" && m_config["WaypointRecord"].ValueAsDefault<bool>(false));
@@ -15105,6 +16771,12 @@ Result CModel3::Init(const Game &game, const ROMSet &rom_set)
   ppc_set_spikeout_idle_skip(game.name == "spikeofe" && m_config["IdleSkip"].ValueAsDefault<bool>(true));
   g_spikeoutIdleLog = (game.name == "spikeofe" && m_config["IdleSkipLog"].ValueAsDefault<bool>(false));
   g_floorDump = (game.name == "spikeofe" && m_config["FloorDump"].ValueAsDefault<bool>(false));
+#ifdef PONMI_DEV
+#ifdef PONMI_DEV
+  g_startHP = game.name == "spikeofe" ? m_config["StartHP"].ValueAsDefault<int>(0) : 0;   // 12/24
+#endif
+  if (game.name == "spikeofe" && m_config["ArenaTest"].ValueAsDefault<int>(0) > 0 && !g_arena.ok) ArenaLoad();   // 12/23 (Arena.h); 2 = one fry that comes back (12/24)
+#endif
   g_spikeoutAIShift =(game.name == "spikeofe" && m_config["AIShift"].ValueAsDefault<bool>(false));
   g_spikeoutAIRoute = m_config["AIRoute"].ValueAsDefault<int>(-1);
   if (g_spikeoutAIRoute < 0 || g_spikeoutAIRoute > 3) g_spikeoutAIRoute = -1;
@@ -15217,11 +16889,21 @@ Result CModel3::Init(const Game &game, const ROMSet &rom_set)
     };
     bool linkApplied = applyPatches("Spikeout8Link", s_spikeout8LinkPatches, sizeof(s_spikeout8LinkPatches) / sizeof(s_spikeout8LinkPatches[0]));
     // 12/05 EnemyClone: its hook in the queue routine (copies only come with 5+ players, so only with the 8-link patches)
-    g_ppcScHook = nullptr; g_enemyCloneRam = nullptr; g_genStopRam = nullptr; g_costumeRandRam = nullptr;
+    g_ppcScHook = nullptr; g_enemyCloneRam = nullptr; g_genStopRam = nullptr; g_costumeRandRam = nullptr; g_selfDownRam = nullptr;
     if (linkApplied && g_spikeoutEnemyClone && applyPatches("EnemyClone", s_enemyClonePatch, sizeof(s_enemyClonePatch) / sizeof(s_enemyClonePatch[0])))
     {
       g_enemyCloneRam = ram;
       g_ppcScHook = SpikeoutEnemyCloneHook;
+    }
+    // 12/13 (owner) SelfDown: Start held 5 s -> our player down. The cave, and the 0x5ABB4 hook if EnemyClone did not put it in
+    if (linkApplied && applyPatches("SelfDown", s_selfDownCave, sizeof(s_selfDownCave) / sizeof(s_selfDownCave[0])))
+    {
+      static const Spikeout8LinkPatch s_selfDownHook[] = { { 0x5ABB4, 0x806C0048, 0x44000002 } };   // lwz r3,0x48(r12) -> sc
+      if (g_enemyCloneRam || applyPatches("SelfDownHook", s_selfDownHook, 1))
+      {
+        g_selfDownRam = ram;
+        g_ppcScHook = SpikeoutEnemyCloneHook;
+      }
     }
     // 12/11 (owner): GreatTyphoon = the 4-player enemy lists at any player count (s_fullListPatch)
     g_fullListsOn = linkApplied && g_spikeoutEnemyClone &&
@@ -15232,6 +16914,19 @@ Result CModel3::Init(const Game &game, const ROMSet &rom_set)
       g_genStopRam = ram;
       g_ppcScHook = SpikeoutEnemyCloneHook;
     }
+#ifdef PONMI_DEV
+    // 12/24 (owner) ArenaTest = 2: one fry that comes back (ArenaDummyQueue; it needs the 0x5ABB4 hook)
+    g_dummyRam = nullptr;
+    if (linkApplied && g_ppcScHook && (g_enemyCloneRam || g_selfDownRam) && g_arena.ok && m_config["ArenaTest"].ValueAsDefault<int>(0) == 2)
+      g_dummyRam = ram;
+#endif
+    static const Spikeout8LinkPatch s_sbVoicePatch[] = { { 0x05858, 0x480000B8, 0x44000002 }, { 0x1AC58, 0x4800008C, 0x44000002 }, { 0x1B4B0, 0x7C63202E, 0x44000002 },
+      { 0x27BC4, 0x7F551C2E, 0x44000002 }, { 0x27C58, 0x7DD61C2E, 0x44000002 }, { 0x27CA4, 0x7DD61C2E, 0x44000002 } };
+    g_sbVoiceRam = nullptr;
+#ifdef PONMI_DEV
+    g_sbHitScale = m_config["SBHitScale"].ValueAsDefault<float>(1.0f);   // 12/22 (owner): the attack spheres of the Spikers Battle players
+#endif
+    if (linkApplied && g_sbChars && applyPatches("SBVoice", s_sbVoicePatch, 6)) { g_sbVoiceRam = ram; g_sbVoiceCrom = crom; g_ppcScHook = SpikeoutEnemyCloneHook; }
     g_spikeoutFriendly = false;
     if (linkApplied && m_config["Spikeout8Players"].ValueAsDefault<bool>(false))
     {
@@ -15274,7 +16969,25 @@ Result CModel3::Init(const Game &game, const ROMSet &rom_set)
           orig[c][k] = (const uint16_t *) &crom[0x800000 + 7 * 0x800000 + (v & 0x7FFFFC)];   // bank byte 0x0D = banked CROM bank 7 (11/14)
         }
       }
-      if (ok) Real3DCostumeSwapSetup(h0, h47, orig, ram);
+      if (ok)
+      {
+        // 12/20 (owner: 8 characters): each slot's costume place (page, x, y of its first texel), so the renderer can tell
+        // which player a model belongs to from its node's texture offset
+        extern int g_spkSlotTex[8][3];
+        for (int s = 0; s < 8; s++)
+        {
+          int px = 4096, py = 4096, pg = 0;
+          for (int i = 0; i < 10; i++)
+          {
+            const UINT32 h = h47[s][i];
+            const int x = 32 * (int) (h & 0x3F), y = 32 * (int) ((h >> 7) & 0x1F), p = (int) ((h >> 20) & 1);
+            if (p * 1024 + y < pg * 1024 + py || (p * 1024 + y == pg * 1024 + py && x < px)) { px = x; py = y; pg = p; }
+          }
+          g_spkSlotTex[s][0] = pg; g_spkSlotTex[s][1] = px; g_spkSlotTex[s][2] = py;
+          printf("SlotTex: slot %d page %d x %d y %d (h %08X)\n", s, pg, px, py, (unsigned) h47[s][0]);
+        }
+        Real3DCostumeSwapSetup(h0, h47, orig, ram);
+      }
       else ErrorLog("CostumeSwap: unexpected CROM tables, not used.");
     }
     // HudColors (11/14, default on with 8 players): the ally names of slots 4-7 in pink / purple / grey / white. A

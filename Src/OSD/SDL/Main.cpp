@@ -86,6 +86,7 @@
 #include "Util/ConfigBuilders.h"
 #include "OSD/FileSystemPath.h"
 #include "GameLoader.h"
+#include "Model3/SBPack.h"
 #include "DATFile.h"
 #include "SDLInputSystem.h"
 #include "Stream/RemoteInputSystem.h"
@@ -1398,6 +1399,59 @@ static GLuint SpkAvatarTex(const uint8_t *av, int botSlot = -1)
   return e.st == 2 ? e.tex : 0;
 }
 
+// 12/22 (owner): ini HitSpheres = 1 - the hit spheres (Model3.cpp SpkHitVizFill) over the picture, from the same frame as the
+// name tags (the one whose camera is the picture's): red = a Spikers Battle player's attack, yellow = another player's attack,
+// blue = an enemy's body
+struct SpkHitViz { int n; float p[320][4]; uint8_t kind[320]; };
+extern SpkHitViz g_spkHitVizHist[4];
+extern bool g_spkHitViz;
+static void DrawHitSpheres()
+{
+  if (g_spkEyeMat[16] == 0.0f || g_spkEyeVp[8] == 0.0f) return;
+  float E[16];
+  memcpy(E, g_spkEyeMat, sizeof(E));
+  float eye[3];
+  for (int c = 0; c < 3; c++)
+    eye[c] = -(E[c * 4 + 0] * E[12] + E[c * 4 + 1] * E[13] + E[c * 4 + 2] * E[14]);
+  const unsigned hiNow = g_spkNameTagHi;
+  unsigned pick = (hiNow - 1) & 3;
+  float best = 1e30f;
+  for (unsigned k = 1; k <= 4 && k <= hiNow; k++)
+  {
+    const SpkNameTags &h = g_spkNameTagHist[(hiNow - k) & 3];
+    const float dx = h.cam[0] - eye[0], dy = h.cam[1] - eye[1], dz = h.cam[2] - eye[2];
+    const float d = dx * dx + dy * dy + dz * dz;
+    if (d < best - 1e-6f) { best = d; pick = (hiNow - k) & 3; }
+  }
+  const SpkHitViz &v = g_spkHitVizHist[pick];
+  const float L = g_spkEyeVp[0], R = g_spkEyeVp[1], B = g_spkEyeVp[2], T = g_spkEyeVp[3];
+  const float a = (float) (aaValue > 0 ? aaValue : 1);
+  const float vx = g_spkEyeVp[4] / a, vy = g_spkEyeVp[5] / a, vw = g_spkEyeVp[6] / a, vh = g_spkEyeVp[7] / a;
+  if (vw <= 0 || vh <= 0 || R == L || T == B) return;
+  const ImVec2 disp = ImGui::GetIO().DisplaySize;
+  ImDrawList *dl = ImGui::GetForegroundDrawList();
+  dl->PushClipRect(ImVec2(std::floor(vx), std::floor(disp.y - (vy + vh))), ImVec2(std::ceil(vx + vw), std::ceil(disp.y - vy)), true);
+  for (int i = 0; i < v.n && i < 320; i++)
+  {
+    const float *p = v.p[i];
+    const float ex = E[0] * p[0] + E[4] * p[1] + E[8] * p[2] + E[12];
+    const float ey = E[1] * p[0] + E[5] * p[1] + E[9] * p[2] + E[13];
+    const float ez = -(E[2] * p[0] + E[6] * p[1] + E[10] * p[2] + E[14]);
+    if (ez < 0.2f) continue;
+    const float nx = (2.0f * (ex / ez) - (R + L)) / (R - L);
+    const float ny = (2.0f * (ey / ez) - (T + B)) / (T - B);
+    const float sx = vx + (nx + 1.0f) * 0.5f * vw;
+    const float sy = disp.y - (vy + (ny + 1.0f) * 0.5f * vh);
+    const float sr = p[3] / ez * vw / (R - L);
+    if (sr < 1.0f || sr > disp.y) continue;
+    const ImU32 fill = v.kind[i] == 1 ? IM_COL32(255, 40, 40, 70) : v.kind[i] == 2 ? IM_COL32(255, 220, 40, 60) : IM_COL32(60, 140, 255, 50);
+    const ImU32 line = v.kind[i] == 1 ? IM_COL32(255, 60, 60, 230) : v.kind[i] == 2 ? IM_COL32(255, 230, 60, 200) : IM_COL32(80, 160, 255, 180);
+    dl->AddCircleFilled(ImVec2(sx, sy), sr, fill, 24);
+    dl->AddCircle(ImVec2(sx, sy), sr, line, 24, 1.5f);
+  }
+  dl->PopClipRect();
+}
+
 static void DrawNameTags(int mode, bool names = true)
 {
   // 12/05 (owner): the world -> eye matrix and frustum the 3D world of this picture was drawn with (New3D.cpp), not the
@@ -2258,6 +2312,9 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
   if (ImGui::GetIO().Fonts->Fonts.empty())
     PonUI::AddWindowsFont(16.0f);   // 11/24 (owner): the overlay's text in a Windows font
   s_tagFont = PonUI::AddWindowsFont(24.0f, true);   // 12/05: the name tags (Japanese names: the glyphs load as needed)
+#ifdef PONMI_DEV
+  g_spkHitViz = s_runtime_config["HitSpheres"].ValueAsDefault<bool>(false);   // 12/22 (owner): the hit spheres over the picture
+#endif
   s_tagModeLocal = !s_runtime_config["NameTags"].ValueAsDefault<bool>(true) ? 4 : !s_runtime_config["NameTagSelf"].ValueAsDefault<bool>(true) ? 1 : 0;
   s_tagModeStream = s_tagModeLocal;
   // 12/05 (owner): our player's name for the others' tags - a LOCAL cabinet's ini PlayerName (or "P<slot>"); a stream /
@@ -2319,7 +2376,7 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
       return;
     NetlinkStats st = NetlinkClientStats();
     const bool hud = s_netlinkHud && st.on;
-    const bool tags = s_tagModeLocal < 4 && g_spkNameTags.n > 0;   // 12/05 (owner): name tags on our window (F4)
+    const bool tags = (s_tagModeLocal < 4 && g_spkNameTags.n > 0) || g_spkHitViz;   // 12/05 (owner): name tags on our window (F4); 12/22 HitSpheres
     // Netplay step 2: the latency display of a one-cabinet game (F3) - a seat, a spectator, the host
     const Netplay::Stats np = Netplay::ClientStats();
     if (s_netlinkHud && (np.on || Netplay::HostOn()))
@@ -2385,7 +2442,9 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
     ImGui_ImplOpenGL3_NewFrame();
     ImGui_ImplSDL2_NewFrame();
     ImGui::NewFrame();
-    if (tags)
+    if (g_spkHitViz)
+      DrawHitSpheres();
+    if (s_tagModeLocal < 4 && g_spkNameTags.n > 0)
       DrawNameTags(s_tagModeLocal, s_tagNamesLocal);
     if (!hud)
     {
@@ -3401,7 +3460,14 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
     if (paused || throttleNow)
     {
       SuperSleepUntil(nextTime);
-      nextTime = SDL_GetPerformanceCounter() + perfCountPerFrame;
+      // 12/18 (owner: 56 Hz instead of 57.5 with two linked nodes): the next frame is due one frame after this one was
+      // due, not after now - a frame that ran late (waiting for the other node) is made up by the next ones. More than a
+      // frame behind (or the first frame): start again from now.
+      const uint64_t now = SDL_GetPerformanceCounter();
+      if (nextTime == 0 || now > nextTime + perfCountPerFrame)
+        nextTime = now + perfCountPerFrame;
+      else
+        nextTime += perfCountPerFrame;
     }
 
     // Measure frame rate
@@ -4832,10 +4898,7 @@ int main(int argc, char **argv)
       }
       // (the handle stays open while this process runs)
     }
-    else
-#ifdef PONMI_DEV
-    if (!s_ponmiMulti)
-#endif
+    else if (false)   // 12/18 (owner): a start without a ROM may run several times too (the "one client per PC" below is off)
     {
       // 11/23: a client that has just closed (and started us again: back to the lobby) may still hold it for a
       // moment while it exits - look again for up to 3 s before saying another client runs
@@ -5096,6 +5159,12 @@ int main(int argc, char **argv)
     printf("[Streaming] STREAM / REMOTE slots are not available: this slot runs as a NETLINK slot (no video)\n");
   }
   }
+  // the new characters' data, sbchars.pak (Model3/SBPack.h): without it the game has its own four
+  if (rom_specified && game.name == "spikeofe" && s_runtime_config["SBChars"].ValueAsDefault<bool>(true))
+  {
+    if (!SBChars::OpenPack(*cmd_line.rom_files.begin()))
+      s_runtime_config.Set("SBChars", std::string("0"));
+  }
   if (s_slotChosenTick)
     NetlinkTime("config merged");
   LogConfig(s_runtime_config);
@@ -5185,7 +5254,7 @@ int main(int argc, char **argv)
         parts.emplace_back(r.second.data.get(), r.second.size);
       if (nlClient)
         NetlinkTime("ROM loaded, hashing the exe and the ROM");
-      NetlinkSetIdentity(game.name, parts);
+      NetlinkSetIdentity(game.name, parts, SBChars::g_pack.path.empty() ? 0 : SBChars::SB_PACK_VERSION);
       if (nlClient)
         NetlinkTime("exe and ROM hashed");
     }
@@ -5520,7 +5589,9 @@ int main(int argc, char **argv)
   if (game.platform == Game::PLATFORM_PRO1000 || (game.netboard_present && s_runtime_config["Network"].ValueAs<bool>()))
   {
     netServer = std::make_shared<CNetServer>(s_runtime_config["PortIn"].ValueAs<unsigned>(), "Supermodel " + SupermodelVersion() + " (" + game.name + ")");
-    netServer->Start();
+    // 12/21: with the simulated net board, CSimNetBoard::Init starts it once its message handlers are there
+    if (!(game.platform == Game::PLATFORM_MODEL3 && s_runtime_config["SimulateNet"].ValueAsDefault<bool>(true)))
+      netServer->Start();
   }
 
   // Console input is created only when something reads it: the emulated

@@ -19,6 +19,7 @@
  ** with Supermodel.  If not, see <http://www.gnu.org/licenses/>.
  **/
 
+#include "Model3/SBPack.h"
 #include "New3D.h"
 #include "Vec.h"
 #include <cmath>
@@ -26,9 +27,16 @@
 #include <limits>
 #include <cstring>
 #include <unordered_map>
+#include <map>
+#include <array>
 #include "R3DFloat.h"
 #include "Util/BitCast.h"
 #include "Stream/Satellite.h"
+#include "Arena.h"
+#include "DevEnv.h"
+#include <thread>
+#include <chrono>
+#include <filesystem>
 
 #define MAX_RAM_VERTS 300000
 #define MAX_ROM_VERTS 1500000
@@ -39,7 +47,22 @@
 
 extern bool g_texLog;   // R3DShader.cpp (11/15 TexLog)
 
+extern volatile UINT8 g_sbColour[8];	// 12/21: the players' costume colours 0-7 (Model3.cpp)
+extern volatile INT16 g_sbHand[8][2];	// 12/22: the new characters' hand shapes (Model3.cpp SBGripTick)
+extern volatile UINT8 g_sbBody[8]; extern volatile float g_sbPos[8][3]; extern volatile int g_sbSelf;	// 12/22 (Model3.cpp)
+extern volatile UINT8 g_sbSlot[8];	// 12/20 SBChars (Model3.cpp / Real3D.cpp)
+extern volatile int g_sbSelect; extern unsigned g_ppcTraceFrame; extern volatile bool g_sel8On;
+extern int g_spkSlotTex[8][3];
+
 namespace New3D {
+static bool s_worldVp = false;			// 12/23 Arena: inside the main 3D world's viewport
+static int s_worldNode = -1;			// its place in m_nodes, once its camera is known
+static const float *s_arenaCut = nullptr;	// while caching a scenery piece: its place in the world (polygons inside the box are left out)
+static int s_arenaTexBase = -1;
+static std::vector<int> s_arenaPieces;	// the viewports the scenery pieces near the arena went to, this frame
+static bool s_arenaMapDone = false;
+static bool s_arenaMap = false;	// while the mini map's big hall is being cached: it takes the arena's shape
+static bool s_arenaMake = false;	// while the arena itself is being cached
 static bool g_spkEyeCap = false;   // 12/05: take the next node matrix as the main world's camera (RenderViewport)
 extern float g_spkEyeMat[17];
 
@@ -123,6 +146,43 @@ CNew3D::~CNew3D()
 	m_r3dShader.UnloadShader();
 }
 
+// 12/22 (owner: the picture stops for a moment now and then in link play): a partover file is read when its part is first
+// drawn, on the game's own thread, and the disk may take long. All of them are read once in the background from the start,
+// so that they come from the system's file cache then. Nothing is kept here.
+static void WarmPartOver()
+{
+	static bool s_done = false;
+	if (s_done) return;
+	s_done = true;
+	std::thread([] {
+		std::error_code ec;
+		std::vector<char> buf(1 << 20);
+		unsigned files = 0; unsigned long long bytes = 0;
+		const auto t0 = std::chrono::steady_clock::now();
+		if (!SBChars::g_pack.path.empty())	// 12/24: one file
+		{
+			if (FILE *f = fopen(SBChars::g_pack.path.c_str(), "rb"))
+			{
+				while (const size_t n = fread(buf.data(), 1, buf.size(), f)) bytes += n;
+				fclose(f);
+				files = (unsigned) SBChars::g_pack.at.size();
+			}
+		}
+		else
+		for (std::filesystem::recursive_directory_iterator it("partover", ec), end; !ec && it != end; it.increment(ec))
+		{
+			std::error_code e2;
+			if (!it->is_regular_file(e2) || it->path().filename().string().find(".bak") != std::string::npos) continue;
+			FILE *f = fopen(it->path().string().c_str(), "rb");
+			if (!f) continue;
+			while (const size_t n = fread(buf.data(), 1, buf.size(), f)) bytes += n;
+			fclose(f);
+			files++;
+		}
+		fprintf(stderr, "partover: %u files, %.0f MB read ahead in %.1f s\n", files, bytes / 1048576.0, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count()); fflush(stderr);
+	}).detach();
+}
+
 void CNew3D::AttachMemory(const UINT32 *cullingRAMLoPtr, const UINT32 *cullingRAMHiPtr, const UINT32 *polyRAMPtr, const UINT32 *vromPtr, const UINT16 *textureRAMPtr)
 {
 	m_cullingRAMLo	= cullingRAMLoPtr;
@@ -133,6 +193,7 @@ void CNew3D::AttachMemory(const UINT32 *cullingRAMLoPtr, const UINT32 *cullingRA
 
 	m_textureBank[0].AttachMemory(textureRAMPtr);
 	m_textureBank[1].AttachMemory(textureRAMPtr + (2048*1024));
+	WarmPartOver();
 }
 
 void CNew3D::AttachGhostMemory(const UINT16 *ghostRAMPtr)
@@ -393,6 +454,11 @@ bool CNew3D::RenderScene(int priority, bool renderOverlay)
 	m_textureBank[2].Bind();
 	glActiveTexture(GL_TEXTURE3);
 	m_textureBank[3].Bind();
+	glActiveTexture(GL_TEXTURE4);
+	m_textureBank[4].Bind();
+	glActiveTexture(GL_TEXTURE5);
+	m_textureBank[5].Bind();
+	for (int i = 6; i < 14; i++) { glActiveTexture(GL_TEXTURE0 + i); m_textureBank[i].Bind(); }
 	glActiveTexture(GL_TEXTURE0);
 
 	bool hasOverlay = false;		// (high priority polys)
@@ -495,10 +561,288 @@ static FILE *s_nodeLog = nullptr;
 static bool s_nodeLogOn = false;
 static unsigned s_nodeLogFrame = 0, s_nodeLogDone = 0;
 static int s_nodeDepth = 0;
+// 12/20 (owner: put Spikers Battle's characters on Spikeout's bones, first trial): partover/XXXXXX.bin replaces the
+// VROM model at XXXXXX when it is cached - u32 0xFFFFFFFE, u32 triangle count, then per triangle i32 texture index and
+// 3 x (x y z nx ny nz u v) floats; a file holding just u32 0 hides the model. The textures are partover/page.bin (a
+// 2048x1024 sheet of Model 3 texels, put in texture bank 4) and partover/texinfo.bin (u32 n, n x i32 x y w h format).
+// Lighting and the other mesh settings come from the original model. Kept as 25 floats per triangle (index first).
+static std::unordered_map<UINT32, std::shared_ptr<std::vector<float>>> s_partOver;
+static std::vector<std::pair<size_t, size_t>> s_pendingDyn;	// polygon-RAM models since the last ROM model (node, model)
+static std::vector<UINT16> s_sbPage;
+static std::vector<int> s_sbTexInfo;	// 5 ints per texture
+static bool s_sbPageUploaded = false;
+// 12/21 (owner: the new characters' clothes in the 8 colours too): partover/cpage.bin = 4 sheets (banks 6-9) of two 1024x1024
+// cells, cell c = colour c; cinfo.bin = which textures are clothes and their place in a cell (spkrbtl_work/cos_build.py).
+// The cell is chosen at draw time (Model::colour, R3DShader::SetMeshUniforms), so the cached meshes serve every player.
+static std::vector<UINT16> s_sbClothes, s_sbClothes2;	// 12/22: 2 = the third set's own four sheets (banks 10-13): cpage2.bin, cinfo2.bin
+static std::unordered_map<int, std::pair<int, int>> s_sbClothesAt;	// texture index -> x, y in a cell
+static bool s_mapIconsOk = false;
+static int s_mapIcons = 0;	// how many icons partover/mapicon.bin has
+static void LoadSBTextures()
+{
+	static bool tried = false;
+	if (tried) return;
+	tried = true;
+	if (FILE *f = SBFile("partover/page.bin"))
+	{
+		// 12/21: two sheets (2048x2048: y 1024-2047 is bank 5) since the 8 characters' textures do not fit one
+		s_sbPage.assign(2048 * 2048, 0);
+		const size_t got = fread(s_sbPage.data(), 2, s_sbPage.size(), f);
+		if (got < 2048 * 1024) s_sbPage.clear();
+		fclose(f);
+		if (FILE *g = s_sbPage.empty() ? nullptr : SBFile("partover/mapicon.bin"))	// 12/22
+		{
+			std::vector<UINT16> ic(12 * 32 * 32);	// 12/22: 8 (4-7 the third set); an older file's 4 still serve
+			const size_t got = fread(ic.data(), 2, ic.size(), g);
+			if (got >= 4 * 32 * 32)
+			{
+				s_mapIcons = (int) (got / (32 * 32));
+				for (int b = 0; b < s_mapIcons && b < 12; b++) for (int j = 0; j < 32; j++) memcpy(&s_sbPage[(size_t) (1984 + j) * 2048 + b * 32], &ic[(size_t) (b * 32 + j) * 32], 64);
+				s_mapIconsOk = true;
+			}
+			fclose(g);
+		}
+	}
+	if (FILE *f = SBFile("partover/texinfo.bin"))
+	{
+		unsigned n = 0;
+		if (fread(&n, 4, 1, f) == 1 && n < 1024)
+		{
+			s_sbTexInfo.resize(n * 5);
+			if (fread(s_sbTexInfo.data(), 4, n * 5, f) != n * 5) s_sbTexInfo.clear();
+		}
+		fclose(f);
+	}
+	if (FILE *f = SBFile("partover/cpage.bin"))
+	{
+		s_sbClothes.resize(2048 * 4096);
+		if (fread(s_sbClothes.data(), 2, s_sbClothes.size(), f) != s_sbClothes.size()) s_sbClothes.clear();
+		fclose(f);
+	}
+	if (FILE *f = s_sbClothes.empty() ? nullptr : SBFile("partover/cinfo.bin"))
+	{
+		unsigned n = 0; int e[3];
+		if (fread(&n, 4, 1, f) == 1)
+			for (unsigned i = 0; i < n && i < 256 && fread(e, 4, 3, f) == 3; i++) s_sbClothesAt[e[0]] = { e[1], e[2] };
+		fclose(f);
+	}
+	if (FILE *f = SBFile("partover/cpage2.bin"))
+	{
+		s_sbClothes2.resize(2048 * 4096);
+		if (fread(s_sbClothes2.data(), 2, s_sbClothes2.size(), f) != s_sbClothes2.size()) s_sbClothes2.clear();
+		fclose(f);
+	}
+	if (FILE *f = s_sbClothes2.empty() ? nullptr : SBFile("partover/cinfo2.bin"))
+	{
+		unsigned n = 0; int e[3];
+		if (fread(&n, 4, 1, f) == 1)
+			for (unsigned i = 0; i < n && i < 256 && fread(e, 4, 3, f) == 3; i++) s_sbClothesAt[e[0]] = { e[1], e[2] + 1024 };	// y >= 1024: the second group
+		fclose(f);
+	}
+	if (g_arena.ok)	// 12/23: the arena's textures in the free part of the sheet (y 1728-1983)
+	{
+		if (s_sbPage.empty()) s_sbPage.assign(2048 * 2048, 0);
+		s_arenaTexBase = (int) (s_sbTexInfo.size() / 5);
+		const int S = g_arena.texSize;
+		for (int t = 0; t < g_arena.texN; t++)
+		{
+			for (int j = 0; j < S; j++) memcpy(&s_sbPage[(size_t) (1728 + j) * 2048 + t * S], &g_arena.tex[((size_t) t * S + j) * S], S * 2);
+			for (int v : { t * S, 1728, S, S, 0 }) s_sbTexInfo.push_back(v);
+		}
+	}
+	fprintf(stderr, "partover textures: page %s, %u entries, %u clothes\n", s_sbPage.empty() ? "none" : "loaded", (unsigned)(s_sbTexInfo.size() / 5), (unsigned) s_sbClothesAt.size()); fflush(stderr);
+}
+static const std::vector<float> *s_partOverCur = nullptr;
+// 12/22 (owner: a new character's icon on the mini map was the old one's): in link play the others stand on the map as small
+// tinted faces, one VROM model per body (0x58D0E0 + 0x2A x body). A Spikers Battle player's is drawn from partover/mapicon.bin
+// (4 x 32 x 32 T1RGB5, pasted into our sheet at y 1984) with the same frame and tint.
+static int s_mapIcon = -1;	// while such a model is being cached: its body
+static bool MapIconsReady() { LoadSBTextures(); return s_mapIconsOk; }
+static int s_mapDrawn = 0;	// the slots whose icon this frame has already
+static int MapIconSlot(int body)
+{
+	for (int k = 7; k >= 0; k--)	// the game draws them from the last slot to the first
+		if (k != g_sbSelf && g_sbBody[k] == body && !(s_mapDrawn >> k & 1)) { s_mapDrawn |= 1 << k; return k; }
+	return -1;
+}
+// 12/22 (owner: 6 x 2, four more): the sets - 0 partover/base (the bodies' own), 1 partover (the second four), 2 partover/v2 (Shenlong Rudolf Raphael Kitty)
+// 3 partover/v3 (12/22: Champ Tsuka Bullet Clay)
+static int SBV(int v) { return v == 3 ? 3 : v == 2 ? 2 : v ? 1 : 0; }
+static const char *SBDirOf(int v) { return v == 3 ? "partover/v3/" : v == 2 ? "partover/v2/" : v ? "partover/" : "partover/base/"; }
+static std::string SBPath(int v, const char *f) { return std::string(SBDirOf(v)) + f; }
+static UINT32 SBKey(UINT32 addr, int v) { return addr | (v == 3 ? 0xC0000000u : v == 2 ? 0x80000000u : v ? 0u : 0x40000000u); }
+// 12/20 (owner: 8 characters, link play too): the override is drawn only for a player whose slot chose Spikers Battle
+// (Model3.cpp g_sbSlot; on the select screen g_sbSelect for every character there). The slot is told by the node's
+// texture offset: slot s's costume place minus slot 0's (Real3D.cpp g_spkSlotTex; the page as a toggle).
+static int SBSlotOfNode(int tx, int ty, int page)
+{
+	const bool haveTable = g_spkSlotTex[1][1] != 0 || g_spkSlotTex[1][2] != 0;
+	if (!haveTable) return (tx == 0 && ty == 0 && page == 0) ? 0 : -1;
+	for (int s = 0; s < 8; s++)
+		if (tx == g_spkSlotTex[s][1] - g_spkSlotTex[0][1] && ty == g_spkSlotTex[s][2] - g_spkSlotTex[0][2] && page == (g_spkSlotTex[s][0] ^ g_spkSlotTex[0][0]))
+			return s;
+	return -1;
+}
+// 12/21 (owner: Spike, White, Linda and Tenshin become their Spikers Battle selves too): which set a player's node takes -
+// 1 = the new character (partover/XXXXXX.bin), 0 = the body's own Spikers Battle self (partover/base/XXXXXX.bin), -1 none
+static int SBVariant(int tx, int ty, int page)
+{
+	const int s = SBSlotOfNode(tx, ty, page);
+	if (s < 0) return -1;
+	if (g_sbSelect >= 0) return g_sbSelect;	// 12/22: 2 = the third set (partover/v2)
+	return g_sbSlot[s];
+}
+static const std::vector<float> *FindPartOver(UINT32 addr, int variant = 1);
+// 12/21 (owner: port Spikers Battle's own way of drawing the joints): SB keeps its parts rigid but welds the joints every
+// frame (SB code 0x0C04FD20): for each record, n listed vertices of part B are set to part A's listed vertices as A is
+// placed (rel = inverse(B's matrix) * A's matrix; position and normal), in the records' order, so a weld can use an
+// earlier one. partover[/base]/sbweld.bin (spkrbtl_work/export8.py): 'SBW1', u32 n parts (u32 addr, u32 name | body << 8),
+// u32 n records (u32 body, name A, name B, n, n x u32 byte offset in A, n x u32 byte offset in B); XXXXXX.vof: 'VOF1',
+// u32 n, then per triangle vertex of XXXXXX.bin its Spikers Battle vertex (byte offset in the part, -1 none).
+struct SBWeldRec { int body = 0, a = 0, b = 0; std::vector<UINT32> src, dst; };
+struct SBWeldSet { bool loaded = false; std::unordered_map<UINT32, UINT32> part; std::vector<SBWeldRec> recs; };
+static SBWeldSet s_sbWeld[4];
+static const SBWeldSet &SBWeldData(int variant)
+{
+	SBWeldSet &w = s_sbWeld[SBV(variant)];
+	if (w.loaded) return w;
+	w.loaded = true;
+	FILE *f = SBFile(SBPath(variant, "sbweld.bin").c_str());
+	if (!f) return w;
+	UINT32 h[2] = {};
+	bool ok = fread(h, 4, 2, f) == 2 && h[0] == 0x31574253 && h[1] < 10000;
+	for (UINT32 i = 0; ok && i < h[1]; i++)
+	{
+		UINT32 e[2];
+		if (fread(e, 4, 2, f) != 2) ok = false;
+		else w.part[e[0]] = e[1];
+	}
+	UINT32 nr = 0;
+	if (ok && (fread(&nr, 4, 1, f) != 1 || nr > 1000)) ok = false;
+	for (UINT32 i = 0; ok && i < nr; i++)
+	{
+		UINT32 r[4];
+		if (fread(r, 4, 4, f) != 4 || r[3] > 64) { ok = false; break; }
+		SBWeldRec rec;
+		rec.body = (int)r[0]; rec.a = (int)r[1]; rec.b = (int)r[2];
+		rec.src.resize(r[3]); rec.dst.resize(r[3]);
+		if (r[3] && (fread(rec.src.data(), 4, r[3], f) != r[3] || fread(rec.dst.data(), 4, r[3], f) != r[3])) { ok = false; break; }
+		w.recs.push_back(std::move(rec));
+	}
+	fclose(f);
+	if (!ok) { w.part.clear(); w.recs.clear(); }
+	fprintf(stderr, "sbweld %s: %u parts, %u welds\n", SBDirOf(variant), (unsigned)w.part.size(), (unsigned)w.recs.size()); fflush(stderr);
+	return w;
+}
+static std::unordered_map<UINT32, std::shared_ptr<std::vector<int>>> s_sbVof;
+static const std::vector<int> *FindVof(UINT32 addr, int variant)
+{
+	const UINT32 key = SBKey(addr, variant);
+	auto it = s_sbVof.find(key);
+	if (it == s_sbVof.end())
+	{
+		std::shared_ptr<std::vector<int>> v;
+		char name[64];
+		sprintf(name, "%s%06X.vof", SBDirOf(variant), addr);
+		if (FILE *f = SBFile(name))
+		{
+			UINT32 h[2] = {};
+			if (fread(h, 4, 2, f) == 2 && h[0] == 0x31464F56 && h[1] < 300000)
+			{
+				v = std::make_shared<std::vector<int>>(h[1]);
+				if (fread(v->data(), 4, h[1], f) != h[1]) v.reset();
+			}
+			fclose(f);
+		}
+		it = s_sbVof.emplace(key, v).first;
+	}
+	return it->second.get();
+}
+struct SBDrawn { size_t node, model; UINT32 addr; int variant, slot; const UINT32 *data; };
+static std::vector<SBDrawn> s_sbDrawn;	// this frame's Spikers Battle parts
+static bool Invert4(const float *m, float *o)	// column-major 4x4
+{
+	float inv[16];
+	inv[0] = m[5]*m[10]*m[15] - m[5]*m[11]*m[14] - m[9]*m[6]*m[15] + m[9]*m[7]*m[14] + m[13]*m[6]*m[11] - m[13]*m[7]*m[10];
+	inv[4] = -m[4]*m[10]*m[15] + m[4]*m[11]*m[14] + m[8]*m[6]*m[15] - m[8]*m[7]*m[14] - m[12]*m[6]*m[11] + m[12]*m[7]*m[10];
+	inv[8] = m[4]*m[9]*m[15] - m[4]*m[11]*m[13] - m[8]*m[5]*m[15] + m[8]*m[7]*m[13] + m[12]*m[5]*m[11] - m[12]*m[7]*m[9];
+	inv[12] = -m[4]*m[9]*m[14] + m[4]*m[10]*m[13] + m[8]*m[5]*m[14] - m[8]*m[6]*m[13] - m[12]*m[5]*m[10] + m[12]*m[6]*m[9];
+	inv[1] = -m[1]*m[10]*m[15] + m[1]*m[11]*m[14] + m[9]*m[2]*m[15] - m[9]*m[3]*m[14] - m[13]*m[2]*m[11] + m[13]*m[3]*m[10];
+	inv[5] = m[0]*m[10]*m[15] - m[0]*m[11]*m[14] - m[8]*m[2]*m[15] + m[8]*m[3]*m[14] + m[12]*m[2]*m[11] - m[12]*m[3]*m[10];
+	inv[9] = -m[0]*m[9]*m[15] + m[0]*m[11]*m[13] + m[8]*m[1]*m[15] - m[8]*m[3]*m[13] - m[12]*m[1]*m[11] + m[12]*m[3]*m[9];
+	inv[13] = m[0]*m[9]*m[14] - m[0]*m[10]*m[13] - m[8]*m[1]*m[14] + m[8]*m[2]*m[13] + m[12]*m[1]*m[10] - m[12]*m[2]*m[9];
+	inv[2] = m[1]*m[6]*m[15] - m[1]*m[7]*m[14] - m[5]*m[2]*m[15] + m[5]*m[3]*m[14] + m[13]*m[2]*m[7] - m[13]*m[3]*m[6];
+	inv[6] = -m[0]*m[6]*m[15] + m[0]*m[7]*m[14] + m[4]*m[2]*m[15] - m[4]*m[3]*m[14] - m[12]*m[2]*m[7] + m[12]*m[3]*m[6];
+	inv[10] = m[0]*m[5]*m[15] - m[0]*m[7]*m[13] - m[4]*m[1]*m[15] + m[4]*m[3]*m[13] + m[12]*m[1]*m[7] - m[12]*m[3]*m[5];
+	inv[14] = -m[0]*m[5]*m[14] + m[0]*m[6]*m[13] + m[4]*m[1]*m[14] - m[4]*m[2]*m[13] - m[12]*m[1]*m[6] + m[12]*m[2]*m[5];
+	inv[3] = -m[1]*m[6]*m[11] + m[1]*m[7]*m[10] + m[5]*m[2]*m[11] - m[5]*m[3]*m[10] - m[9]*m[2]*m[7] + m[9]*m[3]*m[6];
+	inv[7] = m[0]*m[6]*m[11] - m[0]*m[7]*m[10] - m[4]*m[2]*m[11] + m[4]*m[3]*m[10] + m[8]*m[2]*m[7] - m[8]*m[3]*m[6];
+	inv[11] = -m[0]*m[5]*m[11] + m[0]*m[7]*m[9] + m[4]*m[1]*m[11] - m[4]*m[3]*m[9] - m[8]*m[1]*m[7] + m[8]*m[3]*m[5];
+	inv[15] = m[0]*m[5]*m[10] - m[0]*m[6]*m[9] - m[4]*m[1]*m[10] + m[4]*m[2]*m[9] + m[8]*m[1]*m[6] - m[8]*m[2]*m[5];
+	const float det = m[0]*inv[0] + m[1]*inv[4] + m[2]*inv[8] + m[3]*inv[12];
+	if (std::fabs(det) < 1e-20f) return false;
+	for (int i = 0; i < 16; i++) o[i] = inv[i] / det;
+	return true;
+}
+static const std::vector<float> *FindPartOver(UINT32 addr, int variant)
+{
+	const UINT32 key = SBKey(addr, variant);
+	auto it = s_partOver.find(key);
+	if (it == s_partOver.end())
+	{
+		std::shared_ptr<std::vector<float>> v;
+		char name[64];
+		sprintf(name, "%s%06X.bin", SBDirOf(variant), addr);
+		if (FILE *f = SBFile(name))
+		{
+			unsigned n = 0;
+			if (fread(&n, 4, 1, f) == 1)
+			{
+				if (n == 0xFFFFFFFEu)
+				{
+					if (fread(&n, 4, 1, f) == 1 && n < 100000)
+					{
+						v = std::make_shared<std::vector<float>>(n * 25);
+						for (unsigned k = 0; v && k < n; k++)
+						{
+							int tex = -1;
+							float *dst = v->data() + k * 25;
+							if (fread(&tex, 4, 1, f) != 1 || fread(dst + 1, sizeof(float), 24, f) != 24) v.reset();
+							else dst[0] = (float)tex;
+						}
+					}
+				}
+				else if (n < 100000)	// first-trial format: no texture, no uv
+				{
+					v = std::make_shared<std::vector<float>>(n * 25);
+					for (unsigned k = 0; v && k < n; k++)
+					{
+						float *dst = v->data() + k * 25;
+						dst[0] = -1.0f;
+						for (int j = 0; j < 3 && v; j++)
+						{
+							if (fread(dst + 1 + j * 8, sizeof(float), 6, f) != 6) v.reset();
+							else dst[1 + j * 8 + 6] = dst[1 + j * 8 + 7] = 0.0f;
+						}
+					}
+				}
+			}
+			fclose(f);
+		}
+		if (v) { fprintf(stderr, "partover %06X: %u triangles\n", addr, (unsigned)(v->size() / 25)); fflush(stderr); }
+		it = s_partOver.emplace(key, v).first;
+	}
+	return it->second.get();
+}
+
 static bool NodeLogSlotOffset(int tx, int ty, int page)
 {
+#ifdef PONMI_DEV
+	(void) tx; (void) ty; (void) page; return true;	// 12/20: every model
+#else
 	(void) tx;
 	return (page == 1 && ty < 256) || ty >= 512;
+#endif
 }
 
 void CNew3D::RenderFrame(void)
@@ -506,7 +850,11 @@ void CNew3D::RenderFrame(void)
 	{
 
 		s_nodeLogFrame++;
+#ifdef PONMI_DEV
+		s_nodeLogOn = ::g_texLog && s_nodeLogDone < 200 && (s_nodeLogFrame % 120) == 60;	// 12/20: more frames for the part dump
+#else
 		s_nodeLogOn = ::g_texLog && s_nodeLogDone < 6 && (s_nodeLogFrame % 600) == 300;
+#endif
 		if (s_nodeLogOn)
 		{
 			if (!s_nodeLog) s_nodeLog = fopen("nodelog.txt", "w");
@@ -526,6 +874,9 @@ void CNew3D::RenderFrame(void)
 	// release any resources from last frame
 	m_polyBufferRam.clear();		// clear dynamic model memory buffer
 	m_nodes.clear();				// memory will grow during the object life time, that's fine, no need to shrink to fit
+	s_pendingDyn.clear();
+	s_sbDrawn.clear();
+	s_worldNode = -1;
 	m_modelMat.Release();			// would hope we wouldn't need this but no harm in checking
 	m_nodeAttribs.Reset();
 
@@ -547,6 +898,8 @@ void CNew3D::RenderFrame(void)
 	}
 
 	RenderViewport(0x800000);						// build model structure
+	SBWeldPass();
+	ArenaPass();
 	if (g_satView.on && g_satView.vpLog)		// 11/20 satellite: which viewport is which (satvp.txt)
 	{
 		static FILE* f = fopen("satvp.txt", "w");
@@ -728,8 +1081,119 @@ const UINT32* CNew3D::ModelMemoryEnd(const UINT32* data) const
 	return m_polyRAM + 0x100000;			// polygon RAM: 1M words
 }
 
+static bool s_mapVp = false;	// the 3D HUD's viewport is being built (priority 3)
+void CNew3D::UploadSBTextures()
+{
+	if (!s_sbPageUploaded)
+	{
+		LoadSBTextures();
+		s_sbPageUploaded = true;
+		if (!s_sbPage.empty())
+		{
+			for (int b = 0; b < 2; b++)
+			{
+				const UINT16 *sheet = s_sbPage.data() + b * 2048 * 1024;
+				m_textureBank[4 + b].AttachMemory(sheet);
+				m_textureBank[4 + b].AttachMipMemory(sheet);	// marks it: reduced levels are made from level 0
+				m_textureBank[4 + b].UploadTextures(0, 0, 0, 2048, 1024);
+				m_textureBank[4 + b].UploadMipsFromLevel0();
+			}
+		}
+		for (int b = 0; b < 4 && !s_sbClothes.empty(); b++)
+		{
+			const UINT16 *sheet = s_sbClothes.data() + b * 2048 * 1024;
+			m_textureBank[6 + b].AttachMemory(sheet);
+			m_textureBank[6 + b].AttachMipMemory(sheet);
+			m_textureBank[6 + b].UploadTextures(0, 0, 0, 2048, 1024);
+			m_textureBank[6 + b].UploadMipsFromLevel0();
+		}
+		for (int b = 0; b < 4 && !s_sbClothes2.empty(); b++)
+		{
+			const UINT16 *sheet = s_sbClothes2.data() + b * 2048 * 1024;
+			m_textureBank[10 + b].AttachMemory(sheet);
+			m_textureBank[10 + b].AttachMipMemory(sheet);
+			m_textureBank[10 + b].UploadTextures(0, 0, 0, 2048, 1024);
+			m_textureBank[10 + b].UploadMipsFromLevel0();
+		}
+	}
+}
+
+// 12/23 Arena: a model's place in the world (the main world's camera taken off). True: a piece of the scenery near the arena.
+static bool ArenaPiece(UINT32 modelAddr, const float *m, float *off)
+{
+	const float *e = g_spkEyeMat;
+	float inv[16];
+	if (e[16] == 0 || !Invert4(e, inv)) return false;
+	for (int i = 0; i < 3; i++) off[i] = inv[i] * m[12] + inv[4 + i] * m[13] + inv[8 + i] * m[14] + inv[12 + i];
+	bool same = true;
+	for (int c = 0; c < 3; c++) for (int i = 0; i < 3; i++) if (std::fabs(m[c * 4 + i] - e[c * 4 + i]) > 1e-4f) same = false;
+	const float *b = g_arena.cut;
+	static FILE *f = DevEnv("PONMI_ARENALOG") ? fopen("arenalog.txt", "w") : nullptr;	// what else stands in the building
+	if (f && off[0] > b[0] && off[0] < b[3] && off[2] > b[2] && off[2] < b[5])
+	{
+		static std::map<UINT32, int> seen;
+		if (!seen[modelAddr]++) { fprintf(f, "%u %06X %s %.2f %.2f %.2f\n", g_ppcTraceFrame, modelAddr, same ? "piece" : "object", off[0], off[1], off[2]); fflush(f); }
+	}
+	if (f && same && !(off[0] > b[0] && off[0] < b[3] && off[2] > b[2] && off[2] < b[5]))
+	{
+		static std::map<UINT32, int> seen;
+		if (!seen[modelAddr]++) { fprintf(f, "%u %06X outside %.2f %.2f %.2f\n", g_ppcTraceFrame, modelAddr, off[0], off[1], off[2]); fflush(f); }
+	}
+	if (modelAddr >= 0x6E5000 && modelAddr < 0x6E6000) return false;	// the way out's door stays
+	return same && off[0] > b[0] - 16 && off[0] < b[3] + 16 && off[2] > b[2] - 16 && off[2] < b[5] + 16;
+}
+// the arena itself: one more model in the main world, placed by its camera
+void CNew3D::ArenaPass()
+{
+	if (!g_arenaNow || s_worldNode < 0 || (size_t) s_worldNode >= m_nodes.size() || g_spkEyeMat[16] == 0) return;
+	{
+		static FILE *f = DevEnv("PONMI_ARENALOG") ? fopen("arenavp.txt", "w") : nullptr;
+		static int n = 0;
+		if (f && s_arenaPieces.size() > 20 && ++n > 300 && n < 330)
+		{
+			fprintf(f, "== %u world %d\n", g_ppcTraceFrame, s_worldNode);
+			for (size_t i = 0; i < m_nodes.size(); i++)
+			{
+				const Viewport &v = m_nodes[i].viewport;
+				int cut = 0; for (int c : s_arenaPieces) if (c == (int) i) cut++;
+				fprintf(f, "  %d pri %d num %d w %.0f models %d pieces %d sun %.2f %.2f %.2f int %.2f amb %.2f\n", (int) i, v.priority, v.number, v.vpWidth, (int) m_nodes[i].models.size(), cut,
+					v.lightingParams[0], v.lightingParams[1], v.lightingParams[2], v.lightingParams[3], v.lightingParams[4]);
+			}
+			fflush(f);
+		}
+		// the viewport the stage's own scenery is drawn in (steady light); the last one of the main world is for effects and its
+		// light alternates every frame - the whole arena flashed there. None in sight: the one with the most models.
+		if (!s_arenaPieces.empty()) s_worldNode = s_arenaPieces[s_arenaPieces.size() / 2];
+		else for (size_t i = 0; i < m_nodes.size(); i++)
+			if (m_nodes[i].viewport.priority == 0 && m_nodes[i].models.size() > m_nodes[s_worldNode].models.size()) s_worldNode = (int) i;
+		s_arenaPieces.clear();
+	}
+	const UINT32 key = 0x08000000u;
+	Model m;
+	m.dynamic = false;
+	memcpy(m.modelMat, g_spkEyeMat, sizeof(m.modelMat));
+	m.meshes = m_romMap[key];
+	if (!m.meshes)
+	{
+		LoadSBTextures();
+		static std::vector<float> t;
+		t = g_arena.tris;
+		for (size_t k = 0; k + 25 <= t.size(); k += 25) t[k] += (float) s_arenaTexBase;
+		m.meshes = std::make_shared<std::vector<Mesh>>();
+		m_romMap[key] = m.meshes;
+		s_partOverCur = &t;
+		UploadSBTextures();
+		s_arenaMake = true;
+		CacheModel(&m, TranslateModelAddress(0x82D5DC));	// lighting etc. as this piece of the stage's ground
+		s_arenaMake = false;
+		s_partOverCur = nullptr;
+	}
+	m_nodes[s_worldNode].models.push_back(m);
+}
+
 bool CNew3D::DrawModel(UINT32 modelAddr)
 {
+	if (g_sel8On && modelAddr == 0x4B2785) return true;	// 12/22: the game's own select frame (our 8 faces have Spikers Battle's red one)
 	if (g_modelColorLog) ModelColorLog(modelAddr & 0xFFFFFF, TranslateModelAddress(modelAddr), m_polyRAM, m_colorTableAddr, m_nodeAttribs.currentTexOffsetX, m_nodeAttribs.currentTexOffsetY, m_nodeAttribs.currentPage);
 	bool cached = false;
 
@@ -741,18 +1205,84 @@ bool CNew3D::DrawModel(UINT32 modelAddr)
 	// get the last model in the array
 	Model* const m = &m_nodes.back().models.back();
 
+	// 12/20: a Spikers Battle player's parts are cached apart (key bit 31), so the same part of a Spikeout player stays
+	{	// TEMP 12/22 MAPLOG: the models of the 3D HUD (priority 3: the mini map), every 60th frame
+		static FILE *ml = DevEnv("PONMI_MAPLOG") ? fopen("maplog.txt", "w") : nullptr; static UINT32 lf = 0;
+		if (ml && s_mapVp && g_ppcTraceFrame % 60 == 0)
+		{
+			if (lf != g_ppcTraceFrame) { lf = g_ppcTraceFrame; fprintf(ml, "== %u\n", lf); fflush(ml); }
+			const float *q = m_modelMat.currentMatrix;
+			fprintf(ml, "%06X tex %d %d %d  at %.3f %.3f %.3f\n", modelAddr, m_nodeAttribs.currentTexOffsetX, m_nodeAttribs.currentTexOffsetY, m_nodeAttribs.currentPage, q[12], q[13], q[14]);
+		}
+	}
+	const int sbVar = IsVROMModel(modelAddr) ? SBVariant(m_nodeAttribs.currentTexOffsetX, m_nodeAttribs.currentTexOffsetY, m_nodeAttribs.currentPage) : -1;
+	const bool sbHere = sbVar >= 0 && FindPartOver(modelAddr, sbVar);
+	{	// TEMP 12/21 SBOTHER: per second, how many parts of each texture place / variant were drawn
+		static FILE *f = DevEnv("PONMI_SBOTHER") ? fopen("sbother.txt", "w") : nullptr;
+		if (f && IsVROMModel(modelAddr))
+		{
+			static std::map<std::tuple<int, int, int, int, int, UINT32>, int> n; static int fr = 0, last = -1;
+			const int tx = m_nodeAttribs.currentTexOffsetX, ty = m_nodeAttribs.currentTexOffsetY, pg = m_nodeAttribs.currentPage;
+			if (last != (int) s_nodeLogFrame) { last = (int) s_nodeLogFrame; if (++fr % 15 == 0) {
+				fprintf(f, "== %d sel %d frame %u sl %d%d%d%d\n", fr, (int) g_sbSelect, g_ppcTraceFrame, g_sbSlot[0], g_sbSlot[1], g_sbSlot[2], g_sbSlot[3]);
+				for (auto &e : n) fprintf(f, "%d,%d,%d var %d has %d %06X %d\n", std::get<0>(e.first), std::get<1>(e.first), std::get<2>(e.first), std::get<3>(e.first), std::get<4>(e.first), std::get<5>(e.first), e.second);
+				n.clear(); fflush(f); } }
+			if (fr % 15 == 14) n[std::make_tuple(tx, ty, pg, sbVar, FindPartOver(modelAddr, 1) ? 1 : 0, modelAddr)]++;
+		}
+	}
+	const int iconBody = s_mapVp && modelAddr >= 0x58D0E0 && modelAddr <= 0x58D15E && (modelAddr - 0x58D0E0) % 0x2A == 0 ? (int) (modelAddr - 0x58D0E0) / 0x2A : -1;
+	const int iconSlot = iconBody >= 0 ? MapIconSlot(iconBody) : -1;
+	const bool icon = iconSlot >= 0 && g_sbSlot[iconSlot] != 0 && MapIconsReady();
+	if (iconBody >= 0 && DevEnv("PONMI_MAPLOG"))	// TEMP
+	{
+		static FILE *f = fopen("mapicon.txt", "w"); static UINT32 lf = 0; static int n = 0;
+		if (f && ++n % 97 < 8) { const float *q = m_modelMat.currentMatrix; fprintf(f, "%u body %d slot %d icon %d at %.3f %.3f %.3f |", g_ppcTraceFrame, iconBody, iconSlot, icon ? 1 : 0, q[12], q[13], q[14]); for (int k = 0; k < 8; k++) if (g_sbBody[k] != 0xFF) fprintf(f, " %d:%d%s%s %.2f %.2f %.2f", k, g_sbBody[k], g_sbSlot[k] ? "sb" : "", k == g_sbSelf ? "me" : "", g_sbPos[k][0], g_sbPos[k][1], g_sbPos[k][2]); fprintf(f, "\n"); fflush(f); }
+		if (n == 1000) if (FILE *t = fopen("mapicon_tex.bin", "wb"))
+		{
+			for (int j = 0; j < 32; j++) fwrite(m_textureRAM + (1024 + 96 + j) * 2048 + 1952, 2, 32, t);
+			for (int j = 0; j < 32; j++) fwrite(m_textureRAM + (1024 + 832 + j) * 2048 + 768, 2, 32, t);
+			fclose(t);
+		}
+	}
+	const int iconN = icon ? iconBody + (g_sbSlot[iconSlot] > 1 && s_mapIcons >= g_sbSlot[iconSlot] * 4 ? (g_sbSlot[iconSlot] - 1) * 4 : 0) : -1;	// 12/22: the third set's own
+	// 12/23 Arena: a piece of the scenery (turned as the world is, only moved) near the building is cached apart, without its
+	// polygons inside the building
+	float arenaOff[3] = {};
+	const bool arenaCut = g_arenaNow && s_worldVp && !g_spkEyeCap && !sbHere && IsVROMModel(modelAddr) && ArenaPiece(modelAddr, m_modelMat.currentMatrix, arenaOff);
+	if (arenaCut && modelAddr >= 0x821000 && modelAddr < 0x82A000 && arenaOff[0] > 65.0f && arenaOff[0] < 77.0f && arenaOff[2] > 51.0f && arenaOff[2] < 66.0f)	// the garage seen through the east window
+	{
+		m_nodes.back().models.pop_back();
+		return true;
+	}
+	if (g_arenaNow && s_worldVp && !g_spkEyeCap && modelAddr >= 0x6E2000 && modelAddr < 0x6E5000 && arenaOff[0] > g_arena.cut[0] && arenaOff[0] < g_arena.cut[3]
+	    && arenaOff[2] > g_arena.cut[2] && arenaOff[2] < g_arena.cut[5])	// the four rooms' doors
+	{
+		m_nodes.back().models.pop_back();
+		return true;
+	}
+	if (arenaCut) s_arenaPieces.push_back((int) m_nodes.size() - 1);
+	// the mini map's pieces (green in play, green and grey on the loading map, each with a shadow): the hall takes the arena's
+	// outline, the four rooms are gone
+	bool arenaMap = false;
+	if (g_arenaNow && s_mapVp)
+	{
+		for (UINT32 a : { 0x6E7247u, 0x6EE0C7u, 0x6F0A4Fu, 0x6EDF86u, 0x6EE213u, 0x6EE3ADu, 0x6F090Eu, 0x6F0B9Bu, 0x6F0D35u })
+			if (modelAddr == a) { m_nodes.back().models.pop_back(); return true; }
+		arenaMap = modelAddr == 0x69FDE6 || modelAddr == 0x6EDE0C || modelAddr == 0x6F0794;
+	}
+	const UINT32 cacheKey = arenaCut || arenaMap ? (modelAddr | 0x04000000u) : icon ? (modelAddr | (iconN >= 8 ? 0x30000000u : iconN >= 4 ? 0x10000000u : 0x20000000u)) : sbHere ? (modelAddr | (sbVar == 3 ? 0xD0000000u : sbVar == 2 ? 0xC0000000u : sbVar ? 0x80000000u : 0x40000000u)) : modelAddr;	// 12/22: set 2 its own (Raphael drew Alberto's cached head)
 	if (IsVROMModel(modelAddr) && !IsDynamicModel((UINT32*)modelAddress)) {
 
 		// try to find meshes in the rom cache
 
-		m->meshes = m_romMap[modelAddr];	// will create an entry with a null pointer if empty
+		m->meshes = m_romMap[cacheKey];	// will create an entry with a null pointer if empty
 
 		if (m->meshes) {
 			cached = true;
 		}
 		else {
 			m->meshes = std::make_shared<std::vector<Mesh>>();
-			m_romMap[modelAddr] = m->meshes;		// store meshes in our rom map here
+			m_romMap[cacheKey] = m->meshes;		// store meshes in our rom map here
 		}
 
 		m->dynamic = false;
@@ -772,14 +1302,93 @@ bool CNew3D::DrawModel(UINT32 modelAddr)
 	m->page				= m_nodeAttribs.currentPage;
 	m->scale			= m_nodeAttribs.currentModelScale;
 	m->alpha			= m_nodeAttribs.currentModelAlpha;
+	if (sbHere) m->colour = g_sbColour[SBSlotOfNode(m_nodeAttribs.currentTexOffsetX, m_nodeAttribs.currentTexOffsetY, m_nodeAttribs.currentPage) & 7];
 	if (s_nodeLogOn && NodeLogSlotOffset(m_nodeAttribs.currentTexOffsetX, m_nodeAttribs.currentTexOffsetY, m_nodeAttribs.currentPage))
 		fprintf(s_nodeLog, "%*sMODEL %06X off=%d,%d p%d alpha=%.2f scale=%.3f pos=(%.2f,%.2f,%.2f)\n", s_nodeDepth * 2, "", modelAddr,
 		        m_nodeAttribs.currentTexOffsetX, m_nodeAttribs.currentTexOffsetY, m_nodeAttribs.currentPage, m->alpha, m->scale,
 		        m->modelMat[12], m->modelMat[13], m->modelMat[14]);
 
 	if (!cached) {
+		s_partOverCur = sbHere && !icon ? FindPartOver(modelAddr, sbVar) : nullptr;
+		s_mapIcon = iconN;
+		if (s_partOverCur || icon) UploadSBTextures();
+		s_arenaCut = arenaCut ? arenaOff : nullptr;
+		s_arenaMap = arenaMap; s_arenaMapDone = false;
 		CacheModel(m, modelAddress);
+		s_arenaCut = nullptr; s_arenaMap = false;
+		if (arenaCut && DevEnv("PONMI_ARENALOG"))	// what is left of each piece, in the world
+		{
+			static FILE *f = fopen("arenabox.txt", "w");
+			float lo[3] = { 1e9f, 1e9f, 1e9f }, hi[3] = { -1e9f, -1e9f, -1e9f }; int n = 0;
+			for (const Mesh &me : *m->meshes)
+			{
+				const std::vector<FVertex> &buf = me.vboOffset >= MAX_ROM_VERTS ? m_polyBufferRam : m_polyBufferRom;
+				const int base = me.vboOffset >= MAX_ROM_VERTS ? me.vboOffset - MAX_ROM_VERTS : me.vboOffset;
+				for (int k = 0; k < me.vertexCount && base + k < (int) buf.size(); k++, n++)
+					for (int c = 0; c < 3; c++) { const float v = buf[base + k].base.pos[c] + arenaOff[c]; lo[c] = std::min(lo[c], v); hi[c] = std::max(hi[c], v); }
+			}
+			if (f && n) { fprintf(f, "%06X %d  x %.1f %.1f  y %.1f %.1f  z %.1f %.1f\n", modelAddr, n, lo[0], hi[0], lo[1], hi[1], lo[2], hi[2]); fflush(f); }
+		}
+		s_partOverCur = nullptr; s_mapIcon = -1;
 	}
+	if (sbHere)
+		s_sbDrawn.push_back({ m_nodes.size() - 1, m_nodes.back().models.size() - 1, modelAddr, sbVar,
+		                      SBSlotOfNode(m_nodeAttribs.currentTexOffsetX, m_nodeAttribs.currentTexOffsetY, m_nodeAttribs.currentPage), modelAddress });
+	// 12/20: a character's polygon-RAM joint pieces (made each frame, at changing addresses) are drawn right before its
+	// ROM parts - when the next ROM model is a replaced one, those pieces are hidden (they carry the old costume)
+	if (m->dynamic)
+		s_pendingDyn.emplace_back(m_nodes.size() - 1, m_nodes.back().models.size() - 1);
+	else
+	{
+		if (!s_pendingDyn.empty() && sbHere)
+		{
+			static const std::shared_ptr<std::vector<Mesh>> s_noMeshes = std::make_shared<std::vector<Mesh>>();
+			for (auto &p : s_pendingDyn)
+				if (p.first < m_nodes.size() && p.second < m_nodes[p.first].models.size())
+					m_nodes[p.first].models[p.second].meshes = s_noMeshes;
+		}
+		s_pendingDyn.clear();
+	}
+#ifdef PONMI_DEV
+	// 12/20 (owner: build Spikers Battle's characters on Spikeout's bones): on a nodelog frame, every player-slot model
+	// also writes its full model-view matrix to nodelog.txt and, once per address, its triangles to partdump/XXXXXX.obj
+	if (s_nodeLogOn && NodeLogSlotOffset(m_nodeAttribs.currentTexOffsetX, m_nodeAttribs.currentTexOffsetY, m_nodeAttribs.currentPage))
+	{
+		fprintf(s_nodeLog, "%*sMAT %06X", s_nodeDepth * 2, "", modelAddr);
+		for (int i = 0; i < 16; i++) fprintf(s_nodeLog, " %.5f", m->modelMat[i]);
+		fprintf(s_nodeLog, "\n");
+		static std::unordered_map<UINT32, bool> dumped;
+		if (!dumped[modelAddr])
+		{
+			dumped[modelAddr] = true;
+			char name[64];
+			sprintf(name, "partdump/%06X.obj", modelAddr);
+			if (FILE *o = fopen(name, "w"))
+			{
+				int vi = 1;
+				for (const Mesh &mesh : *m->meshes)
+				{
+					const std::vector<FVertex> &buf = mesh.vboOffset >= MAX_ROM_VERTS ? m_polyBufferRam : m_polyBufferRom;
+					const int base = mesh.vboOffset >= MAX_ROM_VERTS ? mesh.vboOffset - MAX_ROM_VERTS : mesh.vboOffset;
+					if (base < 0 || base + mesh.vertexCount > (int)buf.size()) continue;
+					fprintf(o, "g mesh_x%d_y%d_w%d_h%d\n", mesh.x, mesh.y, mesh.width, mesh.height);
+					for (int k = 0; k < mesh.vertexCount; k++)
+					{
+						const Vertex &v = buf[base + k].base;
+						fprintf(o, "v %.5f %.5f %.5f\nvt %.5f %.5f\n", v.pos[0], v.pos[1], v.pos[2], v.texcoords[0], v.texcoords[1]);
+					}
+					const int pv = m_numPolyVerts == 4 ? 4 : 3;	// quads in quad mode, else triangles
+					for (int k = 0; k + pv - 1 < mesh.vertexCount; k += pv, vi += pv)
+					{
+						if (pv == 4) fprintf(o, "f %d/%d %d/%d %d/%d %d/%d\n", vi, vi, vi + 1, vi + 1, vi + 2, vi + 2, vi + 3, vi + 3);
+						else fprintf(o, "f %d/%d %d/%d %d/%d\n", vi, vi, vi + 1, vi + 1, vi + 2, vi + 2);
+					}
+				}
+				fclose(o);
+			}
+		}
+	}
+#endif
 
 	return true;
 }
@@ -945,6 +1554,7 @@ void CNew3D::DescendCullingNode(UINT32 addr)
 		if (g_spkEyeCap) {   // 12/05: the main 3D world's first node matrix = the camera the world is drawn with (see RenderViewport)
 			memcpy(g_spkEyeMat, m_modelMat.currentMatrix, sizeof(float) * 16);
 			g_spkEyeMat[16] = 1.0f;
+			s_worldNode = (int) m_nodes.size() - 1;
 			g_spkEyeCap = false;
 		}
 	}
@@ -1457,11 +2067,14 @@ void CNew3D::RenderViewport(UINT32 addr)
 
 		// Descend down the node link. Need to start with a culling node because that defines our culling radius.
 		if (!vpDisabled) {
+			s_worldVp = spkEyeVp;
+			s_mapVp = vp->priority == 3; if (s_mapVp) s_mapDrawn = 0;
 			UINT32 child = vpnode[0x02];
 			DescendNodePtr(child);
 		}
 		if (spkEyeVp)
 			g_spkEyeCap = false;
+		s_worldVp = false;
 	}
 	
 	// render next viewport
@@ -1790,8 +2403,45 @@ void CNew3D::CacheModel(Model *m, const UINT32 *data)
 			vData += 4;
 		}
 
+		bool arenaGone = s_arenaCut != nullptr;	// 12/23: wholly inside the building the arena replaces
+		for (int i = 0; arenaGone && i < p.number; i++)
+			for (int c = 0; c < 3; c++)
+				if (p.v[i].pos[c] + s_arenaCut[c] < g_arena.cut[c] || p.v[i].pos[c] + s_arenaCut[c] > g_arena.cut[c + 3]) arenaGone = false;
+
+		if (s_arenaMap)	// the arena's outline (the ends of its walls) round the hall's centre, in the colour of the first polygon
+		{
+			if (!s_arenaMapDone)
+			{
+				s_arenaMapDone = true;
+				const std::vector<float> &W = g_arena.walls;
+				for (size_t k = 6; k + 6 <= W.size(); k += 6)
+				{
+					const float c[3][2] = { { W[0], W[1] }, { W[k], W[k + 1] }, { W[k + 2], W[k + 3] } };
+					R3DPoly t = p;
+					t.number = 3;
+					for (int i = 0; i < 3; i++)
+					{
+						t.v[i] = p.v[0];
+						t.v[i].pos[0] = c[i][0] - 51.775f; t.v[i].pos[1] = -(c[i][1] - 45.0f); t.v[i].pos[2] = p.v[0].pos[2]; t.v[i].pos[3] = 1.0f;
+					}
+					const float a = (t.v[1].pos[0] - t.v[0].pos[0]) * (t.v[2].pos[1] - t.v[0].pos[1]) - (t.v[1].pos[1] - t.v[0].pos[1]) * (t.v[2].pos[0] - t.v[0].pos[0]);
+					if (std::fabs(a) < 1e-4f) continue;
+					if ((a < 0) != (p.faceNormal[2] < 0)) std::swap(t.v[1], t.v[2]);
+					t.v[3] = t.v[2];
+					CopyVertexData(t, currentMesh->verts);
+					if (ph.DoubleSided())
+					{
+						V3::inverse(t.faceNormal);
+						for (int i = 0; i < 4; i++) V3::inverse(t.v[i].normal);
+						CopyVertexData(t, currentMesh->verts);
+					}
+				}
+			}
+			arenaGone = true;
+		}
+
 		// check if we need to double up vertices for two sided lighting
-		if (ph.DoubleSided() && !ph.Discard()) {
+		if (ph.DoubleSided() && !ph.Discard() && !arenaGone) {
 
 			R3DPoly tempP = p;
 
@@ -1806,7 +2456,7 @@ void CNew3D::CacheModel(Model *m, const UINT32 *data)
 		}
 
 		// Copy this polygon into the model buffer
-		if (!ph.Discard()) {
+		if (!ph.Discard() && !arenaGone) {
 			CopyVertexData(p, currentMesh->verts);
 		}
 		
@@ -1819,6 +2469,86 @@ void CNew3D::CacheModel(Model *m, const UINT32 *data)
 
 	} while (ph.NextPoly());
 
+	if (s_partOverCur)
+	{
+		SortingMesh base;
+		if (!sMap.empty()) base = sMap.begin()->second;	// lighting etc. from the original
+		base.verts.clear();
+		base.textured = base.textureAlpha = base.alphaTest = base.microTexture = base.polyAlpha = base.transEdge = false;
+		if (s_arenaMake)	// 12/23: the ground piece's gloss made the whole floor flash as the camera turned
+		{
+			fprintf(stderr, "ArenaTest: base light %d fixed %d spec %d %.2f shin %.0f layered %d high %d transl %d fog %.2f\n", base.lighting, base.fixedShading, base.specular, base.specularValue, base.shininess, base.layered, base.highPriority, base.translatorMap, base.fogIntensity);
+			base.specular = base.fixedShading = base.layered = base.highPriority = base.translatorMap = false;
+			base.lighting = true;
+		}
+		std::map<int, SortingMesh> byTex;	// one mesh per Spikers Battle texture (-1: untextured)
+		const std::vector<float> &t = *s_partOverCur;
+		for (size_t k = 0; k + 25 <= t.size(); k += 25)
+		{
+			// the index word: bits 0-15 texture, bit 16 double-sided, bit 17 texture alpha used (12/20)
+			const int word = (int)t[k];
+			const bool twoSided = word >= 0 && (word & 0x10000);
+			const bool useAlpha = word >= 0 && (word & 0x20000);
+			int tex = word < 0 ? -1 : (word & 0xFFFF);
+			if (tex < 0 || s_sbPage.empty() || (size_t)tex * 5 + 5 > s_sbTexInfo.size()) tex = -1;
+			else if (useAlpha) tex |= 0x10000;	// a separate mesh
+			auto mit = byTex.find(tex);
+			if (mit == byTex.end())
+			{
+				SortingMesh nm = base;
+				if (tex >= 0)
+				{
+					const int *ti = &s_sbTexInfo[(tex & 0xFFFF) * 5];
+					nm.textured = true;
+					nm.x = ti[0]; nm.y = ti[1] & 1023; nm.width = ti[2]; nm.height = ti[3]; nm.format = ti[4];
+					nm.page = ti[1] >= 1024 ? 5 : 4;
+					const auto cl = s_sbClothesAt.find(tex & 0xFFFF);
+					if (cl != s_sbClothesAt.end()) { nm.page = cl->second.second >= 1024 ? 10 : 6; nm.x = cl->second.first; nm.y = cl->second.second & 1023; }	// clothes: 8 colours
+					nm.inverted = false;
+					nm.wrapModeU = nm.wrapModeV = Mesh::TexWrapMode::repeat;
+					if (tex & 0x10000) { nm.textureAlpha = true; nm.alphaTest = true; }
+				}
+				mit = byTex.emplace(tex, nm).first;
+			}
+			SortingMesh &sm = mit->second;
+			R3DPoly p;
+			p.number = 3;
+			for (int j = 0; j < 3; j++)
+			{
+				const float *s = &t[k + 1 + j * 8];
+				p.v[j].pos[0] = s[0]; p.v[j].pos[1] = s[1]; p.v[j].pos[2] = s[2]; p.v[j].pos[3] = 1.0f;
+				p.v[j].normal[0] = s[3]; p.v[j].normal[1] = s[4]; p.v[j].normal[2] = s[5];
+				p.v[j].texcoords[0] = s[6]; p.v[j].texcoords[1] = s[7];
+				p.v[j].fixedShade = 1.0f;
+			}
+			float e1[3], e2[3], n[3];
+			for (int i = 0; i < 3; i++) { e1[i] = p.v[1].pos[i] - p.v[0].pos[i]; e2[i] = p.v[2].pos[i] - p.v[0].pos[i]; }
+			n[0] = e1[1] * e2[2] - e1[2] * e2[1]; n[1] = e1[2] * e2[0] - e1[0] * e2[2]; n[2] = e1[0] * e2[1] - e1[1] * e2[0];
+			const float avg = (p.v[0].normal[0] + p.v[1].normal[0] + p.v[2].normal[0]) * n[0] + (p.v[0].normal[1] + p.v[1].normal[1] + p.v[2].normal[1]) * n[1] + (p.v[0].normal[2] + p.v[1].normal[2] + p.v[2].normal[2]) * n[2];
+			if (avg < 0) { std::swap(p.v[1], p.v[2]); n[0] = -n[0]; n[1] = -n[1]; n[2] = -n[2]; }	// wind it to face along its vertex normals
+			const float len = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+			if (len <= 0) continue;
+			for (int i = 0; i < 3; i++) p.faceNormal[i] = n[i] / len;
+			const UINT8 grey = sm.textured ? 255 : 200;
+			p.faceColour[0] = p.faceColour[1] = p.faceColour[2] = grey; p.faceColour[3] = 255;
+			p.textureNP = 1.0f;
+			p.v[3] = p.v[2];
+			CopyVertexData(p, sm.verts);
+			if (twoSided)	// as New3D does for a double-sided Model 3 polygon: the same polygon with flipped normals
+			{
+				R3DPoly q = p;
+				V3::inverse(q.faceNormal);
+				for (int i = 0; i < 4; i++) V3::inverse(q.v[i].normal);
+				CopyVertexData(q, sm.verts);
+			}
+		}
+		sMap.clear();
+		for (auto &bt : byTex)
+			if (!bt.second.verts.empty()) sMap.emplace((UINT64)(bt.first + 1), bt.second);
+	}
+	if (s_mapIcon >= 0)
+		for (auto &it : sMap)
+			if (it.second.textured) { it.second.page = 5; it.second.x = s_mapIcon * 32; it.second.y = 960; it.second.width = it.second.height = 32; it.second.format = 0; it.second.inverted = false; }
 	//sorted the data, now copy to main data structures
 
 	// we know how many meshes we have to reserve appropriate space
@@ -1847,6 +2577,902 @@ void CNew3D::CacheModel(Model *m, const UINT32 *data)
 		//copy the temp mesh into the model structure
 		//this will lose the associated vertex data, which is now copied to the main buffer anyway
 		m->meshes->push_back(it.second);
+	}
+}
+
+// 12/21: Spikers Battle's swinging accessories (SB code 0x0C04CA30; type 1 = Hikaru's two braids). Each chain of nodes
+// hangs from an anchor on kao (kao's SB frame, then translate and Rz Ry Rx Ry). Every frame, per node after the first:
+// velocity *= damping, position += velocity; pulled towards its rest point (anchor * rest) by pull, the pull falling by
+// pull decay per node; pushed out of a cylinder along the local x of mune (the last two nodes: the chain's own thigh,
+// moved by y) to its radius; set back to its length from the node before, that move also added to the velocity. Segment i
+// is drawn from node i, its y pointing back up the chain and its x level across the up axis (here kao's z).
+// partover[/base]/sbbraid.bin, sbpart.bin, XXXXXX.brd: spkrbtl_work/export8.py. SB's small y drift (0.0027 a frame) is
+// used for Shenlong's queue only.
+struct SBBraidDef { int body = -1, nchain = 0, nnode = 0, nseg = 0, flags = 0, anchorName = 2; float damp = 0, pull = 0, decay = 0, momoDy = 0; std::vector<float> anchor, node; int coll = 0; std::vector<float> cdata; };	// coll: SBCollide
+struct SBBraidSet { bool loaded = false; std::vector<SBBraidDef> defs; std::unordered_map<UINT32, std::array<float, 3>> partC; };
+static SBBraidSet s_sbBraid[4];
+static const SBBraidSet &SBBraidData(int variant)
+{
+	SBBraidSet &b = s_sbBraid[SBV(variant)];
+	if (b.loaded) return b;
+	b.loaded = true;
+	if (FILE *f = SBFile(SBPath(variant, "sbbraid.bin").c_str()))
+	{
+		UINT32 h[2] = {};
+		bool ok = fread(h, 4, 2, f) == 2 && h[0] == 0x32424253 && h[1] < 16;
+		for (UINT32 i = 0; ok && i < h[1]; i++)
+		{
+			UINT32 u[6]; float p[4];
+			if (fread(u, 4, 6, f) != 6 || fread(p, 4, 4, f) != 4 || u[1] < 1 || u[1] > 16 || u[2] < 2 || u[2] > 8 || u[3] >= u[2] || u[5] >= 19) { ok = false; break; }
+			SBBraidDef d;
+			d.body = (int)u[0]; d.nchain = (int)u[1]; d.nnode = (int)u[2]; d.nseg = (int)u[3]; d.flags = (int)u[4]; d.anchorName = (int)u[5];
+			d.damp = p[0]; d.pull = p[1]; d.decay = p[2]; d.momoDy = p[3];
+			d.anchor.resize(d.nchain * 11); d.node.resize(d.nchain * d.nnode * 5);
+			for (int c = 0; ok && c < d.nchain; c++)
+				if (fread(&d.anchor[c * 11], 4, 11, f) != 11 || fread(&d.node[c * d.nnode * 5], 4, d.nnode * 5, f) != (size_t)(d.nnode * 5)) ok = false;
+			if (ok) b.defs.push_back(std::move(d));
+		}
+		if (ok && fread(h, 4, 1, f) == 1 && h[0] == 0x31434253)	// 12/22 'SBC1': per set its Spikers Battle collider (SBCollide) and table
+			for (SBBraidDef &d : b.defs)
+			{
+				UINT32 c[2];
+				if (fread(c, 4, 2, f) != 2 || c[1] > 256) break;
+				std::vector<float> t(c[1]);
+				if (fread(t.data(), 4, c[1], f) != c[1]) break;
+				d.coll = (int) c[0]; d.cdata = std::move(t);
+			}
+		fclose(f);
+		if (!ok) b.defs.clear();
+	}
+	if (FILE *f = SBFile(SBPath(variant, "sbpart.bin").c_str()))
+	{
+		UINT32 n = 0;
+		if (fread(&n, 4, 1, f) == 1 && n < 10000)
+			for (UINT32 i = 0; i < n; i++)
+			{
+				UINT32 e[2]; std::array<float, 3> c;
+				if (fread(e, 4, 2, f) != 2 || fread(c.data(), 4, 3, f) != 3) break;
+				b.partC[e[0]] = c;
+			}
+		fclose(f);
+	}
+	fprintf(stderr, "sbbraid %s: %u chains sets, %u parts\n", SBDirOf(variant), (unsigned)b.defs.size(), (unsigned)b.partC.size()); fflush(stderr);
+	return b;
+}
+struct SBBrdV { int seg; float v[6]; };
+static std::unordered_map<UINT32, std::shared_ptr<std::vector<SBBrdV>>> s_sbBrd;
+static const std::vector<SBBrdV> *FindBrd(UINT32 addr, int variant)
+{
+	const UINT32 key = SBKey(addr, variant);
+	auto it = s_sbBrd.find(key);
+	if (it == s_sbBrd.end())
+	{
+		std::shared_ptr<std::vector<SBBrdV>> v;
+		char name[64];
+		sprintf(name, "%s%06X.brd", SBDirOf(variant), addr);
+		if (FILE *f = SBFile(name))
+		{
+			UINT32 h[2] = {};
+			if (fread(h, 4, 2, f) == 2 && h[0] == 0x31445242 && h[1] < 300000)
+			{
+				v = std::make_shared<std::vector<SBBrdV>>(h[1]);
+				for (auto &x : *v)
+					if (fread(&x.seg, 4, 1, f) != 1 || fread(x.v, 4, 6, f) != 6) { v.reset(); break; }
+			}
+			fclose(f);
+		}
+		it = s_sbBrd.emplace(key, v).first;
+	}
+	return it->second.get();
+}
+struct SBBraidState { int body = -1, variant = -1; UINT64 frame = 0; float eye[16] = {}; bool hasEye = false; float root[16][3] = {}, pos[16][8][3] = {}, vel[16][8][3] = {}, tilt[16][8] = {}; };	// 12/22: 16 chains (Gorn's leg fringe)
+static SBBraidState s_sbBraidState[8][4];
+static UINT64 s_sbFrame = 0;
+static void Mul4(const float *a, const float *b, float *o)	// column-major: o = a * b
+{
+	float t[16];
+	for (int c = 0; c < 4; c++)
+		for (int r = 0; r < 4; r++)
+			t[c * 4 + r] = a[r] * b[c * 4] + a[4 + r] * b[c * 4 + 1] + a[8 + r] * b[c * 4 + 2] + a[12 + r] * b[c * 4 + 3];
+	memcpy(o, t, sizeof(t));
+}
+static void Pt4(const float *m, const float *p, float *o)
+{
+	float t[3];
+	for (int r = 0; r < 3; r++) t[r] = m[r] * p[0] + m[4 + r] * p[1] + m[8 + r] * p[2] + m[12 + r];
+	o[0] = t[0]; o[1] = t[1]; o[2] = t[2];
+}
+static void Move4(float *m, float x, float y, float z)	// m = m * translate
+{
+	const float t[16] = { 1,0,0,0, 0,1,0,0, 0,0,1,0, x,y,z,1 };
+	Mul4(m, t, m);
+}
+static void Turn4(float *m, int axis, float s, float c)	// m = m * rotate (SB 0x0C0866C0 x, 0x0C086870 y, 0x0C086930 z)
+{
+	float r[16] = { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
+	if (axis == 0) { r[5] = c; r[6] = s; r[9] = -s; r[10] = c; }
+	else if (axis == 1) { r[0] = c; r[2] = -s; r[8] = s; r[10] = c; }
+	else { r[0] = c; r[1] = s; r[4] = -s; r[5] = c; }
+	Mul4(m, r, m);
+}
+
+// 12/22 (owner: the swinging parts must not sink into the body): Spikers Battle's own colliders (SB 0x0C04D970, by the swing
+// slot's byte 2; the sizes are those its setup 0x0C04BBA0 writes into the nodes). p = node k of chain c, view space; A = the
+// chain's anchor frame, thighs with their y moved by 0.02, all sizes in metres of the character.
+//  3 Gorn's fringe: not nearer the anchor's x axis than its rest point;  4 Gorn's hair: a cylinder on the head's z axis, then one
+//  on the chest's;  5 Alberto's collar: a cylinder per chain (table 0x0C0C6DCC);  6 his sleeve puffs: kept within 0.02 of rest (0.1
+//  along the arm);  8 Shenlong's cloth: the front in front of its rest, the back behind, both out of the thighs;  9 Rudolf's
+//  skirt: no farther from the chain beside it than the cloth is wide (table 0x0C0C942C), out of the hips (two cylinders 0.1
+//  apart) and the thighs;  10 Raphael's coat: behind the hips' back plane, the row turned when one edge would go in.
+// SB slides 8's vertices and 9's nodes along the cloth when a thigh cuts a row; here they are pushed straight out.
+struct SBCollFrames { const float *A, *iA, *MM, *iM, *MH, *iH, *MT[2], *iT[2]; };	// null = the part is not drawn
+static bool SBPushOut(const float *M, const float *iM, float *p, int a, int b, float ca, float cb, float r, float x0, float x1)
+{
+	if (!M) return false;
+	float l[3]; Pt4(iM, p, l);
+	if (l[0] <= x0 || l[0] >= x1) return false;
+	const float da = l[a] - ca, db = l[b] - cb, d2 = da * da + db * db;
+	if (d2 >= r * r || d2 < 1e-12f) return false;
+	const float f = r / std::sqrt(d2);
+	l[a] = ca + da * f; l[b] = cb + db * f;
+	Pt4(M, l, p);
+	return true;
+}
+static float SBCollide(const SBBraidDef &bd, const SBCollFrames &F, const SBBraidState &st, int c, int k, float *p, float sc)
+{
+	const float INF = 1e9f;
+	const int i = (bd.flags & 4) ? k : k - 1;	// SB counts the moving nodes
+	const float *rest = &bd.node[(c * bd.nnode + k) * 5];
+	float l[3];
+	switch (bd.coll)
+	{
+	case 3: SBPushOut(F.A, F.iA, p, 1, 2, 0, 0, std::sqrt(rest[1] * rest[1] + rest[2] * rest[2]), -INF, INF); break;
+	case 4:
+		SBPushOut(F.A, F.iA, p, 0, 1, 0, 0, 0.135f, -INF, INF);
+		SBPushOut(F.MM, F.iM, p, 0, 1, 0.478f, 0.0625f, 0.132f, -INF, INF);
+		break;
+	case 5:
+		if ((size_t) c * 4 + 4 <= bd.cdata.size()) SBPushOut(F.A, F.iA, p, 1, 2, bd.cdata[c * 4 + 1], bd.cdata[c * 4 + 2], bd.cdata[c * 4 + 3], -INF, INF);
+		break;
+	case 6:
+	{
+		Pt4(F.iA, p, l);
+		const float r = 0.02f, dy = l[1] - rest[1], dz = l[2] - rest[2], d = std::sqrt(dy * dy + dz * dz);
+		l[0] = std::max(rest[0] - 5 * r, std::min(rest[0] + 5 * r, l[0]));
+		if (d > r) { l[1] = rest[1] + dy * r / d; l[2] = rest[2] + dz * r / d; }
+		Pt4(F.A, l, p);
+		break;
+	}
+	case 8:
+		if (i < 2)
+		{
+			Pt4(F.iA, p, l);
+			if (c < bd.nchain / 2 ? l[1] < rest[1] + 0.01f : l[1] > rest[1] - 0.01f) { l[1] = rest[1] + (c < bd.nchain / 2 ? 0.01f : -0.01f); Pt4(F.A, l, p); }
+		}
+		if (i > 0) for (int t = 0; t < 2; t++) SBPushOut(F.MT[t], F.iT[t], p, 1, 2, 0, 0, i == 2 || i == 3 ? 0.2125f : 0.2f, -0.05f, 0.5f);
+		break;
+	case 9:
+	{
+		const int n = bd.nnode - 1, e = (c * n + i) * 2;
+		if (i > 0 && c > 0 && (size_t) e + 2 <= bd.cdata.size())
+		{
+			const int o = (int) bd.cdata[e + 1];
+			if (o >= 0 && o < c * n)
+			{
+				const float *q = st.pos[o / n][o % n + 1], d[3] = { p[0] - q[0], p[1] - q[1], p[2] - q[2] };
+				const float dl = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]), mx = bd.cdata[e] * sc;
+				if (dl > mx && dl > 1e-9f) for (int j = 0; j < 3; j++) p[j] = q[j] + d[j] * mx / dl;
+			}
+		}
+		const float r = i ? 0.165f + 0.01f * i : 0.155f, x1 = i ? 0.25f : INF;
+		SBPushOut(F.A, F.iA, p, 1, 2, 0, -0.05f, r, -INF, x1);
+		SBPushOut(F.A, F.iA, p, 1, 2, 0, 0.05f, r, -INF, x1);
+		if (i > 0) for (int t = 0; t < 2; t++) SBPushOut(F.MT[t], F.iT[t], p, 1, 2, 0, 0, 0.16f, 0.05f, 0.5f);
+		break;
+	}
+	case 10:
+	{
+		if (!F.MH) break;
+		const float r = i == 0 ? 0.13f : i == 1 ? 0.19f : 0.24f;
+		Pt4(F.iH, p, l);
+		if (l[1] > -r) { l[1] = -r; Pt4(F.MH, l, p); }
+		float m[3], e[2][3], h[2][3];
+		Pt4(F.iA, p, m);
+		for (int s = 0; s < 2; s++) { float q[3] = { m[0], m[1], m[2] + (s ? 0.15f : -0.15f) }; Pt4(F.A, q, e[s]); Pt4(F.iH, e[s], h[s]); }
+		const int s = h[1][1] > h[0][1] ? 1 : 0;	// the edge that is deeper in
+		if (h[s][1] <= -r) return 0;
+		h[s][1] = -r;
+		Pt4(F.MH, h[s], e[s]); Pt4(F.iA, e[s], l);
+		const float g = s ? 1.0f : -1.0f;
+		return std::atan2((l[1] - m[1]) * g, (l[2] - m[2]) * g);
+	}
+	default: break;
+	}
+	return 0;
+}
+
+// 12/22 (owner: part 3): Clay's hose (SB 0x0C04F720, spkrbtl_work/sbset3_braid.py). 18 points: 0 on the hips, the end on the chest,
+// 8 by the right thigh - a fifth of the way a frame to its place (0.15 out from where it lies at rest), not farther than 0.2 from
+// 0.25 out; the others on Hermite curves over 0-8-18 in the chest's frame. cdata: hip point, chest point, x y z x (slope out of 0,
+// into 8, out of 8, into 18), the rest place of 8 in the thigh's frame.
+static void SBPipe(const SBBraidDef &bd, SBBraidState &st, bool reset, float sc, const float *MM, const float *iM, const float *MH, const float *MR, const float *iR)
+{
+	const float *cd = bd.cdata.data();
+	float p0[3], p8[3], w[3];
+	if (MH) { Pt4(MH, cd, w); Pt4(iM, w, p0); } else for (int j = 0; j < 3; j++) p0[j] = bd.node[j];
+	float *m = st.pos[1][0];	// point 8, view space (kept from frame to frame)
+	if (MR)
+	{
+		const float to[3] = { cd[18], cd[19], cd[20] + 0.15f }, ce[3] = { cd[18], cd[19], cd[20] + 0.25f };
+		Pt4(MR, to, w);
+		for (int j = 0; j < 3; j++) m[j] = reset ? w[j] : m[j] * 0.8f + w[j] * 0.2f;
+		Pt4(MR, ce, w);
+		float d[3] = { m[0] - w[0], m[1] - w[1], m[2] - w[2] };
+		const float dl = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]), r = 0.2f * sc;
+		if (dl > r) for (int j = 0; j < 3; j++) m[j] = w[j] + d[j] * r / dl;
+	}
+	else Pt4(MM, &bd.node[8 * 5], m);
+	Pt4(iM, m, p8);
+	for (int i = 0; i < 18; i++)
+	{
+		if (i == 8) continue;
+		const bool a = i < 8; const float dt = a ? 8.0f : 10.0f, u = (a ? i : i - 8) / dt, u2 = u * u, u3 = u2 * u;
+		float q[3];
+		for (int j = 0; j < 3; j++)
+		{
+			const float v0 = a ? p0[j] : p8[j], v1 = a ? p8[j] : cd[3 + j], *s = &cd[6 + j * 4], s0 = a ? s[0] : s[2], s1 = a ? s[1] : s[3];
+			q[j] = (1 - 3 * u2 + 2 * u3) * v0 + (3 * u2 - 2 * u3) * v1 + dt * ((u - 2 * u2 + u3) * s0 + (u3 - u2) * s1);
+		}
+		Pt4(MM, q, st.pos[i / 8][i % 8]);
+	}
+}
+
+// 12/21 (owner: the shoulders are too wide): Spikers Battle's own skeleton. The parts were placed to overlap the
+// Spikeout parts, which hang on other points (Spikeout's chest turns at mid-torso): the head and arms sat 13 cm low on
+// the chest (SB RAM: kao 0.40 above mune, the arms at 0.35; here 0.26 and 0.22). Each part's frame is built again from
+// kosi down Spikers Battle's chain (its position from its parent's frame and the character's skeleton table
+// partover[/base]/sbskel_B.bin, K0..K21), keeping its own turn. Owner: the fists looked small - te sat 5 cm into the
+// forearm (0.26 along it; SB 0.31, 0.02, -0.07), and toe 7 cm into the foot.
+// SB RAM checks: mune at kosi; kao = mune (K0 + K1: the neck's own joint, 12/22: 0 for Spikeout's four, Gorn 0.054); waki = mune (K0 + K3 / K8); kata = waki K4 / K9; ude = kata K5 / K10;
+// momo = kosi (K13 + K14 / K18); hiza = momo K15 / K19; asi = hiza K16 / K20; te = ude (K6 + K7 / K11 + K12);
+// toe = asi K17 / K21.
+static const float *SBSkelK(int variant, int body)
+{
+	static std::unordered_map<int, std::shared_ptr<std::array<float, 66>>> s_k;
+	const int key = body * 4 + SBV(variant);
+	auto it = s_k.find(key);
+	if (it == s_k.end())
+	{
+		std::shared_ptr<std::array<float, 66>> k;
+		char name[64];
+		sprintf(name, "%ssbskel_%d.bin", SBDirOf(variant), body);
+		if (FILE *f = SBFile(name))
+		{
+			UINT32 h = 0;
+			k = std::make_shared<std::array<float, 66>>();
+			if (fread(&h, 4, 1, f) != 1 || h != 0x314B5342 || fread(k->data(), 4, 66, f) != 66) k.reset();
+			fclose(f);
+		}
+		it = s_k.emplace(key, k).first;
+	}
+	return it->second ? it->second->data() : nullptr;
+}
+
+// 12/21 (owner, 8 linked: a gap at the four new characters' shoulders): the levels of detail that play with many players
+// have no bone for SB's shoulder caps (waki), which were fixed to the trunk (mune) at a mean turn, without their welds.
+// partover[/base]/XXXXXX.lwk (export8.py) marks them in the trunk's triangles: 'LWK1', u32 n vertices, 2 x (u32 name, 9 f32
+// mean turn by rows), n x i32 (-1 or cap 0/1 << 24 | vertex in the cap's own .bin)
+struct SBCaps { UINT32 name[2]; float R[2][9]; std::vector<int> v; };
+static const SBCaps *FindCaps(UINT32 addr, int variant)
+{
+	static std::unordered_map<UINT32, std::shared_ptr<SBCaps>> s_caps;
+	const UINT32 key = SBKey(addr, variant);
+	auto it = s_caps.find(key);
+	if (it == s_caps.end())
+	{
+		std::shared_ptr<SBCaps> c;
+		char name[64];
+		sprintf(name, "%s%06X.lwk", SBDirOf(variant), addr);
+		if (FILE *f = SBFile(name))
+		{
+			UINT32 h[2] = {};
+			c = std::make_shared<SBCaps>();
+			bool ok = fread(h, 4, 2, f) == 2 && h[0] == 0x314B574C && h[1] < 300000;
+			for (int i = 0; i < 2 && ok; i++) ok = fread(&c->name[i], 4, 1, f) == 1 && c->name[i] < 32 && fread(c->R[i], 4, 9, f) == 9;
+			if (ok) { c->v.resize(h[1]); ok = fread(c->v.data(), 4, h[1], f) == h[1]; }
+			if (!ok) c.reset();
+			fclose(f);
+		}
+		it = s_caps.emplace(key, c).first;
+	}
+	return it->second.get();
+}
+// 12/21: after the scene is built, each Spikers Battle player's welded parts (see SBWeldData) are made again for this
+// frame from a copy of their partover triangles with the welded vertices moved, as dynamic models (polygon-RAM buffer)
+void CNew3D::SBWeldPass()
+{
+	s_sbFrame++;
+	if (s_sbDrawn.empty()) return;
+	static std::unordered_map<UINT64, std::unordered_map<UINT32, int>> s_vofIndex;	// (addr, variant) -> SB offset -> first vertex
+	for (int slot = 0; slot < 8; slot++)
+	{
+		int byName[32];
+		for (int &x : byName) x = -1;
+		int variant = -1, body = -1;
+		for (size_t i = 0; i < s_sbDrawn.size(); i++)
+		{
+			const SBDrawn &e = s_sbDrawn[i];
+			if (e.slot != slot) continue;
+			if (variant < 0) variant = e.variant;
+			if (e.variant != variant) continue;
+			const SBWeldSet &W = SBWeldData(variant);
+			auto it = W.part.find(e.addr);
+			if (it == W.part.end()) continue;
+			const int nm = (int)(it->second & 255);
+			body = (int)(it->second >> 8);
+			if (nm < 32 && byName[nm] < 0) byName[nm] = (int)i;
+		}
+		if (variant < 0 || body < 0) continue;
+		const SBWeldSet &W = SBWeldData(variant);
+		// the caps drawn as triangles of the trunk: their part and place, as if drawn by themselves
+		const SBCaps *caps = byName[1] >= 0 ? FindCaps(s_sbDrawn[byName[1]].addr, variant) : nullptr;
+		UINT32 capAddr[2] = {};
+		float capMat[2][16];
+		bool capOk[2] = {};
+		if (const float *K = SBSkelK(variant, body))
+		{
+			const SBBraidSet &PS = SBBraidData(variant);	// its sbpart.bin: each part's c (its SB origin in the part)
+			auto frameOf = [&](int nm, float *F) -> bool
+			{
+				if (nm >= 32 || byName[nm] < 0) return false;
+				const SBDrawn &e = s_sbDrawn[byName[nm]];
+				auto c = PS.partC.find(e.addr);
+				if (c == PS.partC.end()) return false;
+				memcpy(F, m_nodes[e.node].models[e.model].modelMat, 16 * sizeof(float));
+				Move4(F, c->second[0], c->second[1], c->second[2]);
+				return true;
+			};
+			float oldF[32][16], newF[32][16];
+			bool has[32] = {}, done[32] = {};
+			for (int nm = 0; nm < 19; nm++) has[nm] = frameOf(nm, oldF[nm]);
+			static FILE *hl = DevEnv("PONMI_HANDLOG") ? fopen("handlog.txt", "w") : nullptr;	// TEMP 12/21: the hands' scale
+			if (hl && (s_sbFrame % 20) == 0)
+			{
+				auto len3 = [](const float *m, int c) { return std::sqrt(m[c * 4] * m[c * 4] + m[c * 4 + 1] * m[c * 4 + 1] + m[c * 4 + 2] * m[c * 4 + 2]); };
+				fprintf(hl, "%llu s%d b%d", (unsigned long long)s_sbFrame, slot, body);
+				for (int nm : { 1, 11, 12, 13, 14 })
+					if (has[nm]) fprintf(hl, " %d:%06X %.3f %.3f %.3f", nm, s_sbDrawn[byName[nm]].addr, len3(oldF[nm], 0), len3(oldF[nm], 1), len3(oldF[nm], 2));
+					else fprintf(hl, " %d:-", nm);
+				int nte = 0;
+				for (size_t i = 0; i < s_sbDrawn.size(); i++)
+				{
+					const SBDrawn &e = s_sbDrawn[i];
+					auto it = W.part.find(e.addr);
+					if (e.slot == slot && it != W.part.end() && ((it->second & 255) == 13 || (it->second & 255) == 14))
+					{
+						nte++;
+						const float *M = m_nodes[e.node].models[e.model].modelMat;
+						fprintf(hl, " [%06X %.3f %.3f %.3f]", e.addr, len3(M, 0), len3(M, 1), len3(M, 2));
+					}
+				}
+				fprintf(hl, " te_copies %d\n", nte);
+				fflush(hl);
+			}
+			// child, parent, then up to two skeleton entries (-1 none); -2: keep the place against the parent
+			static const int chain[][4] = {
+				{ 1, 0, -1, -1 }, { 2, 1, 0, 1 }, { 18, 1, 0, 3 }, { 17, 1, 0, 8 }, { 10, 18, 4, -1 }, { 9, 17, 9, -1 },
+				{ 12, 10, 5, -1 }, { 11, 9, 10, -1 }, { 14, 12, 6, 7 }, { 13, 11, 11, 12 },
+				{ 3, 0, 13, 14 }, { 4, 0, 13, 18 }, { 5, 3, 15, -1 }, { 6, 4, 19, -1 }, { 7, 5, 16, -1 }, { 8, 6, 20, -1 },
+				{ 15, 7, 17, -1 }, { 16, 8, 21, -1 } };
+			if (has[0]) { memcpy(newF[0], oldF[0], sizeof(newF[0])); done[0] = true; }
+			for (const auto &ch : chain)
+			{
+				const int c = ch[0], p = ch[1];
+				// the cap goes from the trunk's joint to the arm's: the mean turn, and the smallest turn that brings its end there
+				if (caps && (c == 9 || c == 10) && has[c] && has[1] && done[1] && !done[p])
+				{
+					const int w = caps->name[0] == (UINT32) p ? 0 : 1;
+					const float *k0 = K, *k1 = K + (p == 18 ? 3 : 8) * 3, *k2 = K + ch[2] * 3, *R = caps->R[w];
+					for (const auto &pr : W.part) if (pr.second == ((UINT32) p | ((UINT32) body << 8))) { capAddr[w] = pr.first; break; }
+					auto pc = PS.partC.find(capAddr[w]);
+					float iM[16], d[3], a[3];
+					if (caps->name[w] == (UINT32) p && pc != PS.partC.end() && Invert4(oldF[1], iM))
+					{
+						Pt4(iM, &oldF[c][12], d);
+						for (int j = 0; j < 3; j++) { d[j] -= k0[j] + k1[j]; a[j] = R[j * 3] * k2[0] + R[j * 3 + 1] * k2[1] + R[j * 3 + 2] * k2[2]; }
+						const float ld = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]), la = std::sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
+						const float co = ld > 0 && la > 0 ? (d[0] * a[0] + d[1] * a[1] + d[2] * a[2]) / (ld * la) : -1.0f;
+						if (co > -0.9f)
+						{
+							for (int j = 0; j < 3; j++) { d[j] /= ld; a[j] /= la; }
+							const float v[3] = { a[1] * d[2] - a[2] * d[1], a[2] * d[0] - a[0] * d[2], a[0] * d[1] - a[1] * d[0] }, q = 1.0f / (1.0f + co);
+							const float T[9] = { co + q * v[0] * v[0], q * v[0] * v[1] - v[2], q * v[0] * v[2] + v[1],
+								q * v[0] * v[1] + v[2], co + q * v[1] * v[1], q * v[1] * v[2] - v[0],
+								q * v[0] * v[2] - v[1], q * v[1] * v[2] + v[0], co + q * v[2] * v[2] };
+							float L[16] = {};
+							for (int r = 0; r < 3; r++)
+							{
+								for (int j = 0; j < 3; j++) L[j * 4 + r] = T[r * 3] * R[j] + T[r * 3 + 1] * R[3 + j] + T[r * 3 + 2] * R[6 + j];
+								L[12 + r] = k0[r] + k1[r];
+							}
+							L[15] = 1.0f;
+							Mul4(newF[1], L, newF[p]);
+							done[p] = true;
+							memcpy(capMat[w], newF[p], sizeof(capMat[w]));
+							Move4(capMat[w], -pc->second[0], -pc->second[1], -pc->second[2]);
+							capOk[w] = true;
+						}
+					}
+				}
+				if (!has[c] || !done[p]) continue;
+				if (ch[2] == -2)
+				{
+					float ip[16];
+					if (!Invert4(oldF[p], ip)) continue;
+					Mul4(ip, oldF[c], newF[c]);
+					Mul4(newF[p], newF[c], newF[c]);
+				}
+				else
+				{
+					float o[3] = { 0, 0, 0 };
+					for (int k = 2; k < 4; k++)
+						if (ch[k] >= 0) for (int j = 0; j < 3; j++) o[j] += K[ch[k] * 3 + j];
+					memcpy(newF[c], oldF[c], sizeof(newF[c]));
+					Pt4(newF[p], o, &newF[c][12]);
+				}
+				done[c] = true;
+			}
+			static FILE *pl = DevEnv("PONMI_PLACELOG") ? fopen("placelog.txt", "w") : nullptr;	// TEMP 12/22: each part's joint: the game's place and ours
+			if (pl && (s_sbFrame % 30) == 0)
+			{
+				fprintf(pl, "%llu s%d b%d v%d", (unsigned long long) s_sbFrame, slot, body, variant);
+				for (int nm = 0; nm < 19; nm++) if (has[nm] && done[nm]) fprintf(pl, " | %d %.4f %.4f %.4f %.4f %.4f %.4f", nm, oldF[nm][12], oldF[nm][13], oldF[nm][14], newF[nm][12], newF[nm][13], newF[nm][14]);
+				fprintf(pl, "\n"); fflush(pl);
+			}
+			// 12/24 (owner: the hands of Spikeout's four look thin, small when they walk and run): Spikers Battle's fist is thinner
+			// from the back to the palm (its z) than Spikeout's own. As thick as that one here: x kFist for the fist, down to
+			// x1 at 40% of the way to the open hand (measured: thick.py; the hand models of a grip lie in a row, fist first)
+			if (variant == 0 && body < 4)
+			{
+				static const float kFist[4] = { 1.41f, 1.25f, 1.29f, 1.23f };
+				static const UINT32 kGrip[4][2][2] = { { { 0x2B19C6, 0x2B7D23 }, { 0x2B804F, 0x2BE3AC } }, { { 0x2BE6D8, 0x2C4B5A }, { 0x2C4E98, 0x2CB31A } },
+					{ { 0x2DDC8E, 0x2E41E9 }, { 0x2E4529, 0x2EAA84 } }, { { 0x2CB658, 0x2D1B29 }, { 0x2D1E61, 0x2D8324 } } };
+				for (int nm : { 13, 14 })
+					if (done[nm])
+					{
+						const UINT32 a = s_sbDrawn[byName[nm]].addr;
+						float open = 0;
+						for (const auto &g : kGrip[body]) if (a >= g[0] && a <= g[1]) open = (float) (a - g[0]) / (float) (g[1] - g[0]);
+						const float t = 1.0f + (kFist[body] - 1.0f) * std::max(0.0f, 1.0f - open / 0.4f);
+						for (int j = 8; j < 11; j++) newF[nm][j] *= t;
+					}
+			}
+			for (size_t i = 0; i < s_sbDrawn.size(); i++)	// every drawn copy of a part (its own c)
+			{
+				const SBDrawn &e = s_sbDrawn[i];
+				if (e.slot != slot || e.variant != variant) continue;
+				auto it = W.part.find(e.addr);
+				auto c = PS.partC.find(e.addr);
+				if (it == W.part.end() || c == PS.partC.end()) continue;
+				const int nm = (int)(it->second & 255);
+				if (nm >= 32 || !done[nm] || nm == 0) continue;
+				float *mm = m_nodes[e.node].models[e.model].modelMat;
+				memcpy(mm, newF[nm], 16 * sizeof(float));
+				Move4(mm, -c->second[0], -c->second[1], -c->second[2]);
+			}
+		}
+		std::unordered_map<UINT32, std::array<float, 6>> ov[32];	// per part name: SB offset -> welded position, normal
+		UINT32 nmAddr[32] = {};
+		const float *nmMat[32] = {};
+		for (int nm = 0; nm < 32; nm++)
+			if (byName[nm] >= 0) { const SBDrawn &e = s_sbDrawn[byName[nm]]; nmAddr[nm] = e.addr; nmMat[nm] = m_nodes[e.node].models[e.model].modelMat; }
+		for (int w = 0; w < 2; w++)
+			if (capOk[w]) { nmAddr[caps->name[w]] = capAddr[w]; nmMat[caps->name[w]] = capMat[w]; }
+		for (const SBWeldRec &r : W.recs)
+		{
+			if (r.body != body || r.a >= 32 || r.b >= 32 || !nmMat[r.a] || !nmMat[r.b]) continue;
+			const UINT32 aAddr = nmAddr[r.a];
+			const std::vector<float> *ta = FindPartOver(aAddr, variant);
+			const std::vector<int> *va = FindVof(aAddr, variant);
+			if (!ta || !va || va->size() * 25 != ta->size() * 3) continue;
+			auto &idx = s_vofIndex[(UINT64)aAddr | ((UINT64)variant << 32)];
+			if (idx.empty())
+				for (size_t k = 0; k < va->size(); k++)
+					if ((*va)[k] >= 0 && !idx.count((UINT32)(*va)[k])) idx[(UINT32)(*va)[k]] = (int)k;
+			const float *MA = nmMat[r.a], *MB = nmMat[r.b];
+			float iB[16], rel[16];
+			if (!Invert4(MB, iB)) continue;
+			for (int c = 0; c < 4; c++)
+				for (int rr = 0; rr < 4; rr++)
+					rel[c * 4 + rr] = iB[rr] * MA[c * 4] + iB[4 + rr] * MA[c * 4 + 1] + iB[8 + rr] * MA[c * 4 + 2] + iB[12 + rr] * MA[c * 4 + 3];
+			for (size_t i = 0; i < r.src.size(); i++)
+			{
+				std::array<float, 6> s;
+				auto o = ov[r.a].find(r.src[i]);
+				if (o != ov[r.a].end()) s = o->second;
+				else
+				{
+					auto f = idx.find(r.src[i]);
+					if (f == idx.end()) continue;
+					const float *v = &(*ta)[(f->second / 3) * 25 + 1 + (f->second % 3) * 8];
+					for (int j = 0; j < 6; j++) s[j] = v[j];
+				}
+				std::array<float, 6> d;
+				for (int j = 0; j < 3; j++)
+				{
+					d[j] = rel[j] * s[0] + rel[4 + j] * s[1] + rel[8 + j] * s[2] + rel[12 + j];
+					d[3 + j] = rel[j] * s[3] + rel[4 + j] * s[4] + rel[8 + j] * s[5];
+				}
+				const float len = std::sqrt(d[3] * d[3] + d[4] * d[4] + d[5] * d[5]);
+				if (len > 0) for (int j = 3; j < 6; j++) d[j] /= len;
+				ov[r.b][r.dst[i]] = d;
+			}
+		}
+		std::vector<std::pair<int, std::array<float, 6>>> bov[32];	// per part: swinging vertices (triangle vertex, position + normal)
+		const SBBraidSet &BS = SBBraidData(variant);
+		int di = -1;
+		for (const SBBraidDef &bdr : BS.defs)
+		{
+			if (bdr.body != body) continue;
+			if (++di >= 4) break;	// 12/22: Alberto has three (collar, both sleeves)
+			const SBBraidDef *bd = &bdr;
+			const bool skin = bd->flags & 1, rope = (bd->flags & 2) != 0, first = (bd->flags & 4) != 0, plane = (bd->flags & 8) != 0;
+			// 12/24 (SB type 7, Shenlong's queue; 0x0C04CA30, drawn at 0x0C04D584): only the root is the head's, the nodes' rest
+			// points are the chest's (mune); SB's fall of 0.0027 a frame; the first node at its length, the next no farther than
+			// its; the vertices turn with their node's link (as modelled the queue stands out straight behind the head, -x)
+			const bool queue = (bd->flags & 128) != 0;
+			const bool noCol = (bd->flags & 16) != 0, half = (bd->flags & 32) != 0;	// 12/22 (SB type 3, Gorn's fringe): no collider; SB moves half the chains a frame (slot byte 3)
+			const int an = bd->anchorName;
+			const SBDrawn *ek = (an < 32 && byName[an] >= 0) ? &s_sbDrawn[byName[an]] : nullptr;
+			const std::vector<SBBrdV> *brd = ek ? FindBrd(ek->addr, variant) : nullptr;
+			if (!ek || !brd || byName[1] < 0) continue;
+			auto cOf = [&](int nm, float *m) -> bool	// the part's SB frame in view space
+			{
+				if (nm >= 32 || byName[nm] < 0) return false;
+				const SBDrawn &e = s_sbDrawn[byName[nm]];
+				auto c = BS.partC.find(e.addr);
+				if (c == BS.partC.end()) return false;
+				memcpy(m, m_nodes[e.node].models[e.model].modelMat, 16 * sizeof(float));
+				Move4(m, c->second[0], c->second[1], c->second[2]);
+				return true;
+			};
+			float MK[16], MM[16], MR[16], ML[16], iM[16], iR[16], iL[16];
+			bool ok = cOf(an, MK) && cOf(1, MM) && Invert4(MM, iM);
+			const bool thighs = bd->coll == 8 || bd->coll == 9 || bd->coll == 13 || (!plane && !noCol);
+			bool okR = ok && thighs && cOf(3, MR), okL = ok && thighs && cOf(4, ML);
+			float MH[16], iH[16];	// kosi
+			const bool okH = ok && (bd->coll == 10 || bd->coll == 13) && cOf(0, MH) && Invert4(MH, iH);
+			if (okR) { Move4(MR, 0, bd->momoDy, 0); okR = Invert4(MR, iR); }
+			if (okL) { Move4(ML, 0, bd->momoDy, 0); okL = Invert4(ML, iL); }
+			const float sc = std::sqrt(MK[0] * MK[0] + MK[1] * MK[1] + MK[2] * MK[2]);
+			float iK[16];
+			if (!ok || sc <= 0 || !Invert4(m_nodes[ek->node].models[ek->model].modelMat, iK)) continue;
+			SBBraidState &st = s_sbBraidState[slot][di];
+			bool reset = st.body != body || st.variant != variant || st.frame + 1 != s_sbFrame;
+			const int nn = bd->nnode;
+			for (int c = 0; c < bd->nchain && !reset; c++)	// 12/21: a lost state (not a number) starts again from the rest pose
+				for (int i = 0; i < nn && !reset; i++)
+					for (int j = 0; j < 3; j++)
+						if (!std::isfinite(st.pos[c][i][j]) || !std::isfinite(st.vel[c][i][j])) { reset = true; break; }
+			// 12/21: SB keeps the chain in the world; the matrices here are in view space, so what was kept from the last
+			// frame first follows the camera's own move (else the turning camera drags the chain)
+			float iE[16], cam[16];
+			static const bool s_tasOld = DevEnv("PONMI_TASOLD") != nullptr;	// TEMP
+			if (!reset && !s_tasOld && st.hasEye && g_spkEyeMat[16] != 0 && Invert4(st.eye, iE))
+			{
+				Mul4(g_spkEyeMat, iE, cam);
+				for (int c = 0; c < bd->nchain; c++)
+				{
+					float q[3];
+					Pt4(cam, st.root[c], q); memcpy(st.root[c], q, sizeof(q));
+					for (int i = 0; i < nn; i++)
+					{
+						Pt4(cam, st.pos[c][i], q); memcpy(st.pos[c][i], q, sizeof(q));
+						const float *V = st.vel[c][i];
+						for (int r = 0; r < 3; r++) q[r] = cam[r] * V[0] + cam[4 + r] * V[1] + cam[8 + r] * V[2];
+						memcpy(st.vel[c][i], q, sizeof(q));
+					}
+				}
+			}
+			st.hasEye = g_spkEyeMat[16] != 0;
+			memcpy(st.eye, g_spkEyeMat, sizeof(st.eye));
+			float A[16][16];
+			for (int c = 0; c < bd->nchain; c++)
+			{
+				const float *a = &bd->anchor[c * 11];
+				memcpy(A[c], MK, sizeof(MK));
+				Move4(A[c], a[0], a[1], a[2]);
+				Turn4(A[c], 2, a[3], a[4]); Turn4(A[c], 1, a[5], a[6]); Turn4(A[c], 0, a[7], a[8]); Turn4(A[c], 1, a[9], a[10]);
+				const float dx = A[c][12] - st.root[c][0], dy = A[c][13] - st.root[c][1], dz = A[c][14] - st.root[c][2];
+				if (dx * dx + dy * dy + dz * dz > 0.25f * sc * sc) reset = true;	// a cut: half a metre in one frame
+			}
+			const bool pipe = bd->coll == 13 && bd->cdata.size() >= 21 && bd->nchain * nn >= 18 && nn == 8;
+			if (pipe) SBPipe(*bd, st, reset, sc, MM, iM, okH ? MH : nullptr, okR ? MR : nullptr, iR);
+			for (int c = 0; c < bd->nchain && !pipe; c++)
+			{
+				const float *nd = &bd->node[c * nn * 5];
+				for (int j = 0; j < 3; j++) st.root[c][j] = A[c][12 + j];
+				float iA[16];
+				const bool coll = bd->coll && Invert4(A[c], iA);
+				const SBCollFrames F = { A[c], iA, MM, iM, okH ? MH : nullptr, iH, { okR ? MR : nullptr, okL ? ML : nullptr }, { iR, iL } };
+				if (reset)
+					for (int i = 0; i < nn; i++)
+					{
+						Pt4(queue && i > 0 ? MM : A[c], &nd[i * 5], st.pos[c][i]);
+						st.vel[c][i][0] = st.vel[c][i][1] = st.vel[c][i][2] = 0; st.tilt[c][i] = 0;
+					}
+				if (half && !reset && (c < bd->nchain / 2) != ((s_sbFrame & 1) == 0)) continue;	// SB 0x0C04CAD0: even frames the first half, odd the rest
+				if (!first) Pt4(A[c], &nd[0], st.pos[c][0]);
+				float k = bd->pull;
+				for (int i = first ? 0 : 1; i < nn; i++)
+				{
+					float *P = st.pos[c][i], *V = st.vel[c][i];
+					const float *Q = i ? st.pos[c][i - 1] : st.root[c];
+					float v[3], p[3], t[3];
+					for (int j = 0; j < 3; j++) { v[j] = V[j] * bd->damp; p[j] = P[j] + v[j]; }
+					if (queue && g_spkEyeMat[16] != 0)	// (the world's y in view space)
+					{
+						const float *Y = &g_spkEyeMat[4], yl = std::sqrt(Y[0] * Y[0] + Y[1] * Y[1] + Y[2] * Y[2]);
+						if (yl > 0) for (int j = 0; j < 3; j++) { const float g = Y[j] / yl * 0.0027222f * sc; v[j] -= g; p[j] -= g; }
+					}
+					Pt4(queue ? MM : A[c], &nd[i * 5], t);
+					for (int j = 0; j < 3; j++) p[j] = p[j] * (1 - k) + t[j] * k;
+					k *= bd->decay;
+					float l[3];
+					const float r = nd[i * 5 + 4];
+					if (coll) { const float a = SBCollide(*bd, F, st, c, i, p, sc); st.tilt[c][i] = a == 0 ? 0 : (st.tilt[c][i] + a) / 2; }
+					else if (noCol) {}
+					else if (plane)	// SB 0x0C04DA00: kept on the back side of mune's plane (local y >= r)
+					{
+						Pt4(iM, p, l);
+						if (r > l[1]) { l[1] = r; Pt4(MM, l, p); }
+					}
+					else
+					{
+						const float *cm = MM, *ci = iM;	// the cylinder: mune, the last two nodes the chain's thigh
+						if (i >= nn - 2)
+						{
+							if (c == 1 && okL) { cm = ML; ci = iL; }
+							else if (c == 0 && okR) { cm = MR; ci = iR; }
+						}
+						Pt4(ci, p, l);
+						const float d2 = l[1] * l[1] + l[2] * l[2];
+						if (r * r > d2 && d2 > 1e-12f)
+						{
+							const float f = r / std::sqrt(d2);
+							l[1] *= f; l[2] *= f;
+							Pt4(cm, l, p);
+						}
+					}
+					float d[3] = { p[0] - Q[0], p[1] - Q[1], p[2] - Q[2] };
+					const float dl = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]), len = nd[i * 5 + 3] * sc;
+					if (dl > 1e-9f && (!(rope || (queue && i > 1)) || dl > len))
+						for (int j = 0; j < 3; j++)
+						{
+							const float np = Q[j] + d[j] / dl * len;
+							v[j] += np - p[j]; p[j] = np;
+						}
+					for (int j = 0; j < 3; j++) { P[j] = p[j]; V[j] = v[j]; }
+				}
+			}
+			st.body = body; st.variant = variant; st.frame = s_sbFrame;
+			if (static FILE *tl = DevEnv("PONMI_TASLOG") ? fopen("taslog.txt", "w") : nullptr; tl && skin)	// TEMP
+			{
+				fprintf(tl, "%llu s%d r%d", (unsigned long long)s_sbFrame, slot, reset);
+				for (int c = 0; c < bd->nchain; c++) for (int i = 0; i < nn; i++)
+				{
+					float l[3], rr[3], rl[3]; Pt4(iM, st.pos[c][i], l); Pt4(A[c], &bd->node[(c * nn + i) * 5], rr); Pt4(iM, rr, rl);
+					fprintf(tl, " (%.3f %.3f %.3f|%.3f %.3f %.3f)", l[0], l[1], l[2], rl[0], rl[1], rl[2]);
+				}
+				fprintf(tl, "\n");
+			}
+			std::vector<std::array<float, 16>> L;
+			if (queue)	// each node's frame: the link in the head's frame, turned about its y (atan2(x, z) + 90 degrees), then its z
+			{
+				L.resize(bd->nchain * nn);
+				for (int c = 0; c < bd->nchain; c++)
+				{
+					float iA[16], a[3], b[3];
+					memcpy(L[c * nn].data(), A[c], sizeof(A[c]));
+					const bool inv = Invert4(A[c], iA);
+					if (inv) Pt4(iA, st.pos[c][0], a);
+					for (int i = 1; i < nn; i++)
+					{
+						float *F = L[c * nn + i].data();
+						memcpy(F, A[c], sizeof(A[c]));
+						if (!inv) continue;
+						Pt4(iA, st.pos[c][i], b);
+						const float dx = b[0] - a[0], dy = b[1] - a[1], dz = b[2] - a[2], h = std::sqrt(dx * dx + dz * dz), l = std::sqrt(h * h + dy * dy);
+						Move4(F, b[0], b[1], b[2]);
+						if (h > 1e-6f) Turn4(F, 1, dz / h, -dx / h);
+						if (l > 1e-6f) Turn4(F, 2, -dy / l, h / l);
+						memcpy(a, b, sizeof(a));
+					}
+				}
+			}
+			if (!skin)
+			{
+				float up[3] = { MK[8], MK[9], MK[10] }, side[3] = { MK[0], MK[1], MK[2] };
+				L.resize(bd->nchain * bd->nseg);
+				for (int c = 0; c < bd->nchain; c++)
+					for (int j = 0; j < bd->nseg; j++)
+					{
+						const float *p = st.pos[c][j], *q = st.pos[c][j + 1];
+						float Y[3] = { p[0] - q[0], p[1] - q[1], p[2] - q[2] };
+						float yl = std::sqrt(Y[0] * Y[0] + Y[1] * Y[1] + Y[2] * Y[2]);
+						if (yl < 1e-9f) { Y[0] = -up[0]; Y[1] = -up[1]; Y[2] = -up[2]; yl = sc; }
+						for (float &x : Y) x /= yl;
+						auto cross = [](const float *a, const float *b, float *o) { o[0] = a[1] * b[2] - a[2] * b[1]; o[1] = a[2] * b[0] - a[0] * b[2]; o[2] = a[0] * b[1] - a[1] * b[0]; };
+						float X[3], Z[3];
+						cross(up, Y, X);
+						float xl = std::sqrt(X[0] * X[0] + X[1] * X[1] + X[2] * X[2]);
+						if (xl < 1e-6f * sc) { cross(side, Y, X); xl = std::sqrt(X[0] * X[0] + X[1] * X[1] + X[2] * X[2]); }
+						if (xl > 0) for (float &x : X) x /= xl;
+						cross(X, Y, Z);
+						const float S[16] = { X[0] * sc, X[1] * sc, X[2] * sc, 0, Y[0] * sc, Y[1] * sc, Y[2] * sc, 0, Z[0] * sc, Z[1] * sc, Z[2] * sc, 0, p[0], p[1], p[2], 1 };
+						Mul4(iK, S, L[c * bd->nseg + j].data());
+					}
+			}
+			for (size_t k2 = 0; k2 < brd->size(); k2++)
+			{
+				const SBBrdV &b = (*brd)[k2];
+				if (b.seg < 0) continue;
+				std::array<float, 6> o;
+				if (skin)	// SB 0x0C04D3A0: the vertex = its node + (x, 0, z) in the anchor's frame; the anchor row as modelled
+				{
+					if (!(b.seg & 0x10000)) continue;
+					const int c = (b.seg >> 8) & 255, nd2 = b.seg & 255;
+					if (c >= bd->nchain || (nd2 != 255 && nd2 >= nn)) continue;
+					const float *M = queue && nd2 != 255 ? L[c * nn + nd2].data() : A[c];
+					float w[3];
+					if (nd2 == 255) Pt4(M, b.v, w);
+					else
+					{
+						const float ti = st.tilt[c][nd2], cs = std::cos(ti), sn = std::sin(ti), vy = b.v[1] * cs + b.v[2] * sn, vz = b.v[2] * cs - b.v[1] * sn;	// Raphael's coat: the row turned
+						for (int r = 0; r < 3; r++) w[r] = st.pos[c][nd2][r] + M[r] * b.v[0] + M[4 + r] * vy + M[8 + r] * vz;
+						if (bd->coll == 8 && nd2 > 1)	// Shenlong's cloth: SB keeps the row's own vertices out of the thighs too
+						{
+							SBPushOut(okR ? MR : nullptr, iR, w, 1, 2, 0, 0, nd2 == 3 || nd2 == 4 ? 0.2125f : 0.2f, -0.05f, 0.5f);
+							SBPushOut(okL ? ML : nullptr, iL, w, 1, 2, 0, 0, nd2 == 3 || nd2 == 4 ? 0.2125f : 0.2f, -0.05f, 0.5f);
+						}
+					}
+					Pt4(iK, w, o.data());
+					float n[3];
+					for (int r = 0; r < 3; r++) n[r] = M[r] * b.v[3] + M[4 + r] * b.v[4] + M[8 + r] * b.v[5];
+					for (int r = 0; r < 3; r++) o[3 + r] = iK[r] * n[0] + iK[4 + r] * n[1] + iK[8 + r] * n[2];
+				}
+				else
+				{
+					if (b.seg >= (int)L.size()) continue;
+					const float *M = L[b.seg].data();
+					Pt4(M, b.v, o.data());
+					for (int r = 0; r < 3; r++) o[3 + r] = M[r] * b.v[3] + M[4 + r] * b.v[4] + M[8 + r] * b.v[5];
+				}
+				const float nl = std::sqrt(o[3] * o[3] + o[4] * o[4] + o[5] * o[5]);
+				if (nl > 0) for (int j = 3; j < 6; j++) o[j] /= nl;
+				bov[an].emplace_back((int)k2, o);
+			}
+		}
+		// 12/22 (owner: SB's hands open and close): the hand's shape from Spikers Battle's grip (Model3.cpp SBGripTick): the Spikeout
+		// hand model whose partover holds that shape (partover/sbhand.bin, spkrbtl_work/mkhand.py), at its own origin
+		UINT32 subst[32] = {};
+		if (variant >= 1 && variant <= 3 && body >= 0 && body < 4)	// 12/22: the third set too
+		{
+			struct HandTab { bool ok = false; std::vector<UINT32> k[4][2]; UINT32 gf[4][2] = {}; };
+			static HandTab s_ht[3];
+			static bool s_hls[3] = {};
+			HandTab &s_h = s_ht[variant - 1];
+			bool &s_hl = s_hls[variant - 1];
+			if (!s_hl)
+			{
+				s_hl = true;
+				if (FILE *f = SBFile(SBPath(variant, "sbhand.bin").c_str()))
+				{
+					UINT32 h = 0, n = 0;
+					bool ok = fread(&h, 4, 1, f) == 1 && h == 0x31484253;
+					for (int b = 0; ok && b < 4; b++)
+						for (int w = 0; ok && w < 2; w++)
+						{
+							ok = fread(&n, 4, 1, f) == 1 && n >= 1 && n < 64;
+							if (!ok) break;
+							s_h.k[b][w].resize(n);
+							ok = fread(s_h.k[b][w].data(), 4, n, f) == n && fread(&s_h.gf[b][w], 4, 1, f) == 1;
+						}
+					s_h.ok = ok;
+					fclose(f);
+				}
+			}
+			const SBBraidSet &PS = SBBraidData(variant);
+			for (int w = 0; w < 2 && s_h.ok; w++)
+			{
+				const int nm = w == 0 ? 14 : 13, v = g_sbHand[slot & 7][w];
+				if (v < 0 || byName[nm] < 0) continue;
+				const int k = v & 0xFF;
+				const std::vector<UINT32> &L = s_h.k[body][w];
+				const UINT32 S = (v & 0x100) && k > 0 && s_h.gf[body][w] ? s_h.gf[body][w] : L[std::min<size_t>((size_t) k, L.size() - 1)];
+				const SBDrawn &e = s_sbDrawn[byName[nm]];
+				auto ce = PS.partC.find(e.addr), cs = PS.partC.find(S);
+				if (!S || ce == PS.partC.end() || cs == PS.partC.end() || !FindPartOver(S, variant) || !FindVof(S, variant)) continue;
+				subst[nm] = S;
+				if (S != e.addr) Move4(m_nodes[e.node].models[e.model].modelMat, ce->second[0] - cs->second[0], ce->second[1] - cs->second[1], ce->second[2] - cs->second[2]);
+			}
+		}
+		const SBBraidSet &PS2 = SBBraidData(variant);
+		for (int nm = 0; nm < 32; nm++)
+		{
+			const bool withCaps = nm == 1 && (capOk[0] || capOk[1]);
+			if ((ov[nm].empty() && bov[nm].empty() && !withCaps && !subst[nm]) || byName[nm] < 0) continue;
+			const SBDrawn &e = s_sbDrawn[byName[nm]];
+			const UINT32 useAddr = subst[nm] ? subst[nm] : e.addr;
+			const std::vector<float> *t = FindPartOver(useAddr, variant);
+			const std::vector<int> *vo = FindVof(useAddr, variant);
+			if (!t || !vo || vo->size() * 25 != t->size() * 3) continue;
+			std::vector<float> copy(*t);
+			for (size_t k = 0; k < vo->size(); k++)
+			{
+				if ((*vo)[k] < 0) continue;
+				auto o = ov[nm].find((UINT32)(*vo)[k]);
+				if (o == ov[nm].end()) continue;
+				float *v = &copy[(k / 3) * 25 + 1 + (k % 3) * 8];
+				for (int j = 0; j < 6; j++) v[j] = o->second[j];
+			}
+			if (withCaps && caps->v.size() == vo->size())
+				for (int w = 0; w < 2; w++)
+				{
+					float iB[16], rel[16];
+					const std::vector<float> *tw = capOk[w] ? FindPartOver(capAddr[w], variant) : nullptr;
+					const std::vector<int> *vw = tw ? FindVof(capAddr[w], variant) : nullptr;
+					if (!vw || vw->size() * 25 != tw->size() * 3 || !Invert4(nmMat[1], iB)) continue;
+					Mul4(iB, capMat[w], rel);
+					for (size_t k = 0; k < caps->v.size(); k++)
+					{
+						const int s = caps->v[k], i = s & 0xFFFFFF;
+						if (s < 0 || (s >> 24) != w || (size_t) i >= vw->size()) continue;
+						const float *p = &(*tw)[(i / 3) * 25 + 1 + (i % 3) * 8];
+						auto o = (*vw)[i] >= 0 ? ov[caps->name[w]].find((UINT32) (*vw)[i]) : ov[caps->name[w]].end();
+						if (o != ov[caps->name[w]].end()) p = o->second.data();
+						float *v = &copy[(k / 3) * 25 + 1 + (k % 3) * 8];
+						Pt4(rel, p, v);
+						for (int r = 0; r < 3; r++) v[3 + r] = rel[r] * p[3] + rel[4 + r] * p[4] + rel[8 + r] * p[5];
+						const float nl = std::sqrt(v[3] * v[3] + v[4] * v[4] + v[5] * v[5]);
+						if (nl > 0) for (int j = 3; j < 6; j++) v[j] /= nl;
+					}
+				}
+			for (const auto &b : bov[nm])
+				{
+					if ((size_t)b.first >= vo->size()) continue;
+					float *v = &copy[(b.first / 3) * 25 + 1 + (b.first % 3) * 8];
+					for (int j = 0; j < 6; j++) v[j] = b.second[j];
+				}
+			Model &m = m_nodes[e.node].models[e.model];
+			m.meshes = std::make_shared<std::vector<Mesh>>();
+			m.dynamic = true;
+			s_partOverCur = &copy;
+			CacheModel(&m, e.data);
+			s_partOverCur = nullptr;
+			// 12/24 (owner: a second queue that does not move): every other drawn copy of the part takes the same shape
+			auto cp = PS2.partC.find(useAddr);
+			for (size_t i = 0; i < s_sbDrawn.size(); i++)
+			{
+				const SBDrawn &o = s_sbDrawn[i];
+				if ((int) i == byName[nm] || o.slot != slot || o.variant != variant) continue;
+				auto it = W.part.find(o.addr);
+				auto co = PS2.partC.find(o.addr);
+				if (it == W.part.end() || (int) (it->second & 255) != nm || (int) (it->second >> 8) != body || cp == PS2.partC.end() || co == PS2.partC.end()) continue;
+				Model &m2 = m_nodes[o.node].models[o.model];
+				m2.meshes = m.meshes;
+				m2.dynamic = true;
+				Move4(m2.modelMat, co->second[0] - cp->second[0], co->second[1] - cp->second[1], co->second[2] - cp->second[2]);
+#ifdef PONMI_DEV
+				if (nm == 2)	// which scenes draw a head twice (first 300)
+				{
+					static FILE *hl = fopen("headtwice.txt", "w");
+					static int left = 300;
+					if (hl && left > 0) { left--; fprintf(hl, "%llu s%d b%d v%d %06X %06X (%.3f %.3f %.3f)(%.3f %.3f %.3f)\n", (unsigned long long) s_sbFrame, slot, body, variant, e.addr, o.addr, m.modelMat[12], m.modelMat[13], m.modelMat[14], m2.modelMat[12], m2.modelMat[13], m2.modelMat[14]); fflush(hl); }
+				}
+#endif
+			}
+		}
 	}
 }
 

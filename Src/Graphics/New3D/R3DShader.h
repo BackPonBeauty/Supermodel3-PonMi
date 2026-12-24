@@ -58,7 +58,7 @@ private:
 	GLuint m_fragmentShader;
 
 	// mesh uniform locations
-	GLint m_locTextureBank[4];		// 2 banks + 2 Spikeout ghost pages
+	GLint m_locTextureBank[14];		// 2 banks + 2 Spikeout ghost pages (+ 12/20 dev: Spikers Battle textures)
 	GLint m_locTexture1Enabled;		// base texture
 	GLint m_locTexture2Enabled;		// micro texture
 	GLint m_locTexturePage;
@@ -107,6 +107,7 @@ private:
 	int		m_transX;
 	int		m_transY;
 	int		m_transPage;
+	int		m_modelColour = 0;	// 12/21 Model::colour
 
 	// are our cache values dirty
 	bool	m_dirtyMesh;
