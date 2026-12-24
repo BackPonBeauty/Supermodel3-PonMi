@@ -3,7 +3,7 @@
 ホストの画面もロビーも、`supermodel.exe` の中にあります。
 PonLuncher や StreamReceiver は使いません。
 
-> Build 20261223
+> Build 20261224
 
 ---
 
