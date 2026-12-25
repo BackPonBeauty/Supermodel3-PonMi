@@ -621,22 +621,13 @@ namespace Lobby
             snprintf(label, sizeof(label), "%d", s);
             const LobbyHostCpp::Slot &sl = h.slots[s];
             const ImVec2 bs(slotW, ImGui::GetFrameHeight());
-            // 12/16 (owner): STREAM (video) is stopped - a video-only slot (a host on an older build) cannot be joined;
-            // a REMOTE slot is joined with NETLINK (your own ROM)
-            const bool videoOnly = sl.present && !sl.netlink && !sl.remote;
             if (!sl.present)
               PonUI::Button("-", bs, PonUI::Kind::Normal, false);
-            else if (sl.available && videoOnly)
-            {
-              PonUI::Button(label, bs, PonUI::Kind::Normal, false);
-              if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-                ImGui::SetTooltip("Slot %d: a STREAM (video) slot - not available", s);
-            }
             else if (sl.available)
             {
               // 11/23 netlink: a NETLINK slot (played from your own ROM) is blue, a video slot green
               // 11/24: a REMOTE slot (either) is cyan - clicking asks STREAM or NETLINK
-              bool clicked = PonUI::Button(label, bs, PonUI::Kind::Netlink, !updateRequired);
+              bool clicked = PonUI::Button(label, bs, sl.remote ? PonUI::Kind::Primary : sl.netlink ? PonUI::Kind::Netlink : PonUI::Kind::Go, !updateRequired);
               if (clicked && !updateRequired)
               {
                 std::string addr = ChooseAddress(h);
@@ -648,11 +639,19 @@ namespace Lobby
                 req.slot = s;
                 req.name = RequestName();
                 req.serverName = shownName;
-                req.netlink = true;   // 12/16: NETLINK only (a REMOTE slot too: its HELLO says netlink)
+                req.netlink = sl.netlink;
+                if (sl.remote)
+                {
+                  s_pickReq = req;
+                  s_pickLocked = h.locked;
+                  s_pickOpenRequest = true;
+                }
                 // Netplay step 2: a NETLINK slot of another game than Spikeout is a seat of a one-cabinet game
                 req.game = h.gametitle;
                 req.netplay = sl.netlink && !sl.remote && !h.gametitle.empty() && h.gametitle != "spikeofe";
-                if (req.netplay && !HaveRomOf(req.game))
+                if (sl.remote)
+                  ;   // (the box asks)
+                else if (req.netplay && !HaveRomOf(req.game))
                   s_message = "THIS SEAT PLAYS FROM YOUR OWN ROM: " + req.game + ".zip WAS NOT FOUND IN THE ROM FOLDER.";
                 else if (req.netplay && h.locked)
                   AskPassword(req, false);
@@ -662,7 +661,7 @@ namespace Lobby
                   s_request.requested = true;
                   result = Action::Connect;
                 }
-                else if (!HaveRom())
+                else if (sl.netlink && !HaveRom())
                   s_message = NoRomText();
                 else if (h.locked)
                   AskPassword(req, false);   // SV-18: the password box first
@@ -675,8 +674,14 @@ namespace Lobby
               }
               if (ImGui::IsItemHovered())
               {
-                ImGui::SetTooltip(h.locked ? "Slot %d: free NETLINK slot - plays from your own ROM (password required)"
-                                           : "Slot %d: free NETLINK slot - plays from your own ROM", s);
+                if (sl.remote)
+                  ImGui::SetTooltip(h.locked ? "Slot %d: free - choose STREAM (video) or NETLINK (your own ROM) (password required)"
+                                             : "Slot %d: free - choose STREAM (video) or NETLINK (your own ROM)", s);
+                else if (sl.netlink)
+                  ImGui::SetTooltip(h.locked ? "Slot %d: free NETLINK slot - plays from your own ROM (password required)"
+                                             : "Slot %d: free NETLINK slot - plays from your own ROM", s);
+                else
+                  ImGui::SetTooltip(h.locked ? "Slot %d: free - click to join (password required)" : "Slot %d: free - click to join", s);
               }
             }
             else

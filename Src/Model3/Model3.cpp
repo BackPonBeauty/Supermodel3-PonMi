@@ -387,7 +387,13 @@ static int g_spikeoutAIChar = -1;   // AIChar (11/14): the character a bot picks
 // the costume's texture offset). A bot takes AIChar gorn / alberto / hikaru / fengli (or 4-7).
 bool g_sbChars = false;
 static UINT8 s_sbOwn = 0;
+static bool s_sbLoaded = false;	// 12/25: a state was loaded - the players' flags count at once (SpikeoutSBCharsTick)
 static int g_sbBotPick = 0;
+// 12/25 (owner: after a state load on the select the lever did nothing): the select's own state (Sel8Input), kept in the save state
+static bool s_sel8New = false;	// 12/22 (owner: on the second continue the lever did nothing): set when a select (or a continue) starts
+static bool s_sel8Done = false;	// decided: the lever no longer moves the cursor
+static int s_sel8Kind = 0, s_sel8Snd = -1;	// 1 the select, 2 a continue, 0 none; the cell the move sound was last for
+static int s_sel8Load = 0;	// a loaded state's, for the next start of Sel8Input: 0 none, else (cell + 1) | decided << 8
 static bool g_sbForceAll = false;	// SBForceAll=1 (dev): every slot drawn as Spikers Battle
 volatile UINT8 g_sbColour[8] = {};	// 12/21: the players' costume colours 0-7, for the renderer (texture banks 6-9)
 volatile INT16 g_sbHand[8][2] = { { -1, -1 }, { -1, -1 }, { -1, -1 }, { -1, -1 }, { -1, -1 }, { -1, -1 }, { -1, -1 }, { -1, -1 } };	// 12/22: the new characters' hand shapes (SBGripTick): -1 none, else shape | 0x100 pointing hand
@@ -494,10 +500,21 @@ static void SBScrLoad(UINT8 *crom)
 	}
 }
 // n bytes at addr as this player reads them; false = nothing of ours there
-static bool SBScrRead(const UINT8 *ram, UINT8 *crom, UINT32 addr, int n, UINT32 &out)
+// 12/25 (owner: "the satellite goes out of step"): the motions, the hit records and the scripts are read together, always in this order, before
+// the first frame runs (or a state is loaded). Each used to be read at its first use: a cabinet that joined in the middle of a fight could read
+// the scripts first, their code at 0x08F000 made SBHitLoad say "not empty" and no hit record was used there at all; and the records the state's
+// moves point to were not there yet.
+static void SBHitLoad(UINT8 *crom);
+static void SBPreload(UINT8 *crom)
 {
 	static bool s_loaded = false;
-	if (!s_loaded) { s_loaded = true; SBScrLoad(crom); }
+	if (s_loaded) return;
+	s_loaded = true;
+	SBMotLoad(crom); SBHitLoad(crom); SBScrLoad(crom);
+}
+static bool SBScrRead(const UINT8 *ram, UINT8 *crom, UINT32 addr, int n, UINT32 &out)
+{
+	SBPreload(crom);
 	if (addr + n <= g_sbScrLo || addr > g_sbScrHi) return false;
 	const UINT32 r14 = ppc_get_gpr(14);
 	if (r14 < 0x1A0000 || r14 >= 0x1C0000 || (r14 & 0x3FFF) || !g_sbSlot[(r14 - 0x1A0000) >> 14]) return false;
@@ -517,6 +534,7 @@ static bool SBScrRead(const UINT8 *ram, UINT8 *crom, UINT32 addr, int n, UINT32 
 // motions. The game also starts the warming-up one on the character select and as a stage begins (no wait before it): there the
 // player keeps the body's own. Told apart by how long the motion before it - the stance - had lasted (it waits 200 frames or more).
 static unsigned s_sbPrevM[8] = {}; static UINT32 s_sbPrevF[8] = {}; static bool s_sbIdleOk[8] = {};
+static UINT8 s_sbHeld[8] = {}; static int s_sbCnt[8] = {}; static bool s_sbAlive[8] = {};	// the flags in use (SpikeoutSBCharsTick); saved with the idle poses' clocks
 static bool SBIdleMotion(unsigned m) { return m == 1044 || m == 2561 || m == 2486 || m == 751 || m == 3337 || m == 3338; }
 static bool SpikeoutInStage(const UINT8 *ram);
 static bool g_bjEnemy = false;	// TEMP 12/22
@@ -536,8 +554,7 @@ static bool SBIdleLose(unsigned nd)	// node nd (0-7) is in, or just starting, an
 }
 static UINT32 SBMotTable(const UINT8 *ram, UINT8 *crom)
 {
-	static bool s_loaded = false;
-	if (!s_loaded) { s_loaded = true; SBMotLoad(crom); }
+	SBPreload(crom);
 	const UINT32 r14 = ppc_get_gpr(14);
 	if (r14 < 0x1A0000 || r14 >= 0x1C0000 || (r14 & 0x3FFF)) return g_sbMotTab[kSBSets];	// 8 nodes
 	const unsigned nd = (r14 - 0x1A0000) >> 14;
@@ -622,8 +639,7 @@ static void SBHitLoad(UINT8 *crom)
 }
 static UINT32 SBHitRead(const UINT8 *ram, UINT8 *crom, UINT32 addr)
 {
-	static bool s_loaded = false;
-	if (!s_loaded) { s_loaded = true; SBHitLoad(crom); }
+	SBPreload(crom);
 	const unsigned m = (addr - 0xFFAD0000) >> 2;
 	const UINT32 pc = ppc_get_pc();	// the four places that look the table up; other reads up here are the records themselves
 	if (pc != 0x20628 && pc != 0x20DA4 && pc != 0x21530 && pc != 0x22364) return 0;
@@ -1594,6 +1610,36 @@ static void SBVoiceLoad(void)
 		fclose(f);
 	}
 }
+// 12/25 (owner: "SPIKE", "LINDA" ... are called out when picked, the new characters were not): the announcer's names, Spikers
+// Battle's own recordings (partover/sbname.bin, SBCharMaker): 'SBN1', per character [SBSetIdx] u32 rate, u32 volume 0-127, u32
+// samples, s16 samples. The select's own call is at 0x76044. true = said (no file or one of the old four: the game's own)
+static bool SBNameSay(const UINT8 *ram, int idx)
+{
+	static SBVoice s_name[12];
+	static bool s_load = false, s_ok = false;
+	if (!s_load)
+	{
+		s_load = true;
+		if (FILE *f = SBFile("partover/sbname.bin"))
+		{
+			UINT32 h = 0, e[3];
+			s_ok = fread(&h, 4, 1, f) == 1 && h == 0x314E4253;
+			for (int i = 0; s_ok && i < 12; i++)
+			{
+				s_ok = fread(e, 4, 3, f) == 3 && e[0] >= 4000 && e[0] <= 48000 && e[1] <= 127 && e[2] && e[2] <= 0x100000;
+				if (!s_ok) break;
+				s_name[i].rate = e[0]; s_name[i].vol = e[1]; s_name[i].pcm.resize(e[2]);
+				s_ok = fread(s_name[i].pcm.data(), 2, e[2], f) == e[2];
+			}
+			fclose(f);
+		}
+		printf("[SBChars] announcer's names: %s\n", s_ok ? "loaded" : "not in sbchars.pak (make it again with the new SBCharMaker)");
+	}
+	if (!s_ok || idx < 0 || idx >= 12) return false;
+	const SBVoice &x = s_name[idx];
+	SBVoicePlay(ram[0x10065B ^ 3] - 1, x.pcm.data(), (UINT32) x.pcm.size(), x.rate, x.vol / 127.0f);
+	return true;
+}
 // true = the command is not to be queued
 static bool SBVoiceSend(UINT8 *ram)
 {
@@ -1920,6 +1966,25 @@ static bool SpikeoutEnemyCloneHook(UINT32 pc)
 	{
 		const UINT32 headv = *(const UINT32 *) &g_selfDownRam[(ppc_get_gpr(12) + 0x48) & 0x7FFFFC];
 		if (!SpikeoutSelfDownGo(g_selfDownRam, headv)) ppc_set_gpr(3, headv);
+		return true;
+	}
+	// 12/25 (owner: the select's move sound was heard twice): our cursor (g_sel8Cell) leads the game's hidden 2 x 2 one, which may
+	// need two taps for one move, each with its sound (0xA01833, 0x75F10). That one is left out while our cursor is there, and the
+	// same sound goes out once when ours has moved (0x75F60, every frame of the select: its "bl 0x22C84" is the sc)
+	if (pc == 0x75F10 && g_sbVoiceRam) { ppc_set_gpr(3, 0xA00000); if (g_sel8Cell >= 0) ppc_jump(0x75F60); return true; }
+	if (pc == 0x75F60 && g_sbVoiceRam)
+	{
+		int &s_cell = s_sel8Snd;
+		const int c = g_sel8Cell; const bool moved = c >= 0 && s_cell >= 0 && c != s_cell;
+		s_cell = c;
+		if (moved) { ppc_set_gpr(3, 0xA00000); ppc_jump(0x75F14); return true; }	// the game's own call, which comes back to 0x75F60
+		ppc_set_lr(0x75F64); ppc_jump(0x22C84);
+		return true;
+	}
+	if (pc == 0x76044 && g_sbVoiceRam)	// 12/25: the select's announcer (its "bl 0x5830", r17 = the body picked)
+	{
+		if (s_sbOwn >= 1 && s_sbOwn <= 3 && SBNameSay(g_sbVoiceRam, (s_sbOwn - 1) * 4 + (int) (ppc_get_gpr(17) & 3))) return true;
+		ppc_set_lr(0x76048); ppc_jump(0x5830);
 		return true;
 	}
 	if (g_sbVoiceRam && (pc == 0x1AC58 || pc == 0x1AC5C)) { SBListName(g_sbVoiceRam); ppc_jump(0x1ACE4); return true; }
@@ -13611,6 +13676,21 @@ void CModel3::SaveState(CBlockFile *SaveState)
     SaveState->Write(&size, sizeof(size));
     SaveState->Write(&g_enemyClone, sizeof(g_enemyClone));
   }
+  // 12/25 SBChars: what the additional characters keep outside RAM, so a client / the satellite goes on as the host does
+  if (g_sbChars)
+  {
+    SaveState->NewBlock("SBChars", __FILE__);
+    UINT32 ver = 2;
+    SaveState->Write(&ver, sizeof(ver));
+    for (int k = 0; k < 8; k++)
+    {
+      const UINT32 v[6] = { s_sbHeld[k], (UINT32) s_sbCnt[k], s_sbAlive[k] ? 1u : 0u, s_sbPrevM[k], g_ppcTraceFrame - s_sbPrevF[k], s_sbIdleOk[k] ? 1u : 0u };
+      SaveState->Write(v, sizeof(v));
+    }
+    const int cell = g_sel8Cell;   // ver 2: the select under way (else 0), our own set
+    const UINT32 w[2] = { s_sel8Kind && cell >= 0 && cell < 16 ? (UINT32) (cell + 1) | (s_sel8Done ? 0x100u : 0u) : 0u, s_sbOwn };
+    SaveState->Write(w, sizeof(w));
+  }
 }
 
 void CModel3::LoadState(CBlockFile *SaveState)
@@ -13631,6 +13711,7 @@ void CModel3::LoadState(CBlockFile *SaveState)
   SetCROMBank(cromBankReg); // update CROM bank
   SaveState->Read(&securityPtr, sizeof(securityPtr));
   SaveState->Read(ram, 0x800000);
+  s_sbLoaded = true;
   if (!g_costumeRandRam) for (UINT32 k = 0; k < 8; k++) ram[(0x0FE0 + k) ^ 3] = 0;   // 12/06: CostumeRandom off - a state saved with it on keeps no looks
   SaveState->Read(backupRAM, 0x20000);
   SaveState->Read(securityRAM, 0x20000);
@@ -13680,6 +13761,29 @@ void CModel3::LoadState(CBlockFile *SaveState)
     }
     if (ver == 1 && size == (UINT32) sizeof(g_enemyClone)) SaveState->Read(&g_enemyClone, sizeof(g_enemyClone));
     else SpikeoutEnemyCloneReset();
+  }
+  // 12/25 SBChars (none = the flags in RAM count at once, s_sbLoaded)
+  if (g_sbChars)
+  {
+    SBPreload(crom);
+    s_sel8New = true; s_sel8Load = 0; s_sel8Done = false; s_sel8Snd = -1; g_sel8Cell = -1;   // what this run was at no longer counts
+    UINT32 ver = 0;
+    if (Result::OKAY == SaveState->FindBlock("SBChars"))
+      SaveState->Read(&ver, sizeof(ver));
+    if (ver == 1 || ver == 2)
+    {
+      for (int k = 0; k < 8; k++)
+      {
+        UINT32 v[6] = {};
+        SaveState->Read(v, sizeof(v));
+        g_sbSlot[k] = s_sbHeld[k] = (UINT8) (v[0] & 3); s_sbCnt[k] = (int) v[1]; s_sbAlive[k] = v[2] != 0;
+        s_sbPrevM[k] = v[3]; s_sbPrevF[k] = g_ppcTraceFrame - v[4]; s_sbIdleOk[k] = v[5] != 0;
+      }
+      UINT32 w[2] = {};
+      if (ver == 2) SaveState->Read(w, sizeof(w));
+      if ((w[0] & 0xFF) >= 1 && (w[0] & 0xFF) <= 16 && w[1] <= 3) { s_sel8Load = (int) (w[0] & 0x1FF); g_sel8Cell = (int) (w[0] & 0xFF) - 1; s_sbOwn = (UINT8) w[1]; }
+      s_sbLoaded = false;
+    }
   }
   // ...and this exe's patches back into RAM: where RAM holds the original word (an older exe without that patch),
   // the new one goes in; where it holds neither (an older exe's other version of it, or data the game has changed
@@ -14112,6 +14216,7 @@ void CModel3::RunMainBoardFrame(void)
 #ifdef PONMI_DEV
 	if (ArenaTick(ram)) g_fn.ok = false;   // 12/23: the bots' floor map is made again
 #endif
+	if (g_sbChars) SBPreload(crom);
 	SpikeoutSBCharsTick(ram);   // 12/20 SBChars
 	if (m_game.name == "spikeofe") SpikeoutSelfDownTick(ram, Inputs && Inputs->start[0] && Inputs->start[0]->value != 0);   // 12/13 (owner): Start held 5 s -> own player down
 	SpikeoutP1StateTick(ram);   // bot cabinets mark their link record, so the bots can tell a started human (bots must not start a game on their own)
@@ -14682,7 +14787,7 @@ extern SpkCloneRec g_spkCloneRecs[4];
 extern volatile int g_spkCloneRecN;
 extern volatile unsigned g_spkCloneOwnSeq;
 struct SpkSegName1 { unsigned char link, body; unsigned short game;	// 12/22: the link state (+4), the game (+0x3C), the body + 1 (SBChars)
- bool ok, bot; char name[128]; uint8_t av[25]; uint8_t sb; };   // 12/05: SimNetBoard.cpp - every node's name / bot mark from its segment   // 12/20 sb: +0x2F8 SBChars
+ bool ok, bot; char name[128]; uint8_t av[25]; uint8_t sb, cell; };   // 12/05: SimNetBoard.cpp - every node's name / bot mark from its segment   // 12/20 sb: +0x2F8 SBChars
 struct SpkSegNames { unsigned seq; SpkSegName1 n[8]; };
 extern SpkSegNames g_spkSegNames;
 extern std::mutex g_spkSegNamesMx;
@@ -14730,15 +14835,15 @@ static void SBContSelect(const UINT8 *ram)
 // that belongs to it, a button counts only when it is there. PONMI_SELTEST: a made-up player for the test
 volatile int g_sel8Cell = -1; extern volatile int g_selBody; extern volatile bool g_sel8On;
 static bool Sel8Test() { static const bool s = DevEnv("PONMI_SELTEST") != nullptr; return s; }
-static bool s_sel8New = false;	// 12/22 (owner: on the second continue the lever did nothing): set when a select (or a continue) starts
 static void Sel8Input(UINT8 &data, bool cont)
 {
 	static const int kX[4] = { 0, 1, 1, 0 }, kY[4] = { 0, 1, 0, 1 };	// body: Spike White Linda Tenshin -> the game's 2 x 2
-	static UINT32 lastF = 0xFFFFFFFFu, t = 0; static UINT8 held = 0xFF, out = 0, wait = 0; static int phase = 0, fire = 0; static bool done = false;
+	static UINT32 lastF = 0xFFFFFFFFu, t = 0; static UINT8 held = 0xFF, out = 0, wait = 0; static int phase = 0, fire = 0; bool &done = s_sel8Done;
 	UINT8 in = (UINT8) ~data;
 	if (g_ppcTraceFrame != lastF)
 	{
-		if (g_ppcTraceFrame - lastF > 30 || s_sel8New) { s_sel8New = false; g_sel8Cell = -1; held = 0xFF; phase = 0; fire = 0; wait = 0; t = 0; done = false; }	// a new select
+		if (g_ppcTraceFrame - lastF > 30 || s_sel8New) { s_sel8New = false; g_sel8Cell = -1; held = 0xFF; phase = 0; fire = 0; wait = 0; t = 0; done = false;	// a new select
+			if (s_sel8Load) { g_sel8Cell = (s_sel8Load & 0xFF) - 1; done = (s_sel8Load >> 8) != 0; s_sel8Load = 0; } }	// or the loaded one
 		lastF = g_ppcTraceFrame; t++;
 		if (Sel8Test())
 		{
@@ -14771,7 +14876,7 @@ static void Sel8Input(UINT8 &data, bool cont)
 }
 static void SpikeoutSBInput(const UINT8 *ram, UINT8 &data)
 {
-	static int lastKind = 0;
+	int &lastKind = s_sel8Kind;
 	const int kind = (g_sbChars && ram[0x140104 ^ 3] == 2 && (!g_spikeoutAI || SpkHumanHere() || Sel8Test()) && g_sel8On) ? 1
 		: (g_sbChars && g_cont8Row >= 0 && !s_sbContDone && (!g_spikeoutAI || SpkHumanHere() || Sel8Test())) ? 2 : 0;
 	if (kind != lastKind && kind) s_sel8New = true;	// a new select: its own cursor, not locked
@@ -15097,6 +15202,23 @@ static void SpikeoutSBCharsTick(UINT8 *ram)
 #endif
 	if (!g_sbChars) return;
 	SBIdleTick(ram);
+	// 12/25 (owner: a NETLINK client could not pick the new characters): the client plays the host's recorded inputs, so
+	// Sel8Input never runs here (it runs on the host, with this player's pad). The pick and the select screen's cursor are
+	// the host's: they come in the followed node's own segment, +0x2F8 (bits 0-1 the set, 8-10 the body + 1, 11-15 the cell + 1)
+	const bool netClient = g_satClone.on && NetlinkClientOn() && !NetlinkClientIsWatch();
+	static UINT8 s_pub = 0;
+	if (netClient)
+	{
+		const UINT32 w = *(const UINT32 *) &ram[0x140100 + 0x2F8];	// (until the first segment: from the host's state)
+		if ((w >> 16) == 0x5342u) s_pub = (UINT8) (w & 3);
+		const unsigned me = ram[0x10065B ^ 3]; int cell = -1;
+		{
+			std::lock_guard<std::mutex> lk(g_spkSegNamesMx);
+			if (g_spkSegNames.seq && me >= 1 && me <= 8 && g_spkSegNames.n[me - 1].ok) { s_pub = g_spkSegNames.n[me - 1].sb; cell = (int) g_spkSegNames.n[me - 1].cell - 1; }
+		}
+		s_sbOwn = s_pub; g_sel8Cell = cell >= 0 && cell < 16 ? cell : -1;
+		if (g_sel8Cell >= 0) { int st, bd; SB12Of(g_sel8Cell, st, bd); s_sbOwn = (UINT8) st; }
+	}
 	if (g_spikeoutAI && !SpkHumanHere() && !Sel8Test()) s_sbOwn = (UINT8) g_sbBotPick;
 	{	// 12/21 (owner: the close-up after the pick showed the old character): the own link state leaves 2 at the pick, the
 		// game's select mode (0x104008 = 5) lasts until the close-up is over
@@ -15106,10 +15228,9 @@ static void SpikeoutSBCharsTick(UINT8 *ram)
 	}
 	// 12/21: on a continue the choice counts from the pick on (the one lying there stays who it was until then)
 	SBContSelect(ram);
-	static UINT8 s_pub = 0;
-	if (s_sbContRow < 0 || s_sbContDone) s_pub = s_sbOwn;
-	const bool spectator = g_satClone.on && !s_linkNameClient;	// the satellite: the followed node's own choice comes with it
-	if (!spectator) *(UINT32 *) &ram[0x140100 + 0x2F8] = 0x53420000u | s_pub | (ram[0x140104 ^ 3] == 4 ? (UINT32) (ram[(0x1A3F00 + ((ram[0x10065B ^ 3] >= 1 && ram[0x10065B ^ 3] <= 8 ? ram[0x10065B ^ 3] - 1 : 0) * 0x4000)) ^ 3] % 4 + 1) << 8 : 0);	// 12/22: bits 8-11 = the body of who plays + 1 (for GAME SELECT's faces)
+	if (!netClient && (s_sbContRow < 0 || s_sbContDone)) s_pub = s_sbOwn;
+	const bool spectator = g_satClone.on && !netClient;	// the satellite: the followed node's own choice comes with it
+	if (!spectator) *(UINT32 *) &ram[0x140100 + 0x2F8] = 0x53420000u | s_pub | (g_sel8Cell >= 0 && g_sel8Cell < 16 ? (UINT32) (g_sel8Cell + 1) << 11 : 0) | (ram[0x140104 ^ 3] == 4 ? (UINT32) (ram[(0x1A3F00 + ((ram[0x10065B ^ 3] >= 1 && ram[0x10065B ^ 3] <= 8 ? ram[0x10065B ^ 3] - 1 : 0) * 0x4000)) ^ 3] % 4 + 1) << 8 : 0);	// 12/22: bits 8-10 = the body of who plays + 1 (for GAME SELECT's faces)
 	UINT8 sl[8] = {};
 	const unsigned total = ram[0x10065A ^ 3], self = ram[0x10065B ^ 3];
 	if (total < 1 || total > 8 || self < 1 || self > total) sl[0] = s_pub;
@@ -15143,8 +15264,11 @@ static void SpikeoutSBCharsTick(UINT8 *ram)
 	// frame of a wrong value on one cabinet puts that cabinet out of step. In a stage a flag only changes after 60 frames in
 	// a row of the new value (it is settled long before, on the select screen)
 	{
-		static UINT8 s_held[8] = {}; static int s_cnt[8] = {}; static bool s_alive[8] = {};	// alive: seen alive in this stage
+		auto &s_held = s_sbHeld; auto &s_cnt = s_sbCnt; auto &s_alive = s_sbAlive;	// alive: seen alive in this stage
 		const bool inStage = SpikeoutInStage(ram);
+		// 12/25: just joined (a state was loaded): nothing to hold, the flags in the state are the host's (the first second
+		// was played with the old characters' moves otherwise, out of step with the host)
+		if (s_sbLoaded) { s_sbLoaded = false; for (int k = 0; k < 8; k++) { s_held[k] = sl[k]; s_cnt[k] = 0; s_alive[k] = false; } }
 		for (int k = 0; k < 8; k++)
 		{
 			if (!inStage) s_alive[k] = false; else if ((short) *(const UINT16 *) &ram[(0x1A0000 + k * 0x4000 + 0x3F02) ^ 2] > 0) s_alive[k] = true;
@@ -15180,7 +15304,7 @@ static void SpikeoutSBCharsTick(UINT8 *ram)
 			const UINT8 st = k == me ? ram[0x140104 ^ 3] : sg.n[k].ok ? sg.n[k].link : 0;
 			gm[k] = k == me ? *(const UINT16 *) &ram[(0x140100 + 0x3C) ^ 2] : sg.n[k].game;
 			id[k] = st == 4 ? gm[k] : st == 2 ? -2 : -1;
-			const UINT8 b = k == me ? (UINT8) ((*(const UINT32 *) &ram[0x140100 + 0x2F8] >> 8) & 15) : sg.n[k].ok ? sg.n[k].body : 0; if (b >= 1 && b <= 4) bd[k] = b - 1;
+			const UINT8 b = k == me ? (UINT8) ((*(const UINT32 *) &ram[0x140100 + 0x2F8] >> 8) & 7) : sg.n[k].ok ? sg.n[k].body : 0; if (b >= 1 && b <= 4) bd[k] = b - 1;
 		}
 		for (unsigned k = 0; k < 8; k++)
 		{
@@ -16921,12 +17045,13 @@ Result CModel3::Init(const Game &game, const ROMSet &rom_set)
       g_dummyRam = ram;
 #endif
     static const Spikeout8LinkPatch s_sbVoicePatch[] = { { 0x05858, 0x480000B8, 0x44000002 }, { 0x1AC58, 0x4800008C, 0x44000002 }, { 0x1B4B0, 0x7C63202E, 0x44000002 },
-      { 0x27BC4, 0x7F551C2E, 0x44000002 }, { 0x27C58, 0x7DD61C2E, 0x44000002 }, { 0x27CA4, 0x7DD61C2E, 0x44000002 } };
+      { 0x27BC4, 0x7F551C2E, 0x44000002 }, { 0x27C58, 0x7DD61C2E, 0x44000002 }, { 0x27CA4, 0x7DD61C2E, 0x44000002 },
+      { 0x75F10, 0x3C6000A0, 0x44000002 }, { 0x75F60, 0x4BFACD25, 0x44000002 }, { 0x76044, 0x4BF8F7ED, 0x44000002 } };
     g_sbVoiceRam = nullptr;
 #ifdef PONMI_DEV
     g_sbHitScale = m_config["SBHitScale"].ValueAsDefault<float>(1.0f);   // 12/22 (owner): the attack spheres of the Spikers Battle players
 #endif
-    if (linkApplied && g_sbChars && applyPatches("SBVoice", s_sbVoicePatch, 6)) { g_sbVoiceRam = ram; g_sbVoiceCrom = crom; g_ppcScHook = SpikeoutEnemyCloneHook; }
+    if (linkApplied && g_sbChars && applyPatches("SBVoice", s_sbVoicePatch, 9)) { g_sbVoiceRam = ram; g_sbVoiceCrom = crom; g_ppcScHook = SpikeoutEnemyCloneHook; }
     g_spikeoutFriendly = false;
     if (linkApplied && m_config["Spikeout8Players"].ValueAsDefault<bool>(false))
     {

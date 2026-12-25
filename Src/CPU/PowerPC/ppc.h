@@ -379,6 +379,7 @@ extern void ppc_load_state(class CBlockFile *SaveState);
 extern UINT32 ppc_get_gpr(unsigned num);
 extern double ppc_get_fpr(unsigned num);
 extern UINT32 ppc_get_lr(void);
+extern void ppc_set_lr(UINT32 value);
 extern UINT32 ppc_read_spr(unsigned spr);
 extern UINT32 ppc_read_sr(unsigned num);
 

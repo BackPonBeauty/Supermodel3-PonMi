@@ -2064,7 +2064,9 @@ static void SuperSleepUntil(const uint64_t target)
 
 // 12/05 (owner): F12 / F11 in a window (netlink client, satellite, and local since 12/05 evening) - the next / previous window size, up
 // to 1920x1080, from Resolution.txt (the launcher's list, next to the exe; a built-in list without it); sizes larger than the
-// display are skipped; the window is put in the middle of the display it is on. Not stored in the ini.
+// display are skipped; the window is put in the middle of the display it is on. 12/25 (owner): the last size goes into the ini
+// on closing (SaveWindowPosToINI), so the next start has it.
+static bool s_windowSizeStepped = false;
 static bool NextNetlinkWindowSize(int curW, int curH, int step, int &outW, int &outH)
 {
   std::vector<std::pair<int, int>> sizes;
@@ -2223,7 +2225,10 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
     if (!s_runtime_config["BorderlessWindow"].ValueAs<bool>())
       SDL_GetWindowBordersSize(s_window, &bt, &bl, &bb, &br);
     if ((int) totalXRes + bl + br > usable.w || (int) totalYRes + bt + bb > usable.h)
-      usable = screen;   // does not fit with the frame: the middle of the whole display
+    {
+      usable = screen;   // does not fit with the frame: the middle of the whole display, without it (12/25, below)
+      bt = bl = bb = br = 0;
+    }
     xpos = usable.x + (usable.w - ((int) totalXRes + bl + br)) / 2 + bl;
     ypos = usable.y + (usable.h - ((int) totalYRes + bt + bb)) / 2 + bt;
   }
@@ -2232,6 +2237,22 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
   if (s_runtime_config["BorderlessWindow"].ValueAs<bool>())
   {
     SDL_SetWindowBordered(s_window, SDL_FALSE);
+  }
+  else if (!s_runtime_config["FullScreen"].ValueAs<bool>() && !s_headless)
+  {
+    // 12/25: F11 / F12 show a size that does not fit with its frame without one, in the middle of the display. A window
+    // kept in the ini at just that place was such a one: without the frame again
+    SDL_Rect usable, screen;
+    const int disp = SDL_GetWindowDisplayIndex(s_window), w = (int) totalXRes, h = (int) totalYRes;
+    int bt = 0, bl = 0, bb = 0, br = 0;
+    if (disp >= 0 && !SDL_GetDisplayUsableBounds(disp, &usable) && !SDL_GetDisplayBounds(disp, &screen) &&
+        !SDL_GetWindowBordersSize(s_window, &bt, &bl, &bb, &br) && (w + bl + br > usable.w || h + bt + bb > usable.h) &&
+        xpos == screen.x + (screen.w - w) / 2 && ypos == screen.y + (screen.h - h) / 2)
+    {
+      SDL_SetWindowBordered(s_window, SDL_FALSE);
+      SDL_SetWindowSize(s_window, w, h);
+      SDL_SetWindowPosition(s_window, xpos, ypos);
+    }
   }
 
   SetFullScreenRefreshRate();
@@ -3419,6 +3440,7 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
         }
         s_runtime_config.Get("XResolution").SetValue(newW);
         s_runtime_config.Get("YResolution").SetValue(newH);
+        s_windowSizeStepped = true;
         SDL_SetWindowSize(s_window, newW, newH);
         SDL_SetWindowPosition(s_window, usable.x + (usable.w - (newW + bl + br)) / 2 + bl,   // the frame counts in "the middle"
                               usable.y + (usable.h - (newH + bt + bb)) / 2 + bt);
@@ -4633,17 +4655,21 @@ static ParsedCommandLine ParseCommandLine(int argc, char **argv)
 // start opens it in the same place. The position is SDL's: the client area's top-left in Windows desktop (screen)
 // coordinates - the same thing SDL_SetWindowPosition takes at start-up. Only for a normal window (not full screen, not
 // minimised). The two lines are replaced in place (other lines left as they are); missing lines are not added.
-static void SaveWindowPosToINI()
+// 12/25 (owner): the size too (XResolution / YResolution), when F11 / F12 changed it.
+static void SaveWindowPosToINI(bool place)
 {
   if (s_window == nullptr || s_configFilePath.empty() || s_headless) return;
   const Uint32 wf = SDL_GetWindowFlags(s_window);
-  if (wf & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_FULLSCREEN_DESKTOP | SDL_WINDOW_MINIMIZED)) return;
   int x = 0, y = 0;
   SDL_GetWindowPosition(s_window, &x, &y);
-  if (x <= -30000 || y <= -30000) return;   // Windows' "minimised" spot
+  const bool pos = place && !(wf & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_FULLSCREEN_DESKTOP | SDL_WINDOW_MINIMIZED)) &&
+                   x > -30000 && y > -30000;   // -32000: Windows' "minimised" spot
+  const bool size = s_windowSizeStepped;
+  if (!pos && !size) return;
+  const int w = s_runtime_config["XResolution"].ValueAs<int>(), h = s_runtime_config["YResolution"].ValueAs<int>();
   std::ifstream in(s_configFilePath);
   if (!in.is_open()) return;
-  std::stringstream out; std::string line; bool hx = false, hy = false;
+  std::stringstream out; std::string line; bool any = false;
   auto isKey = [](const std::string &l, const char *key) {
     size_t p = l.find_first_not_of(" \t");
     if (p == std::string::npos) return false;
@@ -4654,16 +4680,19 @@ static void SaveWindowPosToINI()
   };
   while (std::getline(in, line))
   {
-    if (isKey(line, "WindowXPosition")) { out << "WindowXPosition = " << x << '\n'; hx = true; }
-    else if (isKey(line, "WindowYPosition")) { out << "WindowYPosition = " << y << '\n'; hy = true; }
+    if (pos && isKey(line, "WindowXPosition")) { out << "WindowXPosition = " << x << '\n'; any = true; }
+    else if (pos && isKey(line, "WindowYPosition")) { out << "WindowYPosition = " << y << '\n'; any = true; }
+    else if (size && isKey(line, "XResolution")) { out << "XResolution = " << w << '\n'; any = true; }
+    else if (size && isKey(line, "YResolution")) { out << "YResolution = " << h << '\n'; any = true; }
     else out << line << '\n';
   }
   in.close();
-  if (!hx && !hy) return;
+  if (!any) return;
   std::ofstream of(s_configFilePath, std::ios::trunc);
   if (!of.is_open()) return;
   of << out.str();
-  InfoLog("Window position saved: WindowXPosition = %d, WindowYPosition = %d", x, y);
+  if (pos) InfoLog("Window position saved: WindowXPosition = %d, WindowYPosition = %d", x, y);
+  if (size) InfoLog("Window size saved: %d x %d", w, h);
 }
 
 int main(int argc, char **argv)
@@ -4752,8 +4781,9 @@ int main(int argc, char **argv)
       }
       if (req.slot < 1 || req.slot > 8)
         req.slot = 1;
-      // 12/16 (owner): STREAM (video) is stopped - no stream client
-      printf("[Client] STREAM (video) is not available in this build\n");
+      std::string message;
+      RunStreamClient(req, message);
+      printf("[Client] test connect finished: %s\n", message.c_str());
       return 0;
     }
   }
@@ -5022,8 +5052,13 @@ int main(int argc, char **argv)
         s_slotChosenTick = GetTickCount64();
         break;
       }
-      // 12/16 (owner): STREAM (video) is stopped - a slot is joined with NETLINK (your own ROM) only
-      Lobby::Open("STREAM (video) is not available. Join a NETLINK slot with your own ROM.");
+      std::string message;
+      uint8_t rejectReason = 0;
+      if (RunStreamClient(req, message, &rejectReason) == StreamClientExit::QuitApp)
+        return 0;
+      Lobby::Open(message);   // show the lobby again (with why the session ended)
+      if (rejectReason == StreamProto::R_PASSWORD_REQUIRED || rejectReason == StreamProto::R_PASSWORD_WRONG)
+        Lobby::AskPassword(req, rejectReason == StreamProto::R_PASSWORD_WRONG);   // SV-18: the password box for that slot
     }
 
     if (cmd_line.rom_files.empty())
@@ -5149,15 +5184,6 @@ int main(int argc, char **argv)
     else
       config4 = config3;
     Util::Config::MergeINISections(&s_runtime_config, config4, cmd_line.config); // apply command line overrides once more
-  // 12/16 (owner): STREAM (the game's video and sound to a player without the ROM) is stopped - online slots are NETLINK
-  // only. A STREAM (Streaming = 1, NetlinkServe = 0) or REMOTE (NetlinkServe = 2) slot, e.g. from PonLuncher 3.0.6,
-  // runs as a NETLINK slot: link data only, the player needs the game's own ROM. (Runtime only: the ini is not changed.)
-  if (s_runtime_config["Streaming"].ValueAsDefault<bool>(false) && !s_runtime_config["SatelliteClone"].ValueAsDefault<bool>(false) &&
-      s_runtime_config["NetlinkServe"].ValueAsDefault<int>(0) != 1)
-  {
-    s_runtime_config.Set("NetlinkServe", std::string("1"));
-    printf("[Streaming] STREAM / REMOTE slots are not available: this slot runs as a NETLINK slot (no video)\n");
-  }
   }
   // the new characters' data, sbchars.pak (Model3/SBPack.h): without it the game has its own four
   if (rom_specified && game.name == "spikeofe" && s_runtime_config["SBChars"].ValueAsDefault<bool>(true))
@@ -5655,8 +5681,7 @@ Exit:
   delete Inputs;
   delete Outputs;
   delete s_crosshair;
-  if (!s_netlinkFromLobby)   // 12/05: a lobby join's window is placed in the middle; the folder's ini keeps the host node's place
-    SaveWindowPosToINI();   // 11/17: before the window is gone
+  SaveWindowPosToINI(!s_netlinkFromLobby);   // 11/17: before the window is gone. 12/05: a lobby join's window is placed in the middle; the folder's ini keeps the host node's place (12/25: only the size goes in)
   DestroyGLScreen();
   SDL_Quit();
 

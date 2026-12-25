@@ -1150,6 +1150,11 @@ double ppc_get_fpr(unsigned num)
 	return ppc.fpr[num&31].fd;
 }
 
+void ppc_set_lr(UINT32 value)
+{
+	LR = value;
+}
+
 UINT32 ppc_get_lr(void)
 {
 	return ppc.lr;
