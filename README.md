@@ -7,14 +7,15 @@
 **Start a host in the launcher, pick a slot in the lobby, and play.**
 **StreamReceiver, XinputReceiver and ViGEmBus are no longer needed.**
 
-> Build 20261224 / PonLuncher 3.0.7
+> Build 20261225 / PonLuncher 3.0.7
 
 ---
 
 ## 🆕 What's new
 
+- **20261225** — **STREAM and REMOTE slots are back**: a player without the ROM can join by video again. NETLINK clients can pick the additional characters, and joining during a fight no longer puts players out of place. On the character select the announcer says the additional characters' names (needs a `sbchars.pak` made with SBCharMaker v15.1 or later; an older file works, without the names). The window size set with **F11 / F12** is kept for the next start
 - **20261224** — **support for 12 additional characters** in Spikeout Final Edition, when a character file (`sbchars.pak`) stands beside `spikeofe.zip`. The file is **not included** and holds game data, so please do not share it; without it the game has its own four characters. In link play every player must have the same file, or nobody: a player with it and one without it cannot join each other. Most of their "thanks / help / sorry" lines are synthetic speech (preset speakers of Qwen3-TTS, Apache-2.0), not recordings or copies of the actors
-- **20261223** — online slots are **NETLINK only**: the STREAM (video) slots are gone, so every player needs their own ROM (lines below that mention STREAM slots describe older releases). Hold **Start for 5 seconds** during play to put your own player down. Steadier 57.5 frames per second, more reliable link start-up, and bots that use doors which open by themselves
+- **20261223** — online slots were NETLINK only in 20261223 and 20261224 (STREAM is back since 20261225). Hold **Start for 5 seconds** during play to put your own player down. Steadier 57.5 frames per second, more reliable link start-up, and bots that use doors which open by themselves
 - **NETLINK (new in 20261123)** — a second way to join over the internet: instead of video, the host sends the link data, and the client runs the game itself from its own ROM. Low latency (button → game about 22–24 ms on a nearby connection with NET BUFFER 1) and little traffic (about 20–50 kbit/s). In the lobby NETLINK slots are blue. Players without the ROM can still join the STREAM slots. Since 20261129: about 20 ms less from button to screen — the host sends each frame's inputs ahead of the rest of the link data, and the client starts the frame as soon as they arrive
 - **Spikeout Final Edition with up to 8 players** (2–8 links). Bots can play the cabinets nobody is using
 - **The client is the same supermodel.exe** — no StreamReceiver. Start it with `-lobby` and it opens straight in the lobby
@@ -258,7 +259,7 @@ On a NETLINK slot, **F3** shows the round trip, the frames in hand, button → g
 
 | Key | Action |
 |-----|--------|
-| F11 | Full screen |
+| F11 / F12 | Smaller / larger window (the last size is used at the next start) |
 | F3 | Show latency and other stats |
 | F4 | Name tags on / off |
 | ↑ / ↓ | Raise / lower the bitrate |
