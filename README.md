@@ -7,12 +7,13 @@
 **Start a host in the launcher, pick a slot in the lobby, and play.**
 **StreamReceiver, XinputReceiver and ViGEmBus are no longer needed.**
 
-> Build 20261226 / PonLuncher 3.0.7
+> Build 20261227 / PonLuncher 3.0.8
 
 ---
 
 ## 🆕 What's new
 
+- **20261227** — **ARENA**: the first area can be an arena of our own, and players can fight each other there (**FRIENDLY ATTACK**: 4 VS 4 or ALL). CONTROL > CONFIG no longer crashes in a host folder. Hit fixes for two of the additional characters. PonLuncher 3.0.8
 - **20261226** — a NETLINK client can move over all characters on the first character select again (only four could be reached), and a team mate's face no longer stays in the sky after a player joins. The host screen has the launcher's **DEVELOP** options on a tab of their own, and several supermodel.exe can run at once. The game list shows platform, year and whether the ROM is there. An ini file without this version's own settings gets them written at the first start
 - **20261225** — **STREAM and REMOTE slots are back**: a player without the ROM can join by video again. NETLINK clients can pick the additional characters, and joining during a fight no longer puts players out of place. On the character select the announcer says the additional characters' names (needs a `sbchars.pak` made with SBCharMaker v15.1 or later; an older file works, without the names). The window size set with **F11 / F12** is kept for the next start
 - **20261224** — **support for 12 additional characters** in Spikeout Final Edition, when a character file (`sbchars.pak`) stands beside `spikeofe.zip`. The file is **not included** and holds game data, so please do not share it; without it the game has its own four characters. In link play every player must have the same file, or nobody: a player with it and one without it cannot join each other. Most of their "thanks / help / sorry" lines are synthetic speech (preset speakers of Qwen3-TTS, Apache-2.0), not recordings or copies of the actors
@@ -215,7 +216,7 @@ Allow `supermodel.exe` on both private and public networks.
 
 Put the ROM file (`spikeofe.zip` etc.) in `PonMi/Roms/`.
 
-### 3. Start PonLuncher (3.0.7)
+### 3. Start PonLuncher (3.0.8)
 
 PonLuncher opens full screen. Its tabs (CONTROLS, GRAPHICS and AUDIO are greyed out for now):
 
@@ -233,7 +234,7 @@ PonLuncher opens full screen. Its tabs (CONTROLS, GRAPHICS and AUDIO are greyed 
 3. **HOST** — HOST NAME (the name shown in the lobby), CODEC (H264 / H265), ENCODER (AUTO = NVENC on NVIDIA, FFmpeg otherwise / NVENC / FFMPEG), NET BUFFER (0 / 1 / 2, default 1: frames a NETLINK client keeps in hand; 0 = lowest latency, 2 = smoother on a shaky connection, about 17 ms more per step)
 4. **GAME** — REGION and DIFFICULTY, written into the NVRAM of every node with SAVE (linked nodes must use the same region)
 5. **DISPLAY** — RESOLUTION (from `Config/Resolution.txt`; KEEP = leave each node as it is), written to the link nodes at LUNCH
-6. **DEVELOP** — test options written to every node at LUNCH: SPIKE JR, ELECTRIC THUNDER, FLAMING KOMA (KNOCK UP / KNOCK SIDE), P1 SUPERNOVA (slot 1 takes no damage), FISH POSE (TIMER STOP: the countdown stays at 99), TARGET MARKER (a marker over each bot's target), BOSS HP x1 (the boss's life and the damage players take stay as for one player), and the log switches (leave them off)
+6. **DEVELOP** — test options written to every node at LUNCH: SPIKE JR, ELECTRIC THUNDER, FLAMING KOMA (KNOCK UP / KNOCK SIDE), P1 SUPERNOVA (slot 1 takes no damage), FISH POSE (TIMER STOP: the countdown stays at 99), TARGET MARKER (a marker over each bot's target), BOSS HP x1 (the boss's life and the damage players take stay as for one player), ARENA (the first area as an arena: ENEMIES = the area's enemies, 1 ENEMY = one enemy that comes back and no boss), FRIENDLY ATTACK (shown with ARENA on: 4 VS 4 = players 1–4 against 5–8, ALL = everybody against everybody), HIT SPHERES (shows the hit spheres), and the log switches (leave them off)
 7. **SAVE** keeps the settings. On MAIN, **LUNCH** launches every slot and lists the host in the lobby, **STOP** ends it, and **LOBBY** starts `PonMi/00` as a client in the lobby
 
 | Mode | Meaning |
