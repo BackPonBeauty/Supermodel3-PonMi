@@ -7,12 +7,13 @@
 **Start a host in the launcher, pick a slot in the lobby, and play.**
 **StreamReceiver, XinputReceiver and ViGEmBus are no longer needed.**
 
-> Build 20261227 / PonLuncher 3.0.8
+> Build 20261228 / PonLuncher 3.0.9
 
 ---
 
 ## 🆕 What's new
 
+- **20261228** — **SOLO**: play Spikeout Final Edition alone with 1–7 bots in **one** supermodel.exe. Press **SOLO** on PonLuncher's MAIN tab; no Discord login is needed. A player on an online slot can no longer save / load a state or change the save slot. PonLuncher 3.0.9
 - **20261227** — **ARENA**: the first area can be an arena of our own, and players can fight each other there (**FRIENDLY ATTACK**: 4 VS 4 or ALL). CONTROL > CONFIG no longer crashes in a host folder. Hit fixes for two of the additional characters. PonLuncher 3.0.8
 - **20261226** — a NETLINK client can move over all characters on the first character select again (only four could be reached), and a team mate's face no longer stays in the sky after a player joins. The host screen has the launcher's **DEVELOP** options on a tab of their own, and several supermodel.exe can run at once. The game list shows platform, year and whether the ROM is there. An ini file without this version's own settings gets them written at the first start
 - **20261225** — **STREAM and REMOTE slots are back**: a player without the ROM can join by video again. NETLINK clients can pick the additional characters, and joining during a fight no longer puts players out of place. On the character select the announcer says the additional characters' names (needs a `sbchars.pak` made with SBCharMaker v15.1 or later; an older file works, without the names). The window size set with **F11 / F12** is kept for the next start
@@ -216,7 +217,7 @@ Allow `supermodel.exe` on both private and public networks.
 
 Put the ROM file (`spikeofe.zip` etc.) in `PonMi/Roms/`.
 
-### 3. Start PonLuncher (3.0.8)
+### 3. Start PonLuncher (3.0.9)
 
 PonLuncher opens full screen. Its tabs (CONTROLS, GRAPHICS and AUDIO are greyed out for now):
 
@@ -229,6 +230,7 @@ PonLuncher opens full screen. Its tabs (CONTROLS, GRAPHICS and AUDIO are greyed 
    - BOT RANDOM CHAR: with ORIGINAL, bots pick a random character when they continue
    - HEADLESS BOT/NL: BOT slots (and NETLINK slots with 2 or more links) run without a window
    - MINIMIZE STREAM: STREAM / NETLINK / REMOTE windows start minimised (the stream is not affected)
+   - SOLO BOT CONTINUE: in a SOLO game, a beaten bot continues (ON) or leaves the game (OFF)
    - SATELLITE (09): start the satellite node `PonMi/09` (a spectator screen on the host PC). It is outside the link ring: slot 1 sends it the link data (TCP 55034, this PC only), so it can start late and be closed at any time without stopping the link
    - POST DISCORD: post the room's free and used slots to Discord
 3. **HOST** — HOST NAME (the name shown in the lobby), CODEC (H264 / H265), ENCODER (AUTO = NVENC on NVIDIA, FFmpeg otherwise / NVENC / FFMPEG), NET BUFFER (0 / 1 / 2, default 1: frames a NETLINK client keeps in hand; 0 = lowest latency, 2 = smoother on a shaky connection, about 17 ms more per step)
@@ -236,6 +238,7 @@ PonLuncher opens full screen. Its tabs (CONTROLS, GRAPHICS and AUDIO are greyed 
 5. **DISPLAY** — RESOLUTION (from `Config/Resolution.txt`; KEEP = leave each node as it is), written to the link nodes at LUNCH
 6. **DEVELOP** — test options written to every node at LUNCH: SPIKE JR, ELECTRIC THUNDER, FLAMING KOMA (KNOCK UP / KNOCK SIDE), P1 SUPERNOVA (slot 1 takes no damage), FISH POSE (TIMER STOP: the countdown stays at 99), TARGET MARKER (a marker over each bot's target), BOSS HP x1 (the boss's life and the damage players take stay as for one player), ARENA (the first area as an arena: ENEMIES = the area's enemies, 1 ENEMY = one enemy that comes back and no boss), FRIENDLY ATTACK (shown with ARENA on: 4 VS 4 = players 1–4 against 5–8, ALL = everybody against everybody), HIT SPHERES (shows the hit spheres), and the log switches (leave them off)
 7. **SAVE** keeps the settings. On MAIN, **LUNCH** launches every slot and lists the host in the lobby, **STOP** ends it, and **LOBBY** starts `PonMi/00` as a client in the lobby
+8. **SOLO** (MAIN, beside LOBBY) starts a game for you alone: you are player 1 and the other places of LINKS (2–8) are bots that join by themselves, all inside the one supermodel.exe of `PonMi/01`. The bots' characters are those chosen in SLOT 2–8 (ORIGINAL / NO BOT = random). No Discord login, and nobody can join from the lobby
 
 | Mode | Meaning |
 |------|---------|

@@ -3,7 +3,7 @@
 ホストの画面もロビーも、`supermodel.exe` の中にあります。
 PonLuncher や StreamReceiver は使いません。
 
-> Build 20261227
+> Build 20261228
 
 ---
 
@@ -13,10 +13,10 @@ PonLuncher や StreamReceiver は使いません。
 |---|---|---|
 | **ONLINE LOBBY** | 設定画面の **LOBBY** ボタン、または `supermodel.exe -lobby` | 遊びに行く人（クライアント） |
 | **NETPLAY HOST** | 設定画面の **HOST** ボタン、または `supermodel.exe -host` | 1 台の筐体で 2 人で遊ぶゲームのホスト |
-| **SPIKEOUT HOST** | 設定画面の **SPIKEOUT HOST** ボタン、または `supermodel.exe -spikehost` | スパイクアウト FE の 1〜8 リンクのホスト |
+| **SPIKEOUT HOST** | `supermodel.exe -spikehost`（設定画面のボタンは 20261228 でなくなりました） | スパイクアウト FE の 1〜8 リンクのホスト |
 
-- 設定画面の下のボタンは、**LAUNCH / LOBBY / HOST / SPIKEOUT HOST** の順に並んでいます。
-- HOST と SPIKEOUT HOST は、設定画面を閉じて、ホストの画面として開き直します。
+- 設定画面の下のボタンは、**LAUNCH / LOBBY / HOST** の順に並んでいます。
+- HOST は、設定画面を閉じて、ホストの画面として開き直します。
 - ホストの画面は、1 台の PC で 1 つだけ開けます。
 - クライアントはどちらのホストでも同じで、ONLINE LOBBY から入ります。
 
@@ -96,14 +96,15 @@ PonLuncher の **LUNCH** と同じことをします。
 
 ```
 PonMi\
-  00\supermodel.exe     ← ここで SPIKEOUT HOST を開く
+  00\supermodel.exe     ← ここで supermodel.exe -spikehost を開く
   01\supermodel.exe     ← 筐体 1（MASTER）
   02\supermodel.exe     ← 筐体 2
   …
   08\supermodel.exe     ← 筐体 8
 ```
 
-- 01〜0N の筐体の数だけ、`supermodel.exe` と `Config\Supermodel.ini` が必要です。
+- **STANDALONE** がオン（はじめの設定）なら、01〜08 は使いません。この画面を開いたフォルダの `supermodel.exe` だけで、全部の筐体を動かします。
+- STANDALONE がオフなら、01〜0N の筐体の数だけ、`supermodel.exe` と `Config\Supermodel.ini` が必要です。
 - ROM は `Roms\spikeofe.zip` です。
 
 ### 画面の項目
@@ -118,6 +119,9 @@ PonMi\
 | **ROUTE / ROUTE2 / ROUTE3** | BOT の進むルート（ROUTE：FRONT MALL / BACK MALL / FRONT SHIP / BACK SHIP、ROUTE2：OTHER SIDE / TOY SHOP、ROUTE3：COURTYARD / DIRECT） |
 | **BOT OPENS GATE** | BOT が扉を開けてよいか（全部の席が BOT のときは、いつもオン） |
 | **BOT RANDOM CHAR** | BOT がコンティニューのときにキャラを選び直す |
+| **BUILT-IN BOTS** | 最後のほうに並んだ BOT の席を、筐体 1 の中で動かす（その分の筐体は起動しない） |
+| **BOT CONTINUE** | その BOT が、やられたあとコンティニューするか、抜けるか |
+| **STANDALONE** | このフォルダの `supermodel.exe` だけで全部の筐体を動かす |
 | **HEADLESS BOT/NL** | BOT と NETLINK の筐体を、窓なしで動かす |
 | **MINIMIZE STREAM** | STREAM の筐体の窓を最小化して始める |
 | **SHOW CONSOLE** | 筐体のコンソールを出す |
@@ -143,7 +147,7 @@ PonMi\
    - `Roms\spikeofe.zip` がある
    - 01〜0N に `supermodel.exe` と `Config\Supermodel.ini` がある
    - その筐体がまだ動いていない
-2. 各筐体の NVRAM（`0N\NVRAM\spikeofe.nv`）の COMM ID を合わせます。
+2. STANDALONE がオフのとき、各筐体の NVRAM（`0N\NVRAM\spikeofe.nv`）の COMM ID を合わせます。
    - 1 リンクなら SINGLE、2 リンク以上なら 01 が MASTER、残りが SLAVE です。
    - 変えたときは、元のファイルを `.bak_日時` で残します。
 3. 01〜0N を 0.2 秒おきに起動します。
