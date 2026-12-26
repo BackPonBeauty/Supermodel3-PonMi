@@ -314,12 +314,6 @@ static Result SetGLGeometry(unsigned *xOffsetPtr, unsigned *yOffsetPtr, unsigned
   return Result::OKAY;
 }
 
-#ifdef PONMI_DEV
-// 12/05 (owner): "-ponmi" = several clients on one PC, for the owner's own tests. Only in a build made with "make PONMI=1";
-// a distribution build does not have it.
-static bool s_ponmiMulti = false;
-#endif
-
 void RelaunchHidden(int argc, char **argv)
 {
   // Check if already started in "hidden mode" (prevent infinite loop)
@@ -335,10 +329,6 @@ void RelaunchHidden(int argc, char **argv)
   {
     // (the command line's first word is the child's argv[0]: "--hidden")
     std::string cmdLine = "--hidden";
-#ifdef PONMI_DEV
-    if (s_ponmiMulti)
-      cmdLine += " -ponmi";
-#endif
     // 11/23 netlink: keep the lobby's message and our ini (-netlink-lobby=..., -ini=...); nothing else is passed on
     for (int i = 1; i < argc; i++)
     {
@@ -2334,9 +2324,7 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
   if (ImGui::GetIO().Fonts->Fonts.empty())
     PonUI::AddWindowsFont(16.0f);   // 11/24 (owner): the overlay's text in a Windows font
   s_tagFont = PonUI::AddWindowsFont(24.0f, true);   // 12/05: the name tags (Japanese names: the glyphs load as needed)
-#ifdef PONMI_DEV
   g_spkHitViz = s_runtime_config["HitSpheres"].ValueAsDefault<bool>(false);   // 12/22 (owner): the hit spheres over the picture
-#endif
   s_tagModeLocal = !s_runtime_config["NameTags"].ValueAsDefault<bool>(true) ? 4 : !s_runtime_config["NameTagSelf"].ValueAsDefault<bool>(true) ? 1 : 0;
   s_tagModeStream = s_tagModeLocal;
   // 12/05 (owner): our player's name for the others' tags - a LOCAL cabinet's ini PlayerName (or "P<slot>"); a stream /
@@ -5049,15 +5037,6 @@ int main(int argc, char **argv)
       netlinkTestJoin = argv[i] + strlen(optJoin);
       continue;
     }
-#ifdef PONMI_DEV
-    if (i > 0 && strcmp(argv[i], "-ponmi") == 0)
-    {
-      s_ponmiMulti = true;
-      s_netlinkPassArgs.emplace_back(argv[i]);   // also after a NETLINK game, back in the lobby
-      printf("[PONMI_DEV] several clients on this PC allowed\n");
-      continue;
-    }
-#endif
     if (i > 0 && strncmp(argv[i], "-ini=", 5) == 0)
       s_netlinkPassArgs.emplace_back(argv[i]);
     argvParse.push_back(argv[i]);
@@ -5399,6 +5378,16 @@ int main(int argc, char **argv)
     else
       config4 = config3;
     Util::Config::MergeINISections(&s_runtime_config, config4, cmd_line.config); // apply command line overrides once more
+  }
+  // 12/26 (owner: "CONTROL > CONFIG crashes"): -config-inputs without a game only sets the controls. In the folder of a host
+  // slot or a client none of that starts (it looked for the game's name, and an online slot ignores this PC's pads). Runtime
+  // only: the ini keeps its values.
+  if (cmd_line.config_inputs && !rom_specified)
+  {
+    for (const char *key : { "Streaming", "NetlinkServe", "SatelliteClone", "NetlinkWatchPort", "NetplayHost", "AIPlayer", "Headless", "StartMinimized" })
+      s_runtime_config.Set(key, 0);
+    for (const char *key : { "NetlinkConnect", "SatelliteConnect", "NetplayConnect" })
+      s_runtime_config.Set(key, std::string());
   }
   // the new characters' data, sbchars.pak (Model3/SBPack.h): without it the game has its own four
   if (rom_specified && game.name == "spikeofe" && s_runtime_config["SBChars"].ValueAsDefault<bool>(true))

@@ -330,7 +330,25 @@ static const Spikeout8LinkPatch s_friendlyPatch[] =
 	{ 0x26F28, 0x3CE00100, 0x4BFDA4F8 },   // b 0x1420             the player's special-attack mask
 	{ 0x272B8, 0x408200CD, 0x408200ED },   // bnel 0x273A4         player-player pairs: the pair test (was bnel 0x27384)
 };
+// 12/26 (owner: "a hit on every other player", "only when the arena is on") FriendlyAttack=2: everybody against everybody - the
+// mask of a player (slots 0-7) is all slots but its own. The rest as s_friendlyPatch.
+static const Spikeout8LinkPatch s_friendlyAllPatch[] =
+{
+	{ 0x01420, 0x00000000, 0x3CE00100 },   // lis r7,0x0100
+	{ 0x01424, 0x00000000, 0x38E7FFFF },   // addi r7,r7,-1        0x00FFFFFF: slots 8-31 (as before)
+	{ 0x01428, 0x00000000, 0x880E0072 },   // lbz r0,0x72(r14)     the attacker's slot
+	{ 0x0142C, 0x00000000, 0x28000008 },   // cmplwi r0,8
+	{ 0x01430, 0x00000000, 0x40800010 },   // bge 0x1440
+	{ 0x01434, 0x00000000, 0x3CE08000 },   // lis r7,0x8000
+	{ 0x01438, 0x00000000, 0x7CE70430 },   // srw r7,r7,r0         its own bit
+	{ 0x0143C, 0x00000000, 0x7CE738F8 },   // nor r7,r7,r7         all the others
+	{ 0x01440, 0x00000000, 0x48025B3C },   // b 0x26F7C            (stw r7,0x1BDC(r14))
+	{ 0x26EF0, 0x3CE00100, 0x4BFDA530 },   // b 0x1420
+	{ 0x26F28, 0x3CE00100, 0x4BFDA4F8 },   // b 0x1420
+	{ 0x272B8, 0x408200CD, 0x408200ED },   // bnel 0x273A4
+};
 static bool g_spikeoutFriendly = false;
+static bool g_spikeoutFriendlyAll = false;
 static bool g_spikeoutTimerStop = false;    // 11/17 TimerStop=1: hold the countdown timers at 99 with 4 or fewer players too (5+ always hold; must be set on every cabinet)
 static bool g_spikeoutAI = false;
 #include <atomic>
@@ -630,6 +648,17 @@ static void SBHitLoad(UINT8 *crom)
 			{
 				if (e[0] < 1 || e[0] > kSBMotMax || e[1] > 0x400 || at + e[1] + 4 > lim) break;
 				for (UINT32 k = 0; k < e[1]; k++) crom[(at + k) ^ 3] = (UINT8) fgetc(f);
+				// 12/26 (owner: "Shenlong's fully charged C hardly hits"): his shoulder charge (2040) hits with Spikers Battle's part 0x37 (chest,
+				// waist, thighs), a number past the end of Spikeout's table (0x90878, 0x00-0x36): three stray spheres. 0x34 = Spikeout's
+				// own nearest set: chest, both arms, thighs (12 spheres)
+				if (c2 == 7 && e[0] == 2040 && e[1] > 22 && crom[(at + 20) ^ 3] == 4 && crom[(at + 21) ^ 3] == 0x37) crom[(at + 21) ^ 3] = 0x34;
+				// ... and Champ (c2 8): the jump punch out of the dash and the elbow (part 0x3C: head, chest, waist, one arm) -> 0x35, the smallest
+				// set with all of these (both arms); the one he throws with the special, which hits the others (0x38: head, chest, waist, thighs) -> 0x34
+				if (c2 == 8 && e[1] > 22 && crom[(at + 20) ^ 3] == 4 && (crom[(at + 21) ^ 3] == 0x3C || crom[(at + 21) ^ 3] == 0x38))
+					crom[(at + 21) ^ 3] = crom[(at + 21) ^ 3] == 0x3C ? 0x35 : 0x34;
+				// ... and the one Shenlong throws with the special (3456, 0x38 too), here also in the first two of its further windows (0x0D00, 0x0D01)
+				if (c2 == 7 && e[0] == 3456 && e[1] > 62)
+					for (UINT32 k : { 21u, 42u, 62u }) if (crom[(at + k) ^ 3] == 0x38) crom[(at + k) ^ 3] = 0x34;
 				(e[0] <= 3400 ? g_sbHitPtr[c2][e[0]] : g_sbHitNew[e[0] - 3401]) = 0xFF800000 + at;
 				at += (e[1] + 3) & ~3u;
 			}
@@ -1892,7 +1921,6 @@ static void SBHitRadius(UINT8 *ram, unsigned fr, unsigned robReg, unsigned other
 		r = r * g_sbHitScale;
 	ppc_set_fpr(fr, (double) r);
 }
-#ifdef PONMI_DEV
 // 12/24 (owner: "the arena without the boss, one fry that comes back"): ini ArenaTest = 2, in the arena's area only (stage 7,
 // area 75). At the queue routine (0x5ABB4, inside the game's frame, the same on every cabinet) the records waiting in the
 // spawn queue are dropped, but for the first plain fry (class 1, no id a script waits for) while no enemy is out. The
@@ -1952,12 +1980,9 @@ static void ArenaDummyQueue(UINT8 *ram, UINT32 scen)
 	}
 	w(scen + 0x48) = head;
 }
-#endif
 static bool SpikeoutEnemyCloneHook(UINT32 pc)
 {
-#ifdef PONMI_DEV
 	if (pc == 0x5ABB4 && g_dummyRam) ArenaDummyQueue(g_dummyRam, ppc_get_gpr(12) & 0x7FFFFF);
-#endif
 	if (pc == 0x27BC4 && g_sbVoiceRam) { SBHitRadius(g_sbVoiceRam, 26, 14, 15, 21, 29); return true; }
 	if ((pc == 0x27C58 || pc == 0x27CA4) && g_sbVoiceRam) { SBHitRadius(g_sbVoiceRam, 14, 15, 14, 22, 30); return true; }
 	if (pc == 0x1B4B0 && g_sbVoiceRam) { SBPanelName(g_sbVoiceRam, g_sbVoiceCrom); return true; }
@@ -4013,8 +4038,7 @@ static bool SpikeoutSwingDoorAhead(const UINT8 *ram, float px, float py, float p
 // RAM by the 8-player work is not in them. If the counter never gets there (not in a linked game) the
 // dump is written anyway after 180 frames.
 static bool g_floorDump = false;
-SpkArena g_arena;	// Arena.h: filled in the developer's builds only
-#ifdef PONMI_DEV
+SpkArena g_arena;	// Arena.h: filled when ArenaTest is on
 // 12/23 ArenaTest (see Arena.h): the arena's floor and walls written over the stage's own, once per stage load.
 volatile bool g_arenaNow = false;
 static void ArenaLoad()
@@ -4120,7 +4144,6 @@ static bool ArenaTick(UINT8 *ram)	// true: just written
 	g_arenaNow = true;
 	return true;
 }
-#endif
 static UINT32 g_floorDumpTarget = 0;
 #define SPIKEOUT_FLOORDUMP_REQ "../floordump_req.txt"
 static void SpikeoutFloorDumpRequest(const UINT8 *ram)
@@ -6944,7 +6967,7 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 			for (int i = 0; i < np; i++)
 			{
 				const int p = plist[i];
-				if (p == mySl || (p < 4) == (mySl < 4) || hExcl(p)) continue;
+				if (p == mySl || (!g_spikeoutFriendlyAll && (p < 4) == (mySl < 4)) || hExcl(p)) continue;   // 12/26: or everybody
 				const float qx = ppx[i] - px, qz = ppz[i] - pz, d = qx * qx + qz * qz;
 				if (mine < 0 || d < bd)
 				{
@@ -14215,9 +14238,7 @@ void CModel3::RunMainBoardFrame(void)
 	if (g_spikeoutAIProfile) SpikeoutAIProfFrame(ram);   // 11/23 AIProfile
 	if (g_spikeoutScenarioLog) SpikeoutScenarioLog(ram);
 	if (g_spikeoutItemLog) SpikeoutItemLog(ram);
-#ifdef PONMI_DEV
 	if (ArenaTick(ram)) g_fn.ok = false;   // 12/23: the bots' floor map is made again
-#endif
 	if (g_sbChars) SBPreload(crom);
 	SpikeoutSBCharsTick(ram);   // 12/20 SBChars
 	if (m_game.name == "spikeofe") SpikeoutSelfDownTick(ram, Inputs && Inputs->start[0] && Inputs->start[0]->value != 0);   // 12/13 (owner): Start held 5 s -> own player down
@@ -15011,7 +15032,6 @@ static void SBGripTick(UINT8 *ram, const UINT8 *sl)
 		}
 	}
 }
-#ifdef PONMI_DEV
 // 12/24 StartHP=N (owner: start a game in the HELP state, to check it; 0 = off): the own player's HP (Rob +0x3F02) goes down
 // to N as a game started from the title begins and after each continue (HELP = 1-149). Held for the first 2 seconds, as the game fills it there.
 // One cabinet only: in a link the others would not know of it.
@@ -15033,11 +15053,10 @@ static void SpikeoutStartHPTick(UINT8 *ram)
 	if (g_ppcTraceFrame - first > 120) { armed = false; return; }
 	if ((INT16) hp > g_startHP) hp = (UINT16) g_startHP;
 }
-#endif
 static void SpikeoutSBCharsTick(UINT8 *ram)
 {
-#ifdef PONMI_DEV
 	SpikeoutStartHPTick(ram);
+#ifdef PONMI_DEV
 	{	// 12/21 dev: ramdump.req in the working folder -> the 8 MB PowerPC RAM to ramdump_N.bin (the request file is removed)
 		static int s_k = 0, s_n = 0;
 		if ((++s_k % 30) == 0)
@@ -16906,12 +16925,8 @@ Result CModel3::Init(const Game &game, const ROMSet &rom_set)
   ppc_set_spikeout_idle_skip(game.name == "spikeofe" && m_config["IdleSkip"].ValueAsDefault<bool>(true));
   g_spikeoutIdleLog = (game.name == "spikeofe" && m_config["IdleSkipLog"].ValueAsDefault<bool>(false));
   g_floorDump = (game.name == "spikeofe" && m_config["FloorDump"].ValueAsDefault<bool>(false));
-#ifdef PONMI_DEV
-#ifdef PONMI_DEV
   g_startHP = game.name == "spikeofe" ? m_config["StartHP"].ValueAsDefault<int>(0) : 0;   // 12/24
-#endif
   if (game.name == "spikeofe" && m_config["ArenaTest"].ValueAsDefault<int>(0) > 0 && !g_arena.ok) ArenaLoad();   // 12/23 (Arena.h); 2 = one fry that comes back (12/24)
-#endif
   g_spikeoutAIShift =(game.name == "spikeofe" && m_config["AIShift"].ValueAsDefault<bool>(false));
   g_spikeoutAIRoute = m_config["AIRoute"].ValueAsDefault<int>(-1);
   if (g_spikeoutAIRoute < 0 || g_spikeoutAIRoute > 3) g_spikeoutAIRoute = -1;
@@ -17049,29 +17064,29 @@ Result CModel3::Init(const Game &game, const ROMSet &rom_set)
       g_genStopRam = ram;
       g_ppcScHook = SpikeoutEnemyCloneHook;
     }
-#ifdef PONMI_DEV
     // 12/24 (owner) ArenaTest = 2: one fry that comes back (ArenaDummyQueue; it needs the 0x5ABB4 hook)
     g_dummyRam = nullptr;
     if (linkApplied && g_ppcScHook && (g_enemyCloneRam || g_selfDownRam) && g_arena.ok && m_config["ArenaTest"].ValueAsDefault<int>(0) == 2)
       g_dummyRam = ram;
-#endif
     static const Spikeout8LinkPatch s_sbVoicePatch[] = { { 0x05858, 0x480000B8, 0x44000002 }, { 0x1AC58, 0x4800008C, 0x44000002 }, { 0x1B4B0, 0x7C63202E, 0x44000002 },
       { 0x27BC4, 0x7F551C2E, 0x44000002 }, { 0x27C58, 0x7DD61C2E, 0x44000002 }, { 0x27CA4, 0x7DD61C2E, 0x44000002 },
       { 0x75F10, 0x3C6000A0, 0x44000002 }, { 0x75F60, 0x4BFACD25, 0x44000002 }, { 0x76044, 0x4BF8F7ED, 0x44000002 } };
     g_sbVoiceRam = nullptr;
-#ifdef PONMI_DEV
     g_sbHitScale = m_config["SBHitScale"].ValueAsDefault<float>(1.0f);   // 12/22 (owner): the attack spheres of the Spikers Battle players
-#endif
     if (linkApplied && g_sbChars && applyPatches("SBVoice", s_sbVoicePatch, 9)) { g_sbVoiceRam = ram; g_sbVoiceCrom = crom; g_ppcScHook = SpikeoutEnemyCloneHook; }
-    g_spikeoutFriendly = false;
+    g_spikeoutFriendly = g_spikeoutFriendlyAll = false;
     if (linkApplied && m_config["Spikeout8Players"].ValueAsDefault<bool>(false))
     {
       const bool p8 = applyPatches("Spikeout8Players", s_spikeout8PlayersPatches, sizeof(s_spikeout8PlayersPatches) / sizeof(s_spikeout8PlayersPatches[0]));
       // 12/11 (owner) FriendlyAttack=1: players 0-3 against 4-7 (s_friendlyPatch) - on top of the 8-player patches (it
       // replaces their target masks; 12/11 later: before them it never went in - "unexpected value")
-      if (p8 && m_config["FriendlyAttack"].ValueAsDefault<bool>(false))
+      // 12/26 (owner): only with the arena on (ArenaTest); 1 = 1-4 against 5-8, 2 = everybody against everybody
+      const int friendly = m_config["ArenaTest"].ValueAsDefault<int>(0) > 0 && g_arena.ok ? m_config["FriendlyAttack"].ValueAsDefault<int>(0) : 0;
+      if (p8 && friendly == 2)
+        g_spikeoutFriendly = g_spikeoutFriendlyAll = applyPatches("FriendlyAttack", s_friendlyAllPatch, sizeof(s_friendlyAllPatch) / sizeof(s_friendlyAllPatch[0]));
+      else if (p8 && friendly == 1)
         g_spikeoutFriendly = applyPatches("FriendlyAttack", s_friendlyPatch, sizeof(s_friendlyPatch) / sizeof(s_friendlyPatch[0]));
-      printf("FriendlyAttack: %s\n", g_spikeoutFriendly ? "on (players 1-4 against 5-8)" : "off");
+      printf("FriendlyAttack: %s\n", g_spikeoutFriendlyAll ? "on (everybody)" : g_spikeoutFriendly ? "on (players 1-4 against 5-8)" : "off");
       // 12/06 CostumeRandom (see SpikeoutCostumeRandom): the col8 cave's "li r0,0" -> sc
       static const Spikeout8LinkPatch s_costumeRandPatch[] = { { 0x03DC8, 0x38000000, 0x44000002 }, { 0x03DD4, 0x6A430004, 0x44000002 } };
       g_costumeRandRam = nullptr;

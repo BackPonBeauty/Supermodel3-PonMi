@@ -60,7 +60,7 @@ endif
 
 SUPERMODEL_BUILD_FLAGS += -DENABLE_NVENC
 
-# PONMI=1: the developer's own build. Leave it out for a build to distribute.
+# PONMI=1: extra diagnostic dumps and logs, for finding a fault only. Every normal build is made without it.
 # (Main.o is built again whenever this changes, see the stamp below.)
 ifeq ($(strip $(PONMI)),1)
 	SUPERMODEL_BUILD_FLAGS += -DPONMI_DEV

@@ -316,6 +316,8 @@ Result CSimNetBoard::Init(uint8_t* netRAMPtr, uint8_t* netBufferPtr)
 		for (int i = 0; i < kNetlinkGameKeyCount; i++)
 		{
 			std::string v = m_config[kNetlinkGameKeys[i]].ValueAsDefault<std::string>("");
+			if (v.empty() && (!strcmp(kNetlinkGameKeys[i], "ArenaTest") || !strcmp(kNetlinkGameKeys[i], "FriendlyAttack"))) v = "0";		// 12/26: not set here = off, whatever the client has
+			if (v.empty() && !strcmp(kNetlinkGameKeys[i], "SBHitScale")) v = "1.0";
 			if (!v.empty())
 				settings += std::string(kNetlinkGameKeys[i]) + "=" + v + "\n";
 		}
