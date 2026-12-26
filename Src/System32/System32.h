@@ -73,6 +73,7 @@ public:
   void RenderFrame(void) override;
   void Reset(void) override;
   const Game &GetGame(void) const override { return m_game; }
+  double GetNativeRefreshRateHz(void) const override;
   void AttachRenderers(IRender2D *Render2DPtr, IRender3D *Render3DPtr, SuperAA *superAA) override;
   Result Init(const Game &game, const ROMSet &rom_set) override;
   bool PauseThreads(void) override { return true; }
@@ -331,7 +332,7 @@ private:
   // Video output: the frame drawn by m_videoChip
   CSystem32Render::VideoFrame m_video;
   CSystem32Render::GPUFrame m_gpuFrame[2];
-  bool m_softwareRender = false;        // System32SoftwareRender: mixed in software (the reference)
+  bool m_softwareRender = false;        // SoftwareRendering: mixed in software (the reference)
 };
 
 #endif  // INCLUDED_SYSTEM32_H

@@ -91,11 +91,15 @@
 #include "OSD/Video.h"
 #include "OSD/Audio.h"
 #include "OSD/Outputs.h"
+#include "OSD/RefreshRate.h"
 #include "Sound/MultiPCM.h"
 #include "Util/MemoryDump.h"
+#include "Util/Format.h"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <iostream>
+#include <set>
 
 namespace
 {
@@ -1057,15 +1061,14 @@ void CSystem32::UpdateStream(int stream)
   GenerateTo(stream, (m_z80Cycles * s.num + s.den - 1) / s.den);
 }
 
-// The frames are shown at RefreshRate (57.524 Hz or 60 Hz), and each one is
+// The frames are shown at RefreshRate (see OSD/RefreshRate.h), and each one is
 // 1/60 s of emulated time, so each frame's audio is 44.1 kHz / RefreshRate
 // samples long, as the other sound boards: 1/60 s of sound played at the
 // rate the frames are shown. (A frame of 1/60 s of samples shown at 57.524 Hz
 // leaves the output 4% short, and it runs dry every second or so.)
 static double OutputRefreshHz(Util::Config::Node &config)
 {
-  const double hz = std::abs(config["RefreshRate"].ValueAsDefault<float>(60.0f));
-  return std::max(45.0, std::min(120.0, hz));
+  return RefreshRate::GetHz(config, FRAME_HZ);
 }
 
 // The streams restart at the current time (power on, reset and state load:
@@ -1718,6 +1721,11 @@ void CSystem32::AddSubScreen()
     m_video.gpu[1] = sub.gpu[0];
 }
 
+double CSystem32::GetNativeRefreshRateHz(void) const
+{
+  return FRAME_HZ;
+}
+
 void CSystem32::RunFrame(void)
 {
   UpdateInputs();
@@ -2147,7 +2155,7 @@ bool CSystem32::LoadROMs(const ROMSet &rom_set)
   auto load = [&](const char *region, std::vector<uint8_t> &dest, size_t size, bool required, bool mirror = false) -> bool
   {
     dest.assign(size, 0xFF);
-    ROM rom = rom_set.get_rom(region);
+    ROM rom = rom_set.GetROM(region);
     if (!rom.size)
     {
       if (required)
@@ -2169,11 +2177,11 @@ bool CSystem32::LoadROMs(const ROMSet &rom_set)
   if (!load("maincpu", m_maincpu, 0x200000, true))
     return false;
   // the 16-bit data ROMs at 100000 (MAME's ROM_LOAD16_BYTE pairs)
-  ROM data = rom_set.get_rom("maincpu_data");
+  ROM data = rom_set.GetROM("maincpu_data");
   if (data.size)
     data.CopyTo(&m_maincpu[0x100000], std::min<size_t>(data.size, 0x100000));
   // the V25 protection CPU (Golden Axe 2), its ROM's address lines scrambled
-  ROM mcu = rom_set.get_rom("mcu");
+  ROM mcu = rom_set.GetROM("mcu");
   m_hasV25 = mcu.size != 0;
   if (m_hasV25)
   {
@@ -2185,7 +2193,7 @@ bool CSystem32::LoadROMs(const ROMSet &rom_set)
   }
   // a default EEPROM image (MAME's ROM_REGION16_BE "eeprom": big-endian
   // words), used when there is no NVRAM file
-  ROM eeprom = rom_set.get_rom("eeprom");
+  ROM eeprom = rom_set.GetROM("eeprom");
   m_eepromDefault.clear();
   if (eeprom.size >= 2)
   {
@@ -2195,7 +2203,7 @@ bool CSystem32::LoadROMs(const ROMSet &rom_set)
       m_eepromDefault.push_back(uint16_t((raw[i] << 8) | raw[i + 1]));
   }
   // the Z80's ROM: its size (a power of 2) is where the banks wrap
-  ROM sound = rom_set.get_rom("soundcpu");
+  ROM sound = rom_set.GetROM("soundcpu");
   size_t soundSize = 0x2000;
   while (soundSize < sound.size && soundSize < 0x400000)
     soundSize <<= 1;
@@ -2272,7 +2280,7 @@ Result CSystem32::Init(const Game &game, const ROMSet &rom_set)
     link = CSystem32Comm::Link::EPR15612;
   m_comm.Init(link, link != CSystem32Comm::Link::NONE ? m_server : nullptr,
               m_config["AddressOut"].ValueAs<std::string>(), uint16_t(m_config["PortOut"].ValueAs<unsigned>()),
-              m_config["System32CommFrameSync"].ValueAsDefault<bool>(false));
+              m_config["NetFrameSync"].ValueAsDefault<bool>(true));
   m_usCoins = game.name == "ga2u" || game.name == "arabfgtu" || game.name == "spidmanu";
   m_radm = game.name == "radm" || game.parent == "radm";
   if (m_dbzvrvsProtection)   // the analog board, nothing on the A/D converter (MAME: FF)
@@ -2352,7 +2360,7 @@ Result CSystem32::Init(const Game &game, const ROMSet &rom_set)
   }
   m_videoChip.Attach(memory);
   m_videoChip.Reset();
-  m_softwareRender = m_config["System32SoftwareRender"].ValueAsDefault<bool>(false) || getenv("SUPERMODEL_SYSTEM32_SOFTWARE") != nullptr;
+  m_softwareRender = m_config["SoftwareRendering"].ValueAsDefault<bool>(false);
   m_videoChip.RecordSpriteCommands(!m_softwareRender);
 
   m_eeprom.Init();
@@ -2388,6 +2396,38 @@ Result CSystem32::Init(const Game &game, const ROMSet &rom_set)
     m_sub->m_blockPrefix = "Sub ";
     if (m_sub->Init(game, rom_set) != Result::OKAY)
       return Result::FAIL;
+  }
+
+  // Print game information (once: not for the sub board)
+  if (!m_mainBoard)
+  {
+    std::set<std::string> extra_hw;
+    if (m_sub)
+      extra_hw.insert("Second Board");
+    if (m_arescueDSP)
+      extra_hw.insert("DSP Board");
+    if (m_hasV25)
+      extra_hw.insert("Protection (V25)");
+    else if (m_darkedgeProtection || m_f1lapProtection)
+      extra_hw.insert("Protection (FD1149)");
+    else if (m_sonicProtection || m_brivalProtection || m_dbzvrvsProtection || m_jleagueProtection)
+      extra_hw.insert("Protection");
+    if (game.netboard_present)
+      extra_hw.insert("Communication Board");
+    if (!game.version.empty())
+      std::cout << "    Title:          " << game.title << " (" << game.version << ")" << std::endl;
+    else
+      std::cout << "    Title:          " << game.title << std::endl;
+    std::cout << "    ROM Set:        " << game.name << std::endl;
+    std::cout << "    Developer:      " << game.manufacturer << std::endl;
+    std::cout << "    Year:           " << game.year << std::endl;
+    std::cout << "    Hardware:       " << Game::SteppingName(game.stepping) << std::endl;
+    if (extra_hw.empty())
+      extra_hw.insert("None");
+    std::cout << "    Extra Hardware: " << Util::Format(", ").Join(extra_hw) << std::endl;
+    std::cout << std::endl;
+
+    InfoLog("System 32: %s initialized.", game.title.c_str());
   }
   return Result::OKAY;
 }

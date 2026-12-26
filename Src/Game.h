@@ -21,9 +21,12 @@
 #ifndef INCLUDED_GAME_H
 #define INCLUDED_GAME_H
 
+#include "ROMSet.h"
 #include <string>
 #include <memory>
 #include <cstdint>
+#include <map>
+#include <vector>
 
 struct Game
 {
@@ -40,13 +43,14 @@ struct Game
     PLATFORM_PRO1000,     // Real3D PRO-1000 image generator
     PLATFORM_MODEL1,      // Sega Model 1 arcade hardware
     PLATFORM_MODEL2,      // Sega Model 2 arcade hardware
-    PLATFORM_SYSTEM32     // Sega System 32 arcade hardware
+    PLATFORM_SYSTEM32,    // Sega System 32 arcade hardware
+    PLATFORM_NAMCOSYSTEM22     // Namco System 22 arcade hardware
   };
   Platform platform = Platform::PLATFORM_MODEL3;
   // Hardware stepping. Games.xml: "1.0", "1.5", "2.0", or "2.1" (Model 3),
   // "1100", "1200", or "1400" (PRO-1000 model; 1100 if not given), none (Model
-  // 1), none or "Multi 32" (System 32), and "2" (original), "2A", "2B", or "2C" (Model 2; 2A if
-  // not given).
+  // 1), none or "Multi 32" (System 32), "2" (original), "2A", "2B", or "2C" (Model 2; 2A if
+  // not given), and none or "Super 22" (Namco System 22).
   // GameLoader makes sure that it is a stepping of the platform. Ordered
   // comparisons are permitted only between steppings of the same platform.
   enum class Stepping
@@ -65,7 +69,9 @@ struct Game
     MODEL2B,        // Sega Model 2B-CRX
     MODEL2C,        // Sega Model 2C-CRX
     SYSTEM32,       // Sega System 32
-    SYSTEM32_MULTI  // Sega System Multi 32 (two screens)
+    SYSTEM32_MULTI, // Sega System Multi 32 (two screens)
+    NAMCOSYSTEM22,       // Namco System 22
+    NAMCOSYSTEM22_SUPER  // Namco System Super 22
   };
   Stepping stepping = Stepping::UNKNOWN;
 
@@ -89,6 +95,8 @@ struct Game
     case Stepping::MODEL2C:       return "Model 2C";
     case Stepping::SYSTEM32:      return "System 32";
     case Stepping::SYSTEM32_MULTI: return "System Multi 32";
+    case Stepping::NAMCOSYSTEM22:      return "System 22";
+    case Stepping::NAMCOSYSTEM22_SUPER: return "System Super 22";
     default:                      return "Unknown";
     }
   }
@@ -151,7 +159,8 @@ struct Game
     INPUT_FLIGHT_VIEW4    = 0x01000000, // four view buttons (Wing War)
     INPUT_HEIGHT_LEVER    = 0x02000000, // height lever (Air Rescue, Desert Tank's gun barrel)
     INPUT_DESERT_TANK     = 0x04000000, // Desert Tank buttons
-    INPUT_ALL             = 0x07FFFFFF
+    INPUT_GUN_PEDAL       = 0x08000000, // light gun foot pedal (Time Crisis)
+    INPUT_ALL             = 0x0FFFFFFF
   };
   uint32_t inputs = 0;
 
@@ -165,6 +174,17 @@ struct Game
     DRIVE_BOARD_MOTION    // Model 2 motion slider (Manx TT DX)
   };
   DriveBoardType driveboard_type = DriveBoardType::DRIVE_BOARD_NONE;
+
+  // A group of ROM patches that the user can turn on or off by name with the
+  // "Patches" setting. A clone does not get the patch sets of its parent.
+  struct PatchSet
+  {
+    std::string name;
+    std::string description;
+    bool default_on = false;
+    std::map<std::string, std::vector<ROM::BigEndianPatch>> patches_by_region;
+  };
+  std::vector<PatchSet> patch_sets;   // in the order of the XML file
 };
 
 #endif  // INCLUDED_GAME_H

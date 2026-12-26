@@ -1606,6 +1606,9 @@ void CPro1000::RunFrame(void)
   timings.frameId++;
 }
 
+// Model 3's rate, not the real device's (60 Hz for VGA, see "Open Questions")
+static constexpr double REFRESH_RATE_HZ = 57.524160;
+
 void CPro1000::RunMainBoardFrame(void)
 {
   UINT32 start = GetTicks();
@@ -1616,7 +1619,7 @@ void CPro1000::RunMainBoardFrame(void)
    */
   unsigned mhz = m_config["PowerPCFrequency"].ValueAsDefault<unsigned>(0);
   unsigned ppcCycles    = (mhz ? mhz : PPC_FREQUENCY_MHZ) * 1000000;
-  unsigned frameCycles  = (unsigned)((float)ppcCycles / 57.524160f);
+  unsigned frameCycles  = (unsigned)((float)ppcCycles / (float)REFRESH_RATE_HZ);
   unsigned lineCycles   = frameCycles / 424;
   unsigned vBlankCycles = lineCycles * 40;
 
@@ -1858,6 +1861,11 @@ const Game &CPro1000::GetGame() const
   return m_game;
 }
 
+double CPro1000::GetNativeRefreshRateHz() const
+{
+  return REFRESH_RATE_HZ;
+}
+
 void CPro1000::AttachRenderers(IRender2D *Render2DPtr, IRender3D *Render3DPtr, SuperAA *superAA)
 {
   // No tile generator. The 2D layer is the scroll layer (CPro1000Render2D).
@@ -1996,7 +2004,7 @@ Result CPro1000::Init(const Game &game, const ROMSet &rom_set)
   memset(flash, 0xFF, FLASH_SIZE);
 
   // CPU ROM: boot stub and loop code
-  ROM cpuROM = rom_set.get_rom("cpu_rom");
+  ROM cpuROM = rom_set.GetROM("cpu_rom");
   if (cpuROM.size == 0)
     return ErrorLog("No CPU ROM defined for '%s'.", game.name.c_str());
   if (cpuROM.size > INIT_ROM_BASE - CPU_ROM_BASE)
@@ -2005,7 +2013,7 @@ Result CPro1000::Init(const Game &game, const ROMSet &rom_set)
 
   // INIT ROM: power-up video timing, mode words, and renderer initialization
   // data stored in flash above the loop code
-  ROM initROM = rom_set.get_rom("init_rom");
+  ROM initROM = rom_set.GetROM("init_rom");
   if (initROM.size == 0)
     return ErrorLog("No INIT ROM defined for '%s'.", game.name.c_str());
   if (initROM.size > FLASH_SIZE - INIT_ROM_OFFSET)
@@ -2014,7 +2022,7 @@ Result CPro1000::Init(const Game &game, const ROMSet &rom_set)
 
   // SCSI ROM: use image if provided, otherwise synthesize a minimal one
   memset(scsiROM, 0xFF, SCSI_ROM_SIZE);
-  ROM scsiROMImage = rom_set.get_rom("scsi_rom");
+  ROM scsiROMImage = rom_set.GetROM("scsi_rom");
   if (scsiROMImage.size)
   {
     if (scsiROMImage.size > SCSI_ROM_SIZE)

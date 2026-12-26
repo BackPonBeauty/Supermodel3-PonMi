@@ -1268,6 +1268,12 @@ void CModel1::BuildVideoFrame(void)
   }
 }
 
+// 16 MHz pixel clock, 656 x 424 pixels: 57.52 Hz
+double CModel1::GetNativeRefreshRateHz(void) const
+{
+  return 16000000.0 * V60_TIME / (double(LINE_TIME) * TOTAL_LINES);
+}
+
 void CModel1::RunFrame(void)
 {
   // Debugging aid: stop after one frame (e.g. to compare renderers on one frame of a save state)
@@ -1668,7 +1674,7 @@ bool CModel1::LoadROMs(const ROMSet &rom_set)
   };
   for (const Placement &p : placements)
   {
-    ROM rom = rom_set.get_rom(p.region);
+    ROM rom = rom_set.GetROM(p.region);
     if (!rom.size)
     {
       if (p.required)
@@ -1684,7 +1690,7 @@ bool CModel1::LoadROMs(const ROMSet &rom_set)
 
   auto loadWords = [&](const char *region, std::vector<uint32_t> &dest, size_t words, bool required) -> bool
   {
-    ROM rom = rom_set.get_rom(region);
+    ROM rom = rom_set.GetROM(region);
     if (!rom.size)
     {
       if (required)
@@ -1716,7 +1722,7 @@ bool CModel1::LoadROMs(const ROMSet &rom_set)
   if (!loadWords("polygons", m_polyROM, 0x400000, true))
     return false;
   loadWords("copro_data", m_coproData, 0, false);
-  ROM nvram = rom_set.get_rom("default_nvram");
+  ROM nvram = rom_set.GetROM("default_nvram");
   m_defaultNVRAM.assign(nvram.size, 0);
   if (nvram.size)
     nvram.CopyTo(m_defaultNVRAM.data(), nvram.size);
@@ -1749,7 +1755,7 @@ Result CModel1::Init(const Game &game, const ROMSet &rom_set)
   // itself
   if (m_game.netboard_present)
     m_comm.Init(m_server, m_config["AddressOut"].ValueAs<std::string>(), (uint16_t) m_config["PortOut"].ValueAs<unsigned>(),
-                m_config["Model1CommFrameSync"].ValueAsDefault<bool>(false));
+                m_config["NetFrameSync"].ValueAsDefault<bool>(true));
   m_coproRAM.assign(0x2000, 0);
 
   m_ioBus.board = this;
@@ -1766,12 +1772,12 @@ Result CModel1::Init(const Game &game, const ROMSet &rom_set)
   m_geometry.AttachMemory(m_displayList0.data(), m_displayList1.data(), m_polyROM.data(), (uint32_t) m_polyROM.size(), m_paletteRAM.data(), m_colorXlat.data());
 
   // Sound board, linked through the UARTs
-  ROM soundProgram = rom_set.get_rom("sound_program");
-  ROM mpcm1 = rom_set.get_rom("mpcm1");
-  ROM mpcm2 = rom_set.get_rom("mpcm2");
+  ROM soundProgram = rom_set.GetROM("sound_program");
+  ROM mpcm1 = rom_set.GetROM("mpcm1");
+  ROM mpcm2 = rom_set.GetROM("mpcm2");
   if (soundProgram.size)
   {
-    m_soundBoard = std::make_unique<CModel1SoundBoard>(m_config);
+    m_soundBoard = std::make_unique<CModel1SoundBoard>(m_config, GetNativeRefreshRateHz());
     // The board keeps pointers to the sample ROMs
     m_sampleROM1.assign(0x400000, 0);
     m_sampleROM2.assign(0x400000, 0);
@@ -1801,7 +1807,7 @@ Result CModel1::Init(const Game &game, const ROMSet &rom_set)
 
   // Digital Sound Board (Star Wars Arcade): the Z80 MPEG board, the same as
   // Model 3's DSB1. As in MAME, it receives everything the sound 68K sends.
-  ROM mpegProgram = rom_set.get_rom("mpeg_program");
+  ROM mpegProgram = rom_set.GetROM("mpeg_program");
   if (mpegProgram.size && m_soundBoard)
   {
     if (game.mpeg_board != Game::MPEG_BOARD_DSB1)
@@ -1811,7 +1817,7 @@ Result CModel1::Init(const Game &game, const ROMSet &rom_set)
       m_dsbProgram.assign(128 * 1024, 0);
       m_dsbMPEG.assign(16 * 0x100000, 0);
       mpegProgram.CopyTo(m_dsbProgram.data(), m_dsbProgram.size());
-      ROM mpegMusic = rom_set.get_rom("mpeg_music");
+      ROM mpegMusic = rom_set.GetROM("mpeg_music");
       if (mpegMusic.size)
         mpegMusic.CopyTo(m_dsbMPEG.data(), std::min<size_t>(mpegMusic.size, m_dsbMPEG.size()));
       m_dsb = std::make_unique<CDSB1>(m_config);
@@ -1823,7 +1829,7 @@ Result CModel1::Init(const Game &game, const ROMSet &rom_set)
   m_uart.OnRxRdy = [this](bool) { SoundReady(); };
   m_uart.OnTxRdy = [this](bool) { SoundReady(); };
 
-  m_softwareRender = m_config["Model1SoftwareRender"].ValueAsDefault<bool>(false);
+  m_softwareRender = m_config["SoftwareRendering"].ValueAsDefault<bool>(false);
   m_useGeometrizer = !m_config["HighLevelGeometrizer"].ValueAsDefault<bool>(true);
   if (const char *geo = getenv("SUPERMODEL_MODEL1_GEOMETRIZER"))
     m_useGeometrizer = atoi(geo) != 0;
@@ -1834,8 +1840,6 @@ Result CModel1::Init(const Game &game, const ROMSet &rom_set)
     m_useGeometrizer = false;
   }
   m_logIO = m_config["Model1LogIO"].ValueAsDefault<bool>(false) || getenv("SUPERMODEL_MODEL1_LOGIO") != nullptr;
-  if (getenv("SUPERMODEL_MODEL1_SOFTWARE"))
-    m_softwareRender = true;
   if (const char *freeze = getenv("SUPERMODEL_MODEL1_FREEZE"))
     m_freezeAfterFrames = atoi(freeze);
   if (const char *range = getenv("SUPERMODEL_MODEL1_DISASM"))

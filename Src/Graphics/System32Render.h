@@ -26,7 +26,7 @@
  * frame buffers at the output resolution, and mixes them with the tilemap
  * layers (drawn by CSystem32Video at the native resolution and upscaled) in a
  * shader that does what the hardware's mixer does. With
- * System32SoftwareRender, CSystem32Video mixes the frame itself and it is
+ * SoftwareRendering, CSystem32Video mixes the frame itself and it is
  * shown as an image.
  *
  * The System Multi 32's two screens are drawn side by side, each with its own
@@ -97,7 +97,7 @@ public:
     bool                  valid = false;
     int                   screens = 1;    // 2: the Multi 32's, side by side
     const GPUFrame       *gpu[2] = {};    // each screen drawn by the GPU, or
-    std::vector<uint32_t> softwareImage;  // the complete image (System32SoftwareRender, both screens), 0xAARRGGBB
+    std::vector<uint32_t> softwareImage;  // the complete image (SoftwareRendering, both screens), 0xAARRGGBB
     unsigned softwareWidth = 320, softwareHeight = 224;
     bool flipY = false;                   // the picture upside down (MAME's ORIENTATION_FLIP_Y: Holosseum)
   };
@@ -140,11 +140,12 @@ private:
   unsigned m_totalXPixels = 0, m_totalYPixels = 0;
   GLuint m_aaTarget = 0;
   UpscaleMode m_upscaleMode = UpscaleMode::Nearest;   // tilemap layer and sprite filtering
+  bool m_sharp = false;                   // UpscaleMode nearest: sharp (not SUPERMODEL_SYSTEM32_EXACT)
   bool m_ready = false;
   std::string m_dumpFile;
   GLuint m_imageVAO = 0;                  // (no attributes: the shaders make a quad covering the viewport)
 
-  // System32SoftwareRender: the image
+  // SoftwareRendering: the image
   GLSLShader m_imageShader;
   GLuint     m_softwareTexture = 0;
   unsigned   m_softwareWidth = 0, m_softwareHeight = 0;   // its size

@@ -70,6 +70,7 @@
 #include <cstring>
 #include <cstdarg>
 #include <memory>
+#include <optional>
 #include <vector>
 #include <algorithm>
 #include <GL/glew.h>
@@ -110,11 +111,14 @@
 #include "Model1/Model1.h"
 #include "Model2/Model2.h"
 #include "System32/System32.h"
+#include "NamcoSystem22/NamcoSystem22.h"
 #include "Graphics/Model1Render.h"
 #include "Graphics/System32Render.h"
+#include "Graphics/NamcoSystem22Render.h"
 #include "Graphics/IRender2D.h"
 #include "OSD/Audio.h"
 #include "OSD/ConsoleInput.h"
+#include "OSD/RefreshRate.h"
 #include "Graphics/New3D/VBO.h"
 #include "Graphics/SuperAA.h"
 #include "Sound/MPEG/MpegAudio.h"
@@ -153,10 +157,10 @@ static RemoteSlotManager s_remoteSlotMgr;
  Global Run-time Config
 ******************************************************************************/
 
-static const std::string s_analysisPath = Util::Format() << FileSystemPath::GetPath(FileSystemPath::Analysis);
 static std::string s_configFilePath = Util::Format() << FileSystemPath::GetPath(FileSystemPath::Config) << "Supermodel.ini";
 static std::string s_nvramSuffix;
 static const std::string s_gameXMLFilePath = Util::Format() << FileSystemPath::GetPath(FileSystemPath::Config) << "Games.xml";
+static const std::string s_gameXMLOverlayPath = Util::Format() << FileSystemPath::GetPath(FileSystemPath::Config) << "Overlays";
 static const std::string s_musicXMLFilePath = Util::Format() << FileSystemPath::GetPath(FileSystemPath::Config) << "Music.xml";
 static const std::string s_logFilePath = Util::Format() << FileSystemPath::GetPath(FileSystemPath::Log) << "Supermodel.log";
 
@@ -374,11 +378,9 @@ void RelaunchHidden(int argc, char **argv)
 // This also allows you to set a totally custom refresh rate. Apparently you can drive most monitors at
 // 57.5fps with no issues. Anyway this code will automatically pick up your custom refresh rate, and set it if it exists.
 // If it doesn't exist, then it'll probably just default to 60 or whatever your refresh rate is.
-static void SetFullScreenRefreshRate()
+static void SetFullScreenRefreshRate(double refreshRateHz)
 {
-  float refreshRateHz = std::abs(s_runtime_config["RefreshRate"].ValueAs<float>());
-
-  if (refreshRateHz > 57.f && refreshRateHz < 58.f)
+  if (refreshRateHz > 57.0 && refreshRateHz < 58.0)
   {
 
     int display_in_use = 0; /* Only using first display */
@@ -406,7 +408,7 @@ static void SetFullScreenRefreshRate()
           int result = SDL_SetWindowDisplayMode(s_window, &mode); // both are totally non standard frequencies and shouldn't be set incorrectly
           if (result == 0)
           {
-            printf("Custom fullscreen mode set: %ix%i@57.524 Hz\n", mode.w, mode.h);
+            printf("Custom fullscreen mode set: %ix%i@%d Hz\n", mode.w, mode.h, mode.refresh_rate);
           }
           break;
         }
@@ -796,6 +798,7 @@ void Screenshot()
 
 #include "Model3/Model3GraphicsState.h"
 #include "OSD/SDL/PolyAnalysis.h"
+#include <filesystem>
 #include <fstream>
 
 static std::string s_gfxStatePath;
@@ -803,14 +806,7 @@ static const std::string k_gfxAnalysisPath = "GraphicsAnalysis/";
 
 static std::string GetFileBaseName(const std::string &file)
 {
-  std::string base = file;
-  size_t pos = file.find_last_of('/');
-  if (pos != std::string::npos)
-    base = file.substr(pos + 1);
-  pos = file.find_last_of('\\');
-  if (pos != std::string::npos)
-    base = file.substr(pos + 1);
-  return base;
+  return std::filesystem::path(file).filename().string();
 }
 
 static void TestPolygonHeaderBits(IEmulator *Emu)
@@ -1971,11 +1967,10 @@ void EndFrameVideo()
 
 static uint64_t s_perfCounterFrequency = 0;
 
-static uint64_t GetDesiredRefreshRateMilliHz()
+static uint64_t GetDesiredRefreshRateMilliHz(double refreshRateHz)
 {
   // The refresh rate is expressed as mHz (millihertz -- Hz * 1000) in order to
   // be expressable as an integer. E.g.: 57.524 Hz -> 57524 mHz.
-  float refreshRateHz = std::abs(s_runtime_config["RefreshRate"].ValueAs<float>());
   uint64_t refreshRateMilliHz = uint64_t(1000.0 * refreshRateHz);
   return refreshRateMilliHz;
 }
@@ -2137,6 +2132,8 @@ static IRender2D *CreateRender2D(IEmulator *Emu)
     return new CModel1Render();
   if (dynamic_cast<CSystem32 *>(Emu))
     return new CSystem32Render();
+  if (dynamic_cast<CNamcoSystem22 *>(Emu))
+    return new CNamcoSystem22Render();
   return new CRender2D(s_runtime_config);
 }
 
@@ -2166,13 +2163,17 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
 int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *Inputs, COutputs *Outputs)
 {
 #endif // SUPERMODEL_DEBUGGER
-  std::string initialState = s_runtime_config["InitStateFile"].ValueAs<std::string>();
+  std::string initialState = FileSystemPath::Native(s_runtime_config["InitStateFile"].ValueAs<std::string>());
   uint64_t prevFPSTicks;
   unsigned fpsFramesElapsed;
   bool gameHasLightguns = false;
   bool quit = false;
   bool paused = false;
   bool dumpTimings = false;
+
+  // The frame limiter and the fullscreen mode read the rate once
+  const double refreshRateHz = RefreshRate::GetHz(s_runtime_config, Model3->GetNativeRefreshRateHz());
+  InfoLog("Refresh rate: %g Hz (system's own rate: %g Hz).", refreshRateHz, Model3->GetNativeRefreshRateHz());
 
   // Initialize and load ROMs
   BOOT_TIME("Supermodel() start");
@@ -2255,7 +2256,7 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
     }
   }
 
-  SetFullScreenRefreshRate();
+  SetFullScreenRefreshRate(refreshRateHz);
 
   bool stretch = s_runtime_config["Stretch"].ValueAs<bool>();
   bool fullscreen = s_runtime_config["FullScreen"].ValueAs<bool>();
@@ -2294,7 +2295,7 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
   // Frame timing
   s_perfCounterFrequency = SDL_GetPerformanceFrequency();
   bool frameInterpolation120 = s_runtime_config["FrameInterpolation120"].ValueAsDefault<bool>(false);
-  uint64_t perfCountPerFrame = s_perfCounterFrequency * 1000 / GetDesiredRefreshRateMilliHz();
+  uint64_t perfCountPerFrame = s_perfCounterFrequency * 1000 / GetDesiredRefreshRateMilliHz(refreshRateHz);
   if (frameInterpolation120)
   {
     perfCountPerFrame /= 2; // Target 120fps period (half of the 60fps frame period)
@@ -3680,6 +3681,7 @@ static Result ConfigureInputs(CInputs *Inputs, Util::Config::Node *fileConfig, U
 // Print game list
 static void PrintGameList(const std::string &xml_file, const std::map<std::string, Game> &games)
 {
+  puts("");
   if (games.empty())
   {
     puts("No games defined.");
@@ -3702,6 +3704,58 @@ static void PrintGameList(const std::string &xml_file, const std::map<std::strin
   }
 }
 
+// Print the patch sets of all games, or of one game if game_name is not empty
+static bool PrintPatchSets(const std::string &xml_file, const std::string &overlay_dir, const std::map<std::string, Game> &games, const std::string &game_name)
+{
+  puts("");
+  std::vector<const Game *> listed;
+  if (!game_name.empty())
+  {
+    auto it = games.find(game_name);
+    if (it == games.end())
+    {
+      ErrorLog("Cannot list patch sets: '%s' is not defined in %s.", game_name.c_str(), xml_file.c_str());
+      return true;
+    }
+    if (it->second.patch_sets.empty())
+    {
+      printf("'%s' has no patch sets.\n", game_name.c_str());
+      return false;
+    }
+    listed.push_back(&it->second);
+  }
+  else
+  {
+    for (auto &v: games)
+    {
+      if (!v.second.patch_sets.empty())
+        listed.push_back(&v.second);
+    }
+    if (listed.empty())
+    {
+      printf("No patch sets defined in %s or the overlays in %s.\n", xml_file.c_str(), overlay_dir.c_str());
+      return false;
+    }
+  }
+
+  size_t name_width = 0;
+  for (const Game *game: listed)
+  {
+    for (auto &patch_set: game->patch_sets)
+      name_width = (std::max)(name_width, patch_set.name.length());
+  }
+
+  printf("Patch sets defined in %s and the overlays in %s:\n", xml_file.c_str(), overlay_dir.c_str());
+  for (const Game *game: listed)
+  {
+    puts("");
+    printf("    %s (%s)\n", game->name.c_str(), game->title.c_str());
+    for (auto &patch_set: game->patch_sets)
+      printf("      %-*s  %-3s  %s\n", int(name_width), patch_set.name.c_str(), patch_set.default_on ? "on" : "off", patch_set.description.c_str());
+  }
+  return false;
+}
+
 static void LogConfig(const Util::Config::Node &config)
 {
   InfoLog("Runtime configuration:");
@@ -3720,9 +3774,13 @@ Util::Config::Node DefaultConfig()
   Util::Config::Node config("Global");
 
   config.Set("GameXMLFile", s_gameXMLFilePath);
+  config.Set("GameXMLOverlayDirectory", s_gameXMLOverlayPath);
   config.Set("InitStateFile", "");
   config.Set("HideCMD", false, "");
   config.Set<std::string>("Dir", "", "C:/Roms", "", "");
+  // Changes to the game's default patch sets. The GUI shows it with its own
+  // controls, because the patch sets depend on the game: no tab has this group.
+  config.Set<std::string>("Patches", "", "Patches", "", "");
   // CModel3
   config.Set<std::string>("Title", "Supermodel - PonMi", "Video", "", "");
   config.Set("true-ar", false, "Video");
@@ -3764,6 +3822,7 @@ Util::Config::Node DefaultConfig()
   // Platform-specific/UI
   config.Set("New3DEngine", true, "Video");
   config.Set("QuadRendering", false, "Video");
+  config.Set("SoftwareRendering", false);  // for debugging: not in the GUI, no command-line option
   config.Set("XResolution", 496, "Video");
   config.Set("YResolution", 384, "Video");
   config.SetEmpty("WindowXPosition");
@@ -3778,7 +3837,7 @@ Util::Config::Node DefaultConfig()
   config.Set("WideBackground", false, "Video");
   config.Set("VSync", true, "Video");
   config.Set("Throttle", true, "Video");
-  config.Set("RefreshRate", 60.0f, "Video", 0.0f, 0.0f, {57.52416f, 60.f});
+  config.Set("RefreshRate", RefreshRate::DEFAULT_HZ, "Video", 0.0f, 0.0f, {RefreshRate::NATIVE, 57.52416f, 60.f});
   config.Set("ShowFrameRate", false, "Video");
   config.Set("Crosshairs", int(0), "Video", 0, 0, {0, 1, 2, 3});
   config.Set<std::string>("CrosshairStyle", "vector", "Video", "", "", {"bmp", "vector"});
@@ -3813,12 +3872,19 @@ Util::Config::Node DefaultConfig()
   config.Set("SDLVibrateMax", 100, "ForceFeedback", 0, 100);
   config.Set("SDLConstForceThreshold", 30, "ForceFeedback", 0, 100);
 #endif
-  // NetBoard
+  // Network. PortIn is the port of the network server (links between machines
+  // and PRO-1000 SCSI TCP bridge). PortOut and AddressOut give the next
+  // machine of the link.
   config.Set("Network", false, "Network");
   config.Set("SimulateNet", true, "Network");
+  config["SimulateNet"].GetValue()->GetValueRange()->SetNote("Model 3 only");
   config.Set("PortIn", unsigned(NetProtocol::DEFAULT_PORT), "Network");
   config.Set("PortOut", unsigned(1971), "Network");
   config.Set<std::string>("AddressOut", "127.0.0.1", "Network", "", "");
+  // Linked machines wait for each other at each frame. Model 3's net board
+  // always waits.
+  config.Set("NetFrameSync", true, "Network");
+  config["NetFrameSync"].GetValue()->GetValueRange()->SetNote("Model 1, Model 2, System 32 and System 22 only");
   config.Set("Streaming", false, "Network");
   config.Set<std::string>("Decoder", "H265", "Network", "", "");
   config.Set<std::string>("Decorder", "H265", "Network", "", "");
@@ -4120,8 +4186,13 @@ static void Help(void)
   puts("");
   puts("General Options:");
   puts("  -?, -h, -help, --help   Print this help text");
-  puts("  -print-games            List supported games and quit");
+  puts("  -version, --version     Print the version and quit");
+  puts("  -list-games             List supported games and quit");
+  puts("  -list-patches[=<game>]  List ROM patch sets and quit");
+  puts("  -output-dat=<file>      Write a DAT file for ROM auditing tools and quit");
   printf("  -game-xml-file=<file>   ROM set definition file [Default: %s]\n", s_gameXMLFilePath.c_str());
+  puts("  -game-xml-overlay-dir=<dir>");
+  printf("                          ROM set definition overlays [Default: %s]\n", s_gameXMLOverlayPath.c_str());
   printf("  -log-output=<outputs>   Log output destination(s) [Default: %s]\n", s_logFilePath.c_str());
   puts("  -log-level=<level>      Logging threshold [Default: info]");
   puts("");
@@ -4135,6 +4206,7 @@ static void Help(void)
   puts("  -gpu-multi-threaded     Run graphics rendering in separate thread [Default]");
   puts("  -no-gpu-thread          Run graphics rendering in main thread");
   puts("  -load-state=<file>      Load save state after starting");
+  puts("  -patches=<list>         Turn optional ROM patch sets on (+name) or off (-name)");
   puts("");
   puts("Video Options:");
   puts("  -res=<x>,<y>            Resolution [Default: 496,384]");
@@ -4152,7 +4224,8 @@ static void Help(void)
   puts("  -no-throttle            Disable frame rate lock");
   puts("  -vsync                  Lock to vertical refresh rate [Default]");
   puts("  -no-vsync               Do not lock to vertical refresh rate");
-  puts("  -true-hz                Use true Model 3 refresh rate of 57.524 Hz");
+  puts("  -true-hz                Use the original system refresh rate (57.524 Hz on");
+  puts("                          Model 1/2/3, 60 Hz on System 32)");
   puts("  -true-ar                AspectRetio 4:3 [512*384]");
   puts("  -show-fps               Display frame rate in window title bar");
   puts("  -crosshairs=<n>         Crosshairs configuration for gun games:");
@@ -4182,10 +4255,20 @@ static void Help(void)
   puts("");
 #ifdef NET_BOARD
   puts("Net Options:");
-  puts("  -no-net                 Disable net board [Default]");
-  puts("  -net                    Enable net board");
-  puts("  -simulate-netboard      Simulate the net board [Default]");
-  puts("  -emulate-netboard       Emulate the net board (requires -no-threads)");
+  puts("  -no-net                 Do not link machines [Default]");
+  puts("  -net                    Link machines (Model 3 net board, Model 1, Model 2");
+  puts("                          and System 32 communication boards, System 22 link)");
+  puts("  -simulate-netboard      Simulate the net board (Model 3 only) [Default]");
+  puts("  -emulate-netboard       Emulate the net board (Model 3 only; requires");
+  puts("                          -no-threads)");
+  printf("  -port=<n>, -port-in=<n> TCP port of this machine (links and PRO-1000)\n"
+         "                          [Default: %u]\n", defaultConfig["PortIn"].ValueAs<unsigned>());
+  printf("  -port-out=<n>           TCP port of the next machine [Default: %u]\n", defaultConfig["PortOut"].ValueAs<unsigned>());
+  printf("  -address-out=<addr>     Address of the next machine [Default: %s]\n", defaultConfig["AddressOut"].ValueAs<std::string>().c_str());
+  puts("  -net-frame-sync         Linked machines wait for each other at each frame");
+  puts("                          [Default]");
+  puts("  -no-net-frame-sync      Linked machines do not wait for each other (not");
+  puts("                          for Model 3, which always waits)");
   puts("");
 #endif
   puts("Input Options:");
@@ -4218,7 +4301,8 @@ struct ParsedCommandLine
   std::vector<std::string> rom_files;
   bool error = false;
   bool print_help = false;
-  bool print_games = false;
+  bool list_games = false;
+  std::optional<std::string> list_patches;  // empty string: all games
   std::string output_dat;
   bool print_gl_info = false;
   bool config_inputs = false;
@@ -4248,6 +4332,8 @@ static ParsedCommandLine ParseCommandLine(int argc, char **argv)
   ParsedCommandLine cmd_line;
   static const std::map<std::string, std::string> valued_options{// -option=value
                                                                  {"-game-xml-file", "GameXMLFile"},
+                                                                 {"-game-xml-overlay-dir", "GameXMLOverlayDirectory"},
+                                                                 {"-patches", "Patches"},
                                                                  {"-load-state", "InitStateFile"},
                                                                  {"-ppc-frequency", "PowerPCFrequency"},
                                                                  {"-crosshairs", "Crosshairs"},
@@ -4312,6 +4398,8 @@ static ParsedCommandLine ParseCommandLine(int argc, char **argv)
       {"-no-net", {"Network", false}},
       {"-simulate-netboard", {"SimulateNet", true}},
       {"-emulate-netboard", {"SimulateNet", false}},
+      {"-net-frame-sync", {"NetFrameSync", true}},
+      {"-no-net-frame-sync", {"NetFrameSync", false}},
 #endif
       {"-no-force-feedback", {"ForceFeedback", false}},
       {"-force-feedback", {"ForceFeedback", true}},
@@ -4365,10 +4453,14 @@ static ParsedCommandLine ParseCommandLine(int argc, char **argv)
       // Fell through -- handle special cases
       if (arg == "-?" || arg == "-h" || arg == "-help" || arg == "--help")
         cmd_line.print_help = true;
-      else if (arg == "-print-games")
-        cmd_line.print_games = true;
+      else if (arg == "-list-games" || arg == "-print-games")   // -print-games: the old name
+        cmd_line.list_games = true;
+      else if (arg == "-list-patches")
+        cmd_line.list_patches = "";
+      else if (arg.find("-list-patches=") == 0)
+        cmd_line.list_patches = arg.substr(arg.find('=') + 1);
       else if (arg.find("-output-dat=") == 0)
-        cmd_line.output_dat = arg.substr(arg.find('=') + 1);
+        cmd_line.output_dat = FileSystemPath::Native(arg.substr(arg.find('=') + 1));
       else if (arg == "-output-dat")
       {
         ErrorLog("'-output-dat' requires a file name.");
@@ -4606,7 +4698,7 @@ static ParsedCommandLine ParseCommandLine(int argc, char **argv)
       }
 
       else if (arg == "-true-hz")
-        cmd_line.config.Set("RefreshRate", 57.524158f);
+        cmd_line.config.Set("RefreshRate", RefreshRate::NATIVE);
       else if (arg == "-true-ar")
         cmd_line.config.Set("true-ar", true);
       else if (arg == "-print-gl-info")
@@ -4641,7 +4733,7 @@ static ParsedCommandLine ParseCommandLine(int argc, char **argv)
       }
     }
     else
-      cmd_line.rom_files.emplace_back(arg);
+      cmd_line.rom_files.emplace_back(FileSystemPath::Native(arg));
   }
   return cmd_line;
 }
@@ -4888,7 +4980,7 @@ int main(int argc, char **argv)
   }
 
   bool loadGUI = false;
-  if (argc <= 1 || (cmd_line.rom_files.empty() && !cmd_line.print_help && !cmd_line.print_games && !cmd_line.print_gl_info && !cmd_line.config_inputs && !cmd_line.print_inputs))
+  if (argc <= 1 || (cmd_line.rom_files.empty() && !cmd_line.print_help && !cmd_line.list_games && !cmd_line.list_patches.has_value() && cmd_line.output_dat.empty() && !cmd_line.print_gl_info && !cmd_line.config_inputs && !cmd_line.print_inputs))
     loadGUI = true;
 
   if (loadGUI)
@@ -5136,10 +5228,11 @@ int main(int argc, char **argv)
 #ifdef DEBUG
   s_gfxStatePath.assign(cmd_line.gfx_state);
 #endif
-  bool print_games = cmd_line.print_games;
+  bool list_games = cmd_line.list_games;
+  bool list_patches = cmd_line.list_patches.has_value();
   bool output_dat = !cmd_line.output_dat.empty();
   bool rom_specified = !cmd_line.rom_files.empty();
-  if (!rom_specified && !print_games && !output_dat && !cmd_line.config_inputs && !cmd_line.print_inputs)
+  if (!rom_specified && !list_games && !list_patches && !output_dat && !cmd_line.config_inputs && !cmd_line.print_inputs)
   {
     ErrorLog("No ROM file specified.");
     return 0;
@@ -5157,15 +5250,18 @@ int main(int argc, char **argv)
     Util::Config::FromINIFile(&fileConfig, s_configFilePath);
     Util::Config::MergeINISections(&fileConfigWithDefaults, DefaultConfig(), fileConfig); // apply .ini file's global section over defaults
     Util::Config::MergeINISections(&config3, fileConfigWithDefaults, cmd_line.config);    // apply command line overrides
-    if (rom_specified || print_games || output_dat)
+    if (rom_specified || list_games || list_patches || output_dat)
     {
-      std::string xml_file = config3["GameXMLFile"].ValueAs<std::string>();
-      GameLoader loader(xml_file);
-      if (print_games)
+      std::string xml_file = FileSystemPath::Native(config3["GameXMLFile"].ValueAs<std::string>());
+      std::string overlay_dir = FileSystemPath::Native(config3["GameXMLOverlayDirectory"].ValueAs<std::string>());
+      GameLoader loader(xml_file, overlay_dir);
+      if (list_games)
       {
         PrintGameList(xml_file, loader.GetGames());
         return 0;
       }
+      if (list_patches)
+        return PrintPatchSets(xml_file, overlay_dir, loader.GetGames(), *cmd_line.list_patches) ? 1 : 0;
       if (output_dat)
       {
         if (WriteDATFile(cmd_line.output_dat, loader))
@@ -5194,6 +5290,8 @@ int main(int argc, char **argv)
   if (s_slotChosenTick)
     NetlinkTime("config merged");
   LogConfig(s_runtime_config);
+  if (rom_specified)
+    GameLoader::ApplyPatchSets(&rom_set, game, s_runtime_config["Patches"].ValueAs<std::string>());
   if (s_slotChosenTick)
     NetlinkTime("config logged");
 
@@ -5645,6 +5743,8 @@ int main(int argc, char **argv)
     Model3 = new CModel2(s_runtime_config, Inputs, Outputs, netServer);
   else if (game.platform == Game::PLATFORM_SYSTEM32)
     Model3 = new CSystem32(s_runtime_config, Inputs, Outputs, netServer);
+  else if (game.platform == Game::PLATFORM_NAMCOSYSTEM22)
+    Model3 = new CNamcoSystem22(s_runtime_config, Inputs, Outputs, netServer);
   else
     Model3 = new CModel3(s_runtime_config, Inputs, Outputs, netServer);
 

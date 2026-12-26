@@ -111,6 +111,11 @@ public:
     return m_game;
   }
 
+  double GetNativeRefreshRateHz(void) const override
+  {
+    return 57.524160;   // Model 3
+  }
+
   void AttachRenderers(IRender2D *render2D, IRender3D *render3D, SuperAA* superAA) override
   {
     m_tileGen.AttachRenderer(dynamic_cast<CRender2D *>(render2D));
@@ -127,13 +132,13 @@ public:
     if (Result::OKAY != m_real3D.Init(m_vrom.get(), this, &m_irq, CIRQ::NMI, Real3DConfig::Model3(game.stepping)))
       return Result::FAIL;
     m_game = game;
-    if (rom_set.get_rom("vrom").size <= 32*0x100000)
+    if (rom_set.GetROM("vrom").size <= 32*0x100000)
     {
-      rom_set.get_rom("vrom").CopyTo(&m_vrom.get()[0], 32*100000);
-      rom_set.get_rom("vrom").CopyTo(&m_vrom.get()[32*0x100000], 32*0x100000);
+      rom_set.GetROM("vrom").CopyTo(&m_vrom.get()[0], 32*100000);
+      rom_set.GetROM("vrom").CopyTo(&m_vrom.get()[32*0x100000], 32*0x100000);
     }
     else
-      rom_set.get_rom("vrom").CopyTo(m_vrom.get(), 64*0x100000);
+      rom_set.GetROM("vrom").CopyTo(m_vrom.get(), 64*0x100000);
     return Result::OKAY;
   }
 

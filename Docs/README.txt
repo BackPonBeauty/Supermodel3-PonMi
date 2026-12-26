@@ -105,6 +105,9 @@ directories should be created:
     Config/Supermodel.ini   Configuration file containing default input
                             settings.
     Config/Games.xml        Game and ROM set definitions.
+    Config/Overlays/        Directory for overlays of Games.xml: files that
+                            add ROM patches to one game. Each file is named
+                            after its ROM set (for example, srally2.xml).
     NVRAM/                  Directory where NVRAM contents will be saved.
     ROMs/                   Directory conveniently included (but not required)
                             for placing ROM sets.
@@ -266,8 +269,10 @@ no impact on performance except when the frame rate exceeds 60 FPS on fast
 systems.  Frame rate limiting can be disabled with the '-no-throttle' option.
 Some video drivers may continue to lock to the refresh rate.
 
-The actual Model 3 refresh rate is 57.524 Hz.  The '-true-hz' option will switch
-to this rate.
+The original refresh rate is 57.524 Hz on Model 1, Model 2 and Model 3, and 60 Hz
+on System 32.  The '-true-hz' option, or RefreshRate = 0 in the configuration
+file, will switch to the original rate of the system.  RefreshRate can also be
+set to a rate from 50 to 120 Hz.
 
 To change the resolution, use the '-res' command line option.  For full screen
 mode, use '-fullscreen'.  For example, to set a full screen 1920x1080 mode,
@@ -947,7 +952,7 @@ be used to tune Supermodel on a game-by-game basis.  Global settings must be
 placed in the 'Global' section and game-specific settings in sections named
 after the ROM sets.  ROM sets must be typed in lower case and use the MAME
 (http://www.mamedev.org) naming convention.  They can be obtained by running
-'supermodel -print-games'.
+'supermodel -list-games'.
 
 Input mappings are special.  They are only read from the 'Global' section!
 
@@ -1185,7 +1190,7 @@ not.  All options are case sensitive.
 
     ----------------
 
-    Option:         -print-games
+    Option:         -list-games
 
     Description:    Lists all supported ROM sets.  Not all supported ROM sets
                     are playable yet.
@@ -1495,6 +1500,19 @@ All settings are case sensitive.
 
     ----------------
 
+    Name:           SoftwareRendering
+
+    Argument:       Boolean value (true or false).
+
+    Description:    If true, each frame is drawn in software instead of with
+                    OpenGL.  This is slow, and is intended for debugging: the
+                    software renderer is the reference for the OpenGL renderer.
+                    Applies to Model 1, Model 2, System 32, and System 22
+                    only.  The default is false.  There is no command line
+                    option for this setting, and the GUI does not show it.
+
+    ----------------
+
     Name:           EmulateDSB
 
     Argument:       Integer.
@@ -1709,6 +1727,16 @@ All settings are case sensitive.
 
     Description:    Mappings for the 'Desert Tank' gun buttons.  Can only be
                     set in the 'Global' section.
+
+    ----------------
+
+    Name:           InputGunPedal
+
+    Argument:       String.
+
+    Description:    Mapping for the light gun's foot pedal ('Time Crisis').
+                    Hold it to leave cover; release it to hide and reload.
+                    Can only be set in the 'Global' section.
 
     ----------------
 
@@ -2251,6 +2279,7 @@ Copyright (c) David Haywood
 Copyright (c) ElSemi
 Copyright (c) Ernesto Corvi
 Copyright (c) Farfetch'd
+Copyright (c) Karl Stenerud
 Copyright (c) Matthew Daniels
 Copyright (c) Miguel Angel Horna
 Copyright (c) Morten Shearman Kirkegaard
@@ -2260,6 +2289,7 @@ Copyright (c) R. Belmont
 Copyright (c) Robbbert
 Copyright (c) Samuel Neves
 Copyright (c) smf
+Copyright (c) Tony La Porta
 Copyright (c) Ville Linde
 All rights reserved.
 

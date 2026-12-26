@@ -1,4 +1,5 @@
-﻿#include "SDLIncludes.h"
+﻿#include "OSD/FileSystemPath.h"
+#include "SDLIncludes.h"
 #include <GL/glew.h>
 #include <cstring>
 #include <iostream>
@@ -2003,7 +2004,8 @@ std::vector<std::string> RunGUI(const std::string &configPath, Util::Config::Nod
     }
     // --- End ---
 
-    GameLoader loader(config["GameXMLFile"].ValueAs<std::string>());
+    GameLoader loader(FileSystemPath::Native(config["GameXMLFile"].ValueAs<std::string>()),
+                      FileSystemPath::Native(config["GameXMLOverlayDirectory"].ValueAs<std::string>()));
     auto &games = loader.GetGames();
 
     bool saveSettings = true, running = true, exit = false, exitLaunch = false;
