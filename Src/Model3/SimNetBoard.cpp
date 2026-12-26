@@ -1330,6 +1330,8 @@ bool CSimNetBoard::CloneTakeRecord(const char* rec)
 			g_satClone.inpLast[p] = g_satClone.inp[p][g_satClone.inpCnt[p] - 1];
 	}
 	g_satClone.haveInputs = true;
+	const uint32_t sb = ((uint32_t)at(24) << 24) | ((uint32_t)at(25) << 16) | ((uint32_t)at(26) << 8) | at(27);
+	g_satClone.sbWord = (sb >> 16) == 0x5342u ? sb : 0;	// 12/26
 	// 11/23 netlink: the latency display - what the node read changes when our pad's change has gone round
 	if (m_netlinkClient && !m_netlinkWatch)
 		NetlinkLatencyInputPlayed((uint32_t)g_satClone.inpLast[0] | ((uint32_t)g_satClone.inpLast[1] << 8) | ((uint32_t)g_satClone.inpLast[2] << 16));
@@ -1550,4 +1552,9 @@ void CSimNetBoard::PutInputRecord(void)
 		for (int i = 0; i < 4; i++)
 			put(2 + p * 5 + i, g_satInRec.val[p][i]);
 	}
+	// 12/26 (owner: a NETLINK client saw only 4 characters on the start's select): on the select screen the game sends no
+	// link record of ours, so the pick goes with the inputs, which are always sent
+	if (g_satInRec.sbWord)
+		for (int i = 0; i < 4; i++)
+			put(24 + i, (uint8_t)(g_satInRec.sbWord >> (24 - 8 * i)));
 }

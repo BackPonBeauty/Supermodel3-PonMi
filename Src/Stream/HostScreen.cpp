@@ -146,8 +146,6 @@ namespace HostScreen
     { "RYUJI ONLY",                "RyujiOnly",           {}, {}, 0 },
     { "SENCHO ONLY",               "SenchoOnly",          {}, {}, 0 },
     { "P1 SUPERNOVA",              "P1Invincible",        {}, {}, 0 },
-    { "TARGET MARKER",             "AITargetMarker",      {}, {}, 1 },
-    { "ENEMY HUD",                 "EnemyHud",            {}, {}, 1 },
     { "BOSS HP X1",                "BossHPx1",            {}, {}, 0 },
   };
   static int s_tab = 0;                            // 0 = MAIN, 1 = DEVELOP

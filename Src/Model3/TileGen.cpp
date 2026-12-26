@@ -913,10 +913,12 @@ static bool SBTeamReady()
 	}
 	return s > 0;
 }
-static void SBTeamRow(const UINT8 *src, int x, int w, int offR, int offG, int offB, UINT32 *line)
+// mask: the line's window mask (GetLineMask). 12/26 (owner: a face in the sky): after a player joined, the game leaves these tiles in
+// layer 2 and only turns the mask to the sky's layer 3, so the pictures must keep to it as the tiles do
+static void SBTeamRow(const UINT8 *src, int x, int w, int offR, int offG, int offB, int mask, UINT32 *line)
 {
 	for (int i = 0; i < w; i++, src += 3)
-		if (x + i >= 0 && x + i < 496) line[x + i] = 0xFF000000u | ((UINT32) std::clamp(src[2] + offB, 0, 255) << 16) | ((UINT32) std::clamp(src[1] + offG, 0, 255) << 8) | (UINT32) std::clamp(src[0] + offR, 0, 255);
+		if (x + i >= 0 && x + i < 496 && (mask & (1 << (15 - (x + i) / 32)))) line[x + i] = 0xFF000000u | ((UINT32) std::clamp(src[2] + offB, 0, 255) << 16) | ((UINT32) std::clamp(src[1] + offG, 0, 255) << 8) | (UINT32) std::clamp(src[0] + offR, 0, 255);
 }
 void CTileGen::TeamScan(void)
 {
@@ -1170,16 +1172,16 @@ void CTileGen::DrawLine(int line)
 		{
 			const int oR = m_colourOffsetRegs[1].r, oG = m_colourOffsetRegs[1].g, oB = m_colourOffsetRegs[1].b;
 			// 12/22 (owner: THE NEW TEAM for the third set too): SBTeamPic picks the set's picture (sb 1 = 0-3, 2 = 4-7)
-			if (const UINT8 *pic = line < 384 && m_team.own >= 0 ? SBTeamPic(0, m_team.own, g_sbTeam.ownSB) : nullptr) SBTeamRow(&pic[line * 296 * 3], 0, 296, oR, oG, oB, drawLayers[0]);
-			if (const UINT8 *pic = m_team.big && line >= 32 && line < 296 ? SBTeamPic(3, m_team.body[0], m_team.sb[0]) : nullptr) SBTeamRow(&pic[(line - 32) * 208 * 3], 288, 208, oR, oG, oB, drawLayers[0]);
+			if (const UINT8 *pic = line < 384 && m_team.own >= 0 ? SBTeamPic(0, m_team.own, g_sbTeam.ownSB) : nullptr) SBTeamRow(&pic[line * 296 * 3], 0, 296, oR, oG, oB, lineMask, drawLayers[0]);
+			if (const UINT8 *pic = m_team.big && line >= 32 && line < 296 ? SBTeamPic(3, m_team.body[0], m_team.sb[0]) : nullptr) SBTeamRow(&pic[(line - 32) * 208 * 3], 288, 208, oR, oG, oB, lineMask, drawLayers[0]);
 			for (int q = 0; q < m_team.n && m_team.mid; q++)
-			{ const int v = line - m_team.row[q] * 8; if (const UINT8 *pic = v >= 0 && v < 160 ? SBTeamPic(4, m_team.body[q], m_team.sb[q]) : nullptr) SBTeamRow(&pic[v * 128 * 3], 320, 128, oR, oG, oB, drawLayers[0]); }
+			{ const int v = line - m_team.row[q] * 8; if (const UINT8 *pic = v >= 0 && v < 160 ? SBTeamPic(4, m_team.body[q], m_team.sb[q]) : nullptr) SBTeamRow(&pic[v * 128 * 3], 320, 128, oR, oG, oB, lineMask, drawLayers[0]); }
 			for (int q = 0; q < m_team.n && !m_team.big && !m_team.mid; q++)
-			{ const int v = line - m_team.row[q] * 8; if (const UINT8 *pic = v >= 0 && v < 104 ? SBTeamPic(1, m_team.body[q], m_team.sb[q]) : nullptr) SBTeamRow(&pic[v * 112 * 3], 336, 112, oR, oG, oB, drawLayers[0]); }
+			{ const int v = line - m_team.row[q] * 8; if (const UINT8 *pic = v >= 0 && v < 104 ? SBTeamPic(1, m_team.body[q], m_team.sb[q]) : nullptr) SBTeamRow(&pic[v * 112 * 3], 336, 112, oR, oG, oB, lineMask, drawLayers[0]); }
 		}
 		if (i == 0 && m_team.gn && hasLayer[0] && s_teamOk)
 			for (int q = 0; q < m_team.gn; q++)
-			{ const int v = line - m_team.g[q].y * 8; if (v >= 0 && v < 24 && m_team.g[q].body >= 0 && !s_teamPic[2][m_team.g[q].body].empty()) SBTeamRow(&s_teamPic[2][m_team.g[q].body][v * 24 * 3], m_team.g[q].x * 8, 24, m_colourOffsetRegs[0].r, m_colourOffsetRegs[0].g, m_colourOffsetRegs[0].b, drawLayers[0]); }
+			{ const int v = line - m_team.g[q].y * 8; if (v >= 0 && v < 24 && m_team.g[q].body >= 0 && !s_teamPic[2][m_team.g[q].body].empty()) SBTeamRow(&s_teamPic[2][m_team.g[q].body][v * 24 * 3], m_team.g[q].x * 8, 24, m_colourOffsetRegs[0].r, m_colourOffsetRegs[0].g, m_colourOffsetRegs[0].b, lineMask, drawLayers[0]); }
 		if (i == 1 && m_sbSel && hasLayer[1]) SBSelRow(m_vramP, line, m_colourOffsetRegs[1].r, m_colourOffsetRegs[1].g, m_colourOffsetRegs[1].b, drawLayers[1]);
 
 	}

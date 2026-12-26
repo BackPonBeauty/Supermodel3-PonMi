@@ -63,6 +63,7 @@ struct SatCloneState
   // The followed node's inputs for the frame we are about to run (SatInputRecord), replayed by ReadInputs
   bool haveInputs = false;
   uint8_t inpCnt[3] = {}, inp[3][4] = {}, inpIdx[3] = {}, inpLast[3] = { 0xFF, 0xFF, 0xFF };
+  uint32_t sbWord = 0;                      // 12/26: the node's SBChars word (link record +0x2F8) of that same frame, 0 = none
 };
 extern SatCloneState g_satClone;
 
@@ -73,6 +74,7 @@ extern SatCloneState g_satClone;
 struct SatInputRecord
 {
   uint8_t cnt[3] = {}, val[3][4] = {};
+  uint32_t sbWord = 0;                      // 12/26: the node's own SBChars word, record byte 24.. (segment +0x8F8), 0 = none
 };
 extern SatInputRecord g_satInRec;
 constexpr unsigned kSatInputOffset = 0x8E0;

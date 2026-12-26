@@ -15214,6 +15214,9 @@ static void SpikeoutSBCharsTick(UINT8 *ram)
 		const UINT32 w = *(const UINT32 *) &ram[0x140100 + 0x2F8];	// (until the first segment: from the host's state)
 		if ((w >> 16) == 0x5342u) s_pub = (UINT8) (w & 3);
 		const unsigned me = ram[0x10065B ^ 3]; int cell = -1;
+		// 12/26: with the inputs of this very frame (the select screen's segments hold no record of the node)
+		if (const UINT32 sw = g_satClone.sbWord) { s_pub = (UINT8) (sw & 3); cell = (int) ((sw >> 11) & 31) - 1; }
+		else
 		{
 			std::lock_guard<std::mutex> lk(g_spkSegNamesMx);
 			if (g_spkSegNames.seq && me >= 1 && me <= 8 && g_spkSegNames.n[me - 1].ok) { s_pub = g_spkSegNames.n[me - 1].sb; cell = (int) g_spkSegNames.n[me - 1].cell - 1; }
@@ -15233,6 +15236,7 @@ static void SpikeoutSBCharsTick(UINT8 *ram)
 	if (!netClient && (s_sbContRow < 0 || s_sbContDone)) s_pub = s_sbOwn;
 	const bool spectator = g_satClone.on && !netClient;	// the satellite: the followed node's own choice comes with it
 	if (!spectator) *(UINT32 *) &ram[0x140100 + 0x2F8] = 0x53420000u | s_pub | (g_sel8Cell >= 0 && g_sel8Cell < 16 ? (UINT32) (g_sel8Cell + 1) << 11 : 0) | (ram[0x140104 ^ 3] == 4 ? (UINT32) (ram[(0x1A3F00 + ((ram[0x10065B ^ 3] >= 1 && ram[0x10065B ^ 3] <= 8 ? ram[0x10065B ^ 3] - 1 : 0) * 0x4000)) ^ 3] % 4 + 1) << 8 : 0);	// 12/22: bits 8-10 = the body of who plays + 1 (for GAME SELECT's faces)
+	if (!g_satClone.on) g_satInRec.sbWord = *(const UINT32 *) &ram[0x140100 + 0x2F8];	// 12/26: goes to a NETLINK client with this frame's inputs
 	UINT8 sl[8] = {};
 	const unsigned total = ram[0x10065A ^ 3], self = ram[0x10065B ^ 3];
 	if (total < 1 || total > 8 || self < 1 || self > total) sl[0] = s_pub;
