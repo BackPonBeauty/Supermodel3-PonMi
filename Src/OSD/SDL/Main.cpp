@@ -5138,19 +5138,8 @@ int main(int argc, char **argv)
     // named mutex; servers started by the launcher with a ROM never get here, so they stay multi-instance.
     // Checked after the HideCMD relaunch (the first process exits there). (Distribution build: a player must not take
     // several slots.) (11/24 ini Admin = 1 lifted it; removed 11/26, owner.)
-    // Netplay step 2: the host screen is not a client (it takes no slot): one host screen per PC instead
-    if (s_hostAtStart)
-    {
-      HANDLE hostMutex = CreateMutexA(nullptr, FALSE, "Local\\SupermodelPonMi_HostScreen");
-      if (hostMutex && GetLastError() == ERROR_ALREADY_EXISTS)
-      {
-        MessageBoxA(nullptr, "The Supermodel host screen is already running on this PC.", "Supermodel", MB_OK | MB_ICONINFORMATION);
-        CloseHandle(hostMutex);
-        return 0;
-      }
-      // (the handle stays open while this process runs)
-    }
-    else if (false)   // 12/18 (owner): a start without a ROM may run several times too (the "one client per PC" below is off)
+    // 12/26 (owner): the host screens may run several times too (one per PC until now)
+    if (false)   // 12/18 (owner): a start without a ROM may run several times too (the "one client per PC" below is off)
     {
       // 11/23: a client that has just closed (and started us again: back to the lobby) may still hold it for a
       // moment while it exits - look again for up to 3 s before saying another client runs

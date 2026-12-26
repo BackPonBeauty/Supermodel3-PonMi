@@ -73,7 +73,7 @@ namespace HostScreen
   {
     return NameChar(data->EventChar) ? 0 : 1;
   }
-  static char s_password[StreamProto::kMaxPasswordLength + 1] = "";
+  static char s_password[StreamProto::kMaxPasswordLength + 1] = "";   // 12/26 (owner): PASSWORD is off - always empty (public rooms)
   static std::string s_gameName;                  // the chosen game (ROM set name)
   static int  s_netBuffer = 1;                    // frames a client keeps in hand (0 / 1 / 2)
   static bool s_showConsole = false;
@@ -104,6 +104,90 @@ namespace HostScreen
   static bool s_headless = false;                  // HEADLESS BOT/NL
   static bool s_minimize = true;                   // MINIMIZE STREAM
   static int  s_codec = 0, s_encoder = 0;
+
+  // --- 12/26 (owner): the launcher's DEVELOP tab (PonNvram): the game options, the same on every cabinet. Same keys, values
+  // and defaults as there. Not here: ARENA, MULTI RUN, FRIENDLY ATTACK, HIT SPHERES and the logs ---
+  struct DevOption
+  {
+    const char *label;
+    const char *key;                    // the cabinet's setting, and the name in this screen's settings file
+    std::vector<std::string> shown;     // empty: OFF / ON
+    std::vector<std::string> stored;    // empty: OFF / ON = 0 / 1
+    int value;                          // index
+  };
+
+  // from, from + step, ... as "1.0" (count values), after an optional first item
+  static std::vector<std::string> Numbers(double from, double step, int count, const char *first = nullptr)
+  {
+    std::vector<std::string> out;
+    if (first)
+      out.push_back(first);
+    for (int i = 0; i < count; i++)
+    {
+      char s[16];
+      snprintf(s, sizeof(s), "%.1f", from + step * i);
+      out.push_back(s);
+    }
+    return out;
+  }
+
+  static std::vector<DevOption> s_dev = {
+    { "SPIKE JR",                  "SpikeJr",             {}, {}, 0 },
+    { "ELECTRIC THUNDER",          "InfiniteSpecial",     {}, {}, 0 },
+    { "GREAT TYPHOON",             "GreatTyphoon",        {}, {}, 1 },
+    { "FLAMING KOMA (KNOCK UP)",   "EnemyKnockMulY",      Numbers(0.1, 0.1, 20), Numbers(0.1, 0.1, 20), 9 },
+    { "FLAMING KOMA (KNOCK SIDE)", "EnemyKnockMulXZ",     Numbers(0.1, 0.1, 20), Numbers(0.1, 0.1, 20), 9 },
+    { "MOON SOMERSAULT",           "EnemyBounceMul",      Numbers(1.0, 0.1, 11), Numbers(1.0, 0.1, 11), 0 },
+    { "MOON SOMERSAULT (CHEST)",   "EnemyBounceMulChest", Numbers(1.0, 0.5, 19, "AUTO"), Numbers(1.0, 0.5, 19, "0"), 0 },
+    { "PLAYER JUMP",               "PlayerJumpMul",       Numbers(1.0, 0.5, 11), Numbers(1.0, 0.5, 11), 0 },
+    { "BALLERINA THROW (NORAH)",   "NorahBallerina",      {}, {}, 1 },
+    { "FISH POSE (TIMER STOP)",    "TimerStop",           {}, {}, 0 },
+    { "FIRST AID CROSS",           "LifeUpGreen",         { "RED", "GREEN" }, { "0", "1" }, 1 },
+    { "RYUJI ONLY",                "RyujiOnly",           {}, {}, 0 },
+    { "SENCHO ONLY",               "SenchoOnly",          {}, {}, 0 },
+    { "P1 SUPERNOVA",              "P1Invincible",        {}, {}, 0 },
+    { "TARGET MARKER",             "AITargetMarker",      {}, {}, 1 },
+    { "ENEMY HUD",                 "EnemyHud",            {}, {}, 1 },
+    { "BOSS HP X1",                "BossHPx1",            {}, {}, 0 },
+  };
+  static int s_tab = 0;                            // 0 = MAIN, 1 = DEVELOP
+
+  static std::string DevStored(const DevOption &o)
+  {
+    return o.stored.empty() ? (o.value ? "1" : "0") : o.stored[o.value];
+  }
+
+  // Sets an option from the settings file (true = the key is one of these)
+  static bool DevLoad(const std::string &key, const std::string &val)
+  {
+    for (DevOption &o : s_dev)
+    {
+      if (key != o.key)
+        continue;
+      if (o.stored.empty())
+        o.value = atoi(val.c_str()) != 0 ? 1 : 0;
+      else
+        for (size_t i = 0; i < o.stored.size(); i++)
+          if (val == o.stored[i])
+            o.value = (int) i;
+      return true;
+    }
+    return false;
+  }
+
+  // RYUJI ONLY / SENCHO ONLY: one ON turns the other OFF
+  static void DevExclusive(const char *changed)
+  {
+    const char *other = strcmp(changed, "RyujiOnly") == 0 ? "SenchoOnly" : strcmp(changed, "SenchoOnly") == 0 ? "RyujiOnly" : nullptr;
+    if (!other)
+      return;
+    for (const DevOption &o : s_dev)
+      if (strcmp(o.key, changed) == 0 && !o.value)
+        return;
+    for (DevOption &o : s_dev)
+      if (strcmp(o.key, other) == 0)
+        o.value = 0;
+  }
 
   static bool Streamed(int mode)
   {
@@ -173,7 +257,7 @@ namespace HostScreen
       else if (key == "StreamMinimized")   s_minimize = atoi(val.c_str()) != 0;
       else if (key == "Codec")        s_codec = val == "H265" ? 1 : 0;
       else if (key == "VideoEncoder") s_encoder = val == "NVENC" ? 1 : val == "FFMPEG" ? 2 : 0;
-      else
+      else if (!DevLoad(key, val))
       {
         auto pick = [&](const char *name, int *arr, const char *const *items, int count) {
           const size_t n = strlen(name);
@@ -211,6 +295,8 @@ namespace HostScreen
       ofs << "NetBuffer = " << s_netBuffer << "\n";
       ofs << "ShowConsole = " << (s_showConsole ? 1 : 0) << "\n";
       ofs << "DiscordPost = " << (s_discordPost ? 1 : 0) << "\n";
+      for (const DevOption &o : s_dev)
+        ofs << o.key << " = " << DevStored(o) << "\n";
       return;
     }
     ofs << "; Netplay host screen settings (supermodel.exe -host)\n";
@@ -367,8 +453,7 @@ namespace HostScreen
     cmd += " -set=NetlinkBuffer=" + std::to_string(s_netBuffer);
     cmd += std::string(" -set=DiscordPost=") + (s_discordPost ? "1" : "0");   // on: posted (the game's own -1 = by slot is not used here)
     cmd += " \"-set=ServerName=" + Clean(s_hostName) + "\"";
-    if (s_password[0])
-      cmd += " \"-set=StreamPassword=" + Clean(s_password) + "\"";
+    cmd += " \"-set=StreamPassword=" + Clean(s_password) + "\"";   // (12/26: always empty, whatever the ini has)
 
     std::string why;
     if (!StartProcess(1, cmd, nullptr, why))
@@ -585,8 +670,7 @@ namespace HostScreen
   }
 
   // Each cabinet's settings on its command line (-set=Key=Value, as the launcher's WriteNodeSettings writes them
-  // into the node's ini; the ini files are not touched). The game options of the launcher's DEVELOP tab are not
-  // set here: each node keeps its own.
+  // into the node's ini; the ini files are not touched). 12/26 (owner): the game options of the DEVELOP tab too.
   static std::string NodeSets(int i, int n, int firstStream)
   {
     const int m = s_mode[i];
@@ -646,6 +730,8 @@ namespace HostScreen
     set("AIChar", aiChar);
     set("AIrandSel", aiChar.empty() && s_botRandom ? "1" : "0");
     set("DiscordPost", i == firstStream && s_discordPost ? "1" : "0");
+    for (const DevOption &o : s_dev)
+      set(o.key, DevStored(o));
     return s;
   }
 
@@ -1023,6 +1109,34 @@ namespace HostScreen
     Section("DISCORD");
     const bool mayHost = DrawDiscord(scale);
 
+    // 12/26 (owner): the Spikeout host has the launcher's DEVELOP items on a tab of their own
+    if (s_spike)
+    {
+      static const char *const kTabs[] = { "MAIN", "DEVELOP" };
+      ImGui::Spacing();
+      PonUI::Tabs("##hosttabs", kTabs, 2, &s_tab);
+    }
+    if (s_spike && s_tab == 1)
+    {
+      ImGui::BeginDisabled(running);
+      for (DevOption &o : s_dev)
+      {
+        bool changed;
+        if (o.shown.empty())
+        {
+          bool on = o.value != 0;
+          changed = PonUI::Toggle(o.label, &on);
+          o.value = on ? 1 : 0;
+        }
+        else
+          changed = PonUI::Choice(o.label, &o.value, o.shown);
+        if (changed)
+          DevExclusive(o.key);
+      }
+      ImGui::EndDisabled();
+    }
+    else
+    {
     Section("HOST");
     ImGui::BeginDisabled(running);
     PonUI::Label("HOST NAME", labelW - 8.0f);
@@ -1037,16 +1151,19 @@ namespace HostScreen
     ImGui::SameLine(0, 12.0f * scale);
     PonUI::Text("(A-Z, 0-9)", PonUI::cFaint);
 
-    PonUI::Label("PASSWORD", labelW - 8.0f);
+    // 12/26 (owner): PASSWORD does not work any more: it cannot be typed, every room is public
+    ImGui::BeginDisabled(true);
+    PonUI::Label("PASSWORD", labelW - 8.0f, PonUI::cFaint);
     ImGui::SameLine(labelW);
     ImGui::SetNextItemWidth(fieldW);
     ImGui::InputText("##roompw", s_password, sizeof(s_password), ImGuiInputTextFlags_Password);
     ImGui::SameLine(0, 12.0f * scale);
-    PonUI::Text(s_password[0] ? "(PRIVATE ROOM)" : "(EMPTY = PUBLIC ROOM)", PonUI::cFaint);
+    PonUI::Text("(OFF)", PonUI::cFaint);
+    ImGui::EndDisabled();
 
     if (s_spike)
     {
-      // the launcher's MAIN and ONLINE tabs (no DEVELOP: each cabinet keeps its own game options)
+      // the launcher's MAIN and ONLINE tabs (DEVELOP: the other tab)
       PonUI::Choice("LINKS", &s_links, kLinkCounts, kMaxSlots);
       static const char *const kBuffers[] = { "0 (LOWEST LATENCY)", "1", "2 (SMOOTHEST)" };
       PonUI::Choice("NET BUFFER", &s_netBuffer, kBuffers, 3);
@@ -1119,6 +1236,7 @@ namespace HostScreen
       ImGui::PopID();
     }
     }
+    }   // (the MAIN tab)
 
     ImGui::Spacing();
     PonUI::Separator();
