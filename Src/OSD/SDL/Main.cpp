@@ -3631,6 +3631,130 @@ static void WriteDefaultConfigurationFileIfNotPresent()
   InfoLog("Wrote default configuration file to %s", s_configFilePath.c_str());
 }
 
+// The settings that only this version has. A Supermodel.ini written by something else (the launcher, the original
+// Supermodel) does not have them, so the user could not see them there. The values are the ones used without the line.
+struct OwnSetting { const char *key; const char *value; const char *comment; };
+static const OwnSetting s_ownSettings[] =
+{
+  { "Title", "\"Supermodel - PonMi\"", "Window title" },
+  { "HideCMD", "false", nullptr },
+  { "Dir", "\"C:/Roms\"", "ROM folder of the launcher and the GUI" },
+  { "true-ar", "false", nullptr },
+  { "Overlay", "false", "Screen effects" },
+  { "DefaultScanline", "false", nullptr },
+  { "ScanlineStrength", "1", nullptr },
+  { "BarrelStrength", "0", nullptr },
+  { "FrameInterpolation120", "false", nullptr },
+  { "Streaming", "false", "Online slots" },
+  { "LinkPlay", "1", nullptr },
+  { "ServerName", "\"\"", nullptr },
+  { "Codec", nullptr, nullptr },   // the value of Decoder / Decorder, see below
+  { "VideoEncoder", "AUTO", nullptr },
+  { "XInputPort", "55000", nullptr },
+  { "HandshakePort", "55001", nullptr },
+  { "VideoPort", "55002", nullptr },
+  { "AudioPort", "55003", nullptr },
+  { "NetlinkHud", "false", "NETLINK: latency display at the start (F3), frames kept in hand (0-2)" },
+  { "NetlinkBuffer", "1", nullptr },
+  { "PlayerName", "\"\"", "Name tags" },
+  { "NameTags", "true", nullptr },
+  { "NameTagSelf", "true", nullptr },
+  { "Spikeout8Link", "false", "Spikeout Final Edition" },
+  { "Spikeout8Players", "false", nullptr },
+  { "CostumeSwap", "true", nullptr },
+  { "HudColors", "true", nullptr },
+  { "GreatTyphoon", "true", nullptr },
+  { "LifeUpGreen", "true", nullptr },
+  { "PosterSwap", "true", nullptr },
+  { "SBChars", "true", nullptr },
+};
+
+// Adds the settings above that the [ Global ] section does not have, at the end of that section. All other lines stay
+// as they are, and nothing is written when no setting is missing.
+static void AddOwnSettingsToConfigurationFile()
+{
+  std::string text;
+  {
+    std::ifstream in(s_configFilePath, std::ios::binary);
+    if (!in)
+      return;
+    text.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+  }
+  const std::string nl = text.find("\r\n") != std::string::npos ? "\r\n" : text.find('\n') != std::string::npos ? "\n" : "\r\n";
+  auto trim = [](const std::string &s) {
+    const size_t a = s.find_first_not_of(" \t\r\n");
+    return a == std::string::npos ? std::string() : s.substr(a, s.find_last_not_of(" \t\r\n") - a + 1);
+  };
+
+  std::map<std::string, std::string> have;
+  bool inGlobal = false, found = false;
+  size_t insertAt = 0;   // after the last line of [ Global ] that is not blank
+  for (size_t pos = 0; pos < text.size(); )
+  {
+    size_t end = text.find('\n', pos);
+    end = end == std::string::npos ? text.size() : end + 1;
+    std::string line = text.substr(pos, end - pos);
+    line = trim(line.substr(0, line.find(';')));
+    if (line.size() >= 2 && line.front() == '[' && line.back() == ']')
+    {
+      inGlobal = trim(line.substr(1, line.size() - 2)) == "Global";
+      found = found || inGlobal;
+    }
+    else if (inGlobal)
+    {
+      const size_t eq = line.find('=');
+      if (eq != std::string::npos)
+        have[trim(line.substr(0, eq))] = trim(line.substr(eq + 1));
+    }
+    if (inGlobal && !line.empty())
+      insertAt = end;
+    pos = end;
+  }
+
+  std::string add;
+  for (const OwnSetting &s : s_ownSettings)
+  {
+    if (have.count(s.key))
+      continue;
+    std::string value = s.value ? s.value : "H265";
+    if (!s.value)   // Codec wins over the older names: keep what the file says
+      for (const char *older : { "Decorder", "Decoder" })
+        if (have.count(older) && !have[older].empty())
+          value = have[older];
+    if (s.comment)
+      add += nl + "; " + s.comment + nl;
+    add += std::string(s.key) + " = " + value + nl;
+  }
+  if (add.empty())
+    return;
+  add = nl + "; PonMi" + nl + add;
+  if (!found)
+  {
+    add = nl + "[ Global ]" + nl + add;
+    insertAt = text.size();
+  }
+  if (insertAt > 0 && text[insertAt - 1] != '\n')
+    add = nl + add;
+  text.insert(insertAt, add);
+
+  // A new file that takes the place of the old one: a stop in the middle cannot leave half an ini
+  const std::string temp = s_configFilePath + ".new";
+  {
+    std::ofstream out(temp, std::ios::binary | std::ios::trunc);
+    out.write(text.data(), std::streamsize(text.size()));
+    out.close();
+    if (!out)
+    {
+      std::remove(temp.c_str());
+      return;
+    }
+  }
+  std::error_code ec;
+  std::filesystem::rename(temp, s_configFilePath, ec);
+  if (ec)
+    std::remove(temp.c_str());
+}
+
 // Create and configure inputs
 static Result ConfigureInputs(CInputs *Inputs, Util::Config::Node *fileConfig, Util::Config::Node *runtimeConfig, const Game &game, bool configure)
 {
@@ -4818,6 +4942,7 @@ int main(int argc, char **argv)
 
   Title();
   WriteDefaultConfigurationFileIfNotPresent();
+  AddOwnSettingsToConfigurationFile();
 
   // Before command line is parsed, console logging only
   SetLogger(std::make_shared<CConsoleErrorLogger>());
@@ -5587,7 +5712,9 @@ int main(int argc, char **argv)
       const std::string host = colon == std::string::npos ? npJoin : npJoin.substr(0, colon);
       const int port = colon == std::string::npos ? Netplay::kDefaultPort : atoi(npJoin.c_str() + colon + 1);
       const int seat = s_runtime_config["NetplaySeat"].ValueAsDefault<int>(1);
-      const std::string name = s_netplayRoom ? s_netplayRoomName : s_runtime_config["PlayerName"].ValueAsDefault<std::string>("player");
+      std::string name = s_netplayRoom ? s_netplayRoomName : s_runtime_config["PlayerName"].ValueAsDefault<std::string>("player");
+      if (name.empty())
+        name = "player";
       std::vector<std::pair<std::string, std::string>> kv;
       std::string why;
       printf("[Netplay] Client: joining %s, %s\n", npJoin.c_str(), seat ? ("seat " + std::to_string(seat)).c_str() : "as a spectator");
