@@ -3842,6 +3842,11 @@ Util::Config::Node DefaultConfig()
   config.Set("Crosshairs", int(0), "Video", 0, 0, {0, 1, 2, 3});
   config.Set<std::string>("CrosshairStyle", "vector", "Video", "", "", {"bmp", "vector"});
   config.Set("NoWhiteFlash", false, "Video");
+  // Screen effects: off when the ini file does not have them (without a default the start stopped here)
+  config.Set("Overlay", false, "Video");
+  config.Set("DefaultScanline", false, "Video");
+  config.Set("ScanlineStrength", 1, "Video");
+  config.Set("BarrelStrength", 0, "Video");
   config.Set("FlipStereo", false, "Sound");
 #ifdef SUPERMODEL_WIN32
   config.Set<std::string>("InputSystem", "dinput", "Core", "", "", {"sdl", "sdlgamepad", "dinput", "xinput", "rawinput", "none"});
