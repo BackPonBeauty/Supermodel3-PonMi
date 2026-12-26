@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 #include <filesystem>
+#include <set>
 #include <memory>
 #include <thread>
 #include <algorithm>
@@ -296,6 +297,48 @@ static bool CheckRomExists(
 
 // --- GUI Layout (Note: function definitions correctly added) ---
 // static void GUI(const ImGuiIO &io, Util::Config::Node &config, const std::map<std::string, Game> &games, int &selectedGameIndex, bool &exit, bool &exitLaunch, bool &saveSettings, SDL_Window *window , int &selectedResIndex)
+// Names (lower case, without .zip) of the zip files in the ROM folder, the ones LAUNCH can start. Read again when the
+// folder changes and when the window comes back to the front, not on every frame.
+static const std::set<std::string> &RomFiles()
+{
+    static std::set<std::string> files;
+    static std::string readDir;
+    static bool first = true, hadFocus = false;
+    const bool focus = SDL_GetKeyboardFocus() != nullptr;
+    if (first || readDir != s_Dir || (focus && !hadFocus))
+    {
+        first = false;
+        readDir = s_Dir;
+        files.clear();
+        std::error_code ec;
+        for (fs::directory_iterator it(fs::path(s_Dir), ec), end; !ec && it != end; it.increment(ec))
+        {
+            std::string name;
+            for (auto c : it->path().filename().native())
+                name += c > 0 && c < 0x80 ? char(tolower(int(c))) : '?';   // game names are ASCII
+            if (name.size() > 4 && name.compare(name.size() - 4, 4, ".zip") == 0)
+                files.insert(name.substr(0, name.size() - 4));
+        }
+    }
+    hadFocus = focus;
+    return files;
+}
+
+// Platform names as in Games.xml, for the game list
+static const char *PlatformName(Game::Platform platform)
+{
+    switch (platform)
+    {
+    case Game::PLATFORM_MODEL3:         return "Sega Model 3";
+    case Game::PLATFORM_PRO1000:        return "Real3D PRO-1000";
+    case Game::PLATFORM_MODEL1:         return "Sega Model 1";
+    case Game::PLATFORM_MODEL2:         return "Sega Model 2";
+    case Game::PLATFORM_SYSTEM32:       return "Sega System 32";
+    case Game::PLATFORM_NAMCOSYSTEM22:  return "Namco System 22";
+    }
+    return "";
+}
+
 void GUI(ImGuiIO &io, Util::Config::Node &config,
          const std::map<std::string, Game> &games, int &selectedGameIndex,
          bool &exit, bool &exitLaunch, bool &saveSettings, SDL_Window *window,
@@ -471,12 +514,16 @@ void GUI(ImGuiIO &io, Util::Config::Node &config,
 
             static ImGuiTableFlags tableFlags = ImGuiTableFlags_BordersV | ImGuiTableFlags_BordersOuterH | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_Resizable;
 
-            if (ImGui::BeginTable("GameTable", 2, tableFlags))
+            if (ImGui::BeginTable("GameList5", 5, tableFlags))
             {
-                ImGui::TableSetupColumn("Game Title", ImGuiTableColumnFlags_WidthStretch, 0.7f);
-                ImGui::TableSetupColumn("ROM", ImGuiTableColumnFlags_WidthStretch, 0.3f);
+                ImGui::TableSetupColumn("Game Title", ImGuiTableColumnFlags_WidthStretch, 0.37f);
+                ImGui::TableSetupColumn("ROM", ImGuiTableColumnFlags_WidthStretch, 0.17f);
+                ImGui::TableSetupColumn("Platform", ImGuiTableColumnFlags_WidthStretch, 0.29f);
+                ImGui::TableSetupColumn("Year", ImGuiTableColumnFlags_WidthStretch, 0.10f);
+                ImGui::TableSetupColumn("File", ImGuiTableColumnFlags_WidthStretch, 0.07f);
                 ImGui::TableHeadersRow();
 
+                const std::set<std::string> &romFiles = RomFiles();
                 int i = 0;
                 for (auto const &pair : games)
                 {
@@ -513,6 +560,25 @@ void GUI(ImGuiIO &io, Util::Config::Node &config,
                     romName.erase(std::remove(romName.begin(), romName.end(), '\r'), romName.end());
 
                     ImGui::TextUnformatted(game.name.c_str());
+
+                    ImGui::TableSetColumnIndex(2);
+                    ImGui::SetWindowFontScale(scale);
+                    ImGui::TextUnformatted(PlatformName(game.platform));
+
+                    ImGui::TableSetColumnIndex(3);
+                    ImGui::SetWindowFontScale(scale);
+                    if (game.year)
+                        ImGui::Text("%u", game.year);
+
+                    // A dot (drawn: the font may not have the character) when the ROM folder has this game's zip
+                    ImGui::TableSetColumnIndex(4);
+                    if (romFiles.count(game.name))
+                    {
+                        const ImVec2 pos = ImGui::GetCursorScreenPos();
+                        const float line = ImGui::GetTextLineHeight();
+                        ImGui::GetWindowDrawList()->AddCircleFilled(ImVec2(pos.x + ImGui::GetContentRegionAvail().x * 0.5f, pos.y + line * 0.5f),
+                                                                    line * 0.28f, ImGui::GetColorU32(ImGuiCol_Text));
+                    }
 
                     ImGui::PopID();
                     i++;
