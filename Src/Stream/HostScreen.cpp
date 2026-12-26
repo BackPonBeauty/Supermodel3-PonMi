@@ -102,6 +102,9 @@ namespace HostScreen
   static bool s_botGate = true;                    // BOT OPENS GATE
   static bool s_botRandom = true;                  // BOT RANDOM CHAR
   static bool s_headless = false;                  // HEADLESS BOT/NL
+  static bool s_builtIn = true;                    // 12/27 BUILT-IN BOTS: the BOT slots at the end run inside slot 1 (Model3/SpikeoutSolo.inl)
+  static bool s_botContinue = true;                // BOT CONTINUE: a beaten built-in bot continues, or leaves the game
+  static bool s_standalone = true;                 // 12/27 (owner) STANDALONE: every cabinet runs this very program in this folder, no 01-08 needed
   static bool s_minimize = true;                   // MINIMIZE STREAM
   static int  s_codec = 0, s_encoder = 0;
 
@@ -252,6 +255,9 @@ namespace HostScreen
       else if (key == "BotCanOpenGate")    s_botGate = atoi(val.c_str()) != 0;
       else if (key == "BotRandomContinue") s_botRandom = atoi(val.c_str()) != 0;
       else if (key == "BotHeadless")       s_headless = atoi(val.c_str()) != 0;
+      else if (key == "BuiltInBots")       s_builtIn = atoi(val.c_str()) != 0;
+      else if (key == "BotContinue")       s_botContinue = atoi(val.c_str()) != 0;
+      else if (key == "Standalone")        s_standalone = atoi(val.c_str()) != 0;
       else if (key == "StreamMinimized")   s_minimize = atoi(val.c_str()) != 0;
       else if (key == "Codec")        s_codec = val == "H265" ? 1 : 0;
       else if (key == "VideoEncoder") s_encoder = val == "NVENC" ? 1 : val == "FFMPEG" ? 2 : 0;
@@ -288,6 +294,7 @@ namespace HostScreen
             << "\nBotFill" << i << " = " << kBotFills[s_botFill[i]] << "\n";
       ofs << "AIRoute = " << s_route << "\nAIRoute2 = " << s_route2 << "\nAIRoute3 = " << s_route3 << "\n";
       ofs << "BotCanOpenGate = " << (s_botGate ? 1 : 0) << "\nBotRandomContinue = " << (s_botRandom ? 1 : 0) << "\n";
+      ofs << "BuiltInBots = " << (s_builtIn ? 1 : 0) << "\nBotContinue = " << (s_botContinue ? 1 : 0) << "\nStandalone = " << (s_standalone ? 1 : 0) << "\n";
       ofs << "BotHeadless = " << (s_headless ? 1 : 0) << "\nStreamMinimized = " << (s_minimize ? 1 : 0) << "\n";
       ofs << "Codec = " << kCodecs[s_codec] << "\nVideoEncoder = " << kEncoders[s_encoder] << "\n";
       ofs << "NetBuffer = " << s_netBuffer << "\n";
@@ -522,8 +529,27 @@ namespace HostScreen
     return std::filesystem::path(exe).parent_path().parent_path();
   }
 
+  static std::filesystem::path OwnExe()
+  {
+    char exe[MAX_PATH] = {};
+    GetModuleFileNameA(nullptr, exe, MAX_PATH);
+    return std::filesystem::path(exe);
+  }
+
+  // How many cabinets really run: up to the last slot that is not a BOT, the BOTs after it are slot 1's
+  static int RealNodes(int n)
+  {
+    int r = n;
+    if (s_builtIn)
+      while (r > 1 && s_mode[r] == M_BOT)
+        r--;
+    return r;
+  }
+
   static std::filesystem::path NodeDir(int slot)
   {
+    if (s_standalone)
+      return OwnExe().parent_path();
     char d[4];
     snprintf(d, sizeof(d), "%02d", slot);
     return PonMiRoot() / d;
@@ -669,14 +695,36 @@ namespace HostScreen
 
   // Each cabinet's settings on its command line (-set=Key=Value, as the launcher's WriteNodeSettings writes them
   // into the node's ini; the ini files are not touched). 12/26 (owner): the game options of the DEVELOP tab too.
-  static std::string NodeSets(int i, int n, int firstStream)
+  // 12/27: n = the players of the link, r = the cabinets that really run (RealNodes)
+  static std::string NodeSets(int i, int n, int r, int firstStream)
   {
     const int m = s_mode[i];
     std::string s;
     auto set = [&](const char *key, const std::string &val) { s += std::string(" \"-set=") + key + "=" + val + "\""; };
-    set("Network", n == 1 ? "0" : "1");
+    set("Network", r == 1 ? "0" : "1");
+    set("SimulateNet", "1");
+    // a NETLINK / REMOTE player alone: its client follows a link, so it gets one of 2 with nobody in the other place
+    const bool alone = n == 1 && (m == M_NETLINK || m == M_REMOTE);
+    const bool solo = i == 1 && (r < n || alone);
+    set("SoloLink", solo ? std::to_string(alone ? 2 : n) : "0");
+    set("SoloNodes", solo && r > 1 ? std::to_string(r) : "0");
+    set("SoloJoin", alone ? "0" : "1");
+    set("SoloContinue", s_botContinue ? "1" : "0");
+    if (solo)
+      for (int k = std::max(r + 1, 2); k <= n; k++)
+      {
+        std::string c = s_botChar[k] ? kBotChars[s_botChar[k]] : "";
+        for (char &ch : c)
+          ch = (char) tolower((unsigned char) ch);
+        set(("SoloChar" + std::to_string(k)).c_str(), c);
+      }
+    if (s_standalone)
+    {
+      set("CommId", r > 1 ? (i == 1 ? "1" : "2") : solo ? "1" : "0");
+      set("SharedNode", std::to_string(i));
+    }
     set("PortIn", std::to_string(1970 + i - 1));
-    set("PortOut", i < n ? std::to_string(1970 + i) : "1970");
+    set("PortOut", i < r ? std::to_string(1970 + i) : "1970");
     set("NetlinkWatchPort", i == 1 && n > 1 ? std::to_string(kSatelliteWatchPort) : "0");
     set("NetlinkWatchOnline", n > 1 && firstStream > 0 ? "1" : "0");
     set("AddressOut", "127.0.0.1");
@@ -696,7 +744,7 @@ namespace HostScreen
         allBot = false;
     set("BotCanOpenGate", allBot || s_botGate ? "1" : "0");   // all BOT: always on
     set("NetlinkServe", m == M_NETLINK ? "1" : m == M_REMOTE ? "2" : "0");
-    set("Headless", s_headless && i != 1 && (m == M_BOT || (m == M_NETLINK && n >= 2)) ? "1" : "0");
+    set("Headless", s_headless && i != 1 && (m == M_BOT || (m == M_NETLINK && r >= 2)) ? "1" : "0");
     set("StartMinimized", s_minimize && Streamed(m) ? "1" : "0");
     std::string aiChar;
     if (Streamed(m))
@@ -744,17 +792,19 @@ namespace HostScreen
     const std::filesystem::path rom = std::filesystem::absolute(std::filesystem::path(s_romDir) / (std::string(kSpikeGame) + ".zip"), ec);
     if (s_romDir.empty() || !std::filesystem::exists(rom, ec))
       problems = "Roms\\spikeofe.zip was not found (the ROM folder of the settings screen).";
-    for (int i = 1; i <= n && problems.empty(); i++)
+    const int r = RealNodes(n);
+    auto Exe = [](int i) { return s_standalone ? OwnExe() : NodeDir(i) / "supermodel.exe"; };
+    for (int i = 1; i <= r && problems.empty(); i++)
     {
-      if (!std::filesystem::exists(NodeDir(i) / "supermodel.exe", ec))
+      if (!std::filesystem::exists(Exe(i), ec))
         problems = "SLOT " + std::to_string(i) + ": " + (NodeDir(i) / "supermodel.exe").string() + " was not found.";
       else if (!std::filesystem::exists(NodeDir(i) / "Config" / "Supermodel.ini", ec))
         problems = "SLOT " + std::to_string(i) + ": Config\\Supermodel.ini was not found.";
     }
-    if (problems.empty())
+    if (problems.empty() && !s_standalone)
     {
       const int mask = RunningNodes();
-      for (int i = 1; i <= n; i++)
+      for (int i = 1; i <= r; i++)
         if (mask & (1 << i))
         {
           problems = "SLOT " + std::to_string(i) + " (" + NodeDir(i).filename().string() + ") is running already: close it first.";
@@ -767,7 +817,7 @@ namespace HostScreen
       return;
     }
 
-    const std::string nvram = SetCommIds(n);
+    const std::string nvram = s_standalone ? std::string() : SetCommIds(r);
     int firstStream = 0;
     for (int i = 1; i <= n && !firstStream; i++)
       if (Streamed(s_mode[i]))
@@ -775,15 +825,16 @@ namespace HostScreen
     std::string failed;
     s_runLinks = n;
     for (int i = 1; i <= n; i++)
-    {
       s_runMode[i] = s_mode[i];
+    for (int i = 1; i <= r; i++)
+    {
       const std::filesystem::path dir = NodeDir(i);
-      const std::string cmd = "\"" + (dir / "supermodel.exe").string() + "\" \"" + rom.string() + "\"" + NodeSets(i, n, firstStream) +
+      const std::string cmd = "\"" + Exe(i).string() + "\" \"" + rom.string() + "\"" + NodeSets(i, n, r, firstStream) +
                               " -log-level=error -log-output=stdout";
       std::string why;
       if (!StartProcess(i, cmd, dir.string().c_str(), why))
         failed += (failed.empty() ? "" : ", ") + std::string("SLOT ") + std::to_string(i) + " (" + why + ")";
-      if (i < n)
+      if (i < r)
         Sleep(200);   // the launcher: 200 ms between the cabinets
     }
     s_stopDeadline = 0;
@@ -1062,7 +1113,7 @@ namespace HostScreen
       }
       else
       {
-        const char *state = !running ? "" : m == M_BOT ? "(BOT)" : m == M_LOCAL ? "(LOCAL)" : s_proc[i] ? "OPEN TO THE LOBBY" : "(CLOSED)";
+        const char *state = !running ? "" : m == M_BOT ? (i > RealNodes(n) ? "(BUILT-IN BOT)" : "(BOT)") : m == M_LOCAL ? "(LOCAL)" : s_proc[i] ? "OPEN TO THE LOBBY" : "(CLOSED)";
         PonUI::Label(state[0] ? state : " ", nameW, running && Streamed(m) && s_proc[i] ? PonUI::cOk : PonUI::cFaint);
       }
       ImGui::SameLine(nameX + nameW + gap);
@@ -1173,6 +1224,10 @@ namespace HostScreen
       PonUI::Choice("ROUTE3", &s_route3, kRoutes3, 2, routeW);
       PonUI::Toggle("BOT OPENS GATE", &s_botGate);
       PonUI::Toggle("BOT RANDOM CHAR", &s_botRandom);
+      PonUI::Toggle("BUILT-IN BOTS", &s_builtIn);
+      if (s_builtIn)
+        PonUI::Toggle("BOT CONTINUE", &s_botContinue);
+      PonUI::Toggle("STANDALONE", &s_standalone);
       PonUI::Toggle("HEADLESS BOT/NL", &s_headless);
       PonUI::Toggle("MINIMIZE STREAM", &s_minimize);
       PonUI::Toggle("SHOW CONSOLE", &s_showConsole);

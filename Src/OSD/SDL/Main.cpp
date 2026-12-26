@@ -955,6 +955,7 @@ static void NetlinkReturnToLobby(const std::string &why)
 }
 // 11/23 main6: save / load on the same frame on every linked node (Network/SimNetBoard.cpp)
 extern bool g_netStateSyncOn;
+extern bool g_spkResetWanted; // Model3.cpp, 12/27: a new NVRAM has got its COMM ID, start the game again
 extern bool g_skipTileDraw;   // Model3.cpp, 11/27: no 2D line drawing when Headless
 extern int g_netStateReq, g_netStateReqSlot;
 extern int g_netStateDo, g_netStateDoSlot;
@@ -984,15 +985,25 @@ static void RunEmuFrame(IEmulator *Model3, CInputs *Inputs)
   if (DetTest::On())
     DetTest::AfterFrame(SDL_GetKeyboardState(nullptr)[SDL_SCANCODE_HOME] != 0);
   Netplay::HostAfterFrame();
+  if (g_spkResetWanted)
+  {
+    g_spkResetWanted = false;
+    Model3->PauseThreads();
+    Model3->Reset();
+    Model3->ResumeThreads();
+  }
 }
 
 // 11/24: mem != nullptr = save into / load from memory (file_path is only a name for the log)
+static int s_sharedNode = 0;	// 12/27 ini SharedNode (the host screen's STANDALONE): this cabinet's number when several run in one folder
+static std::string NodeSuffix() { return s_sharedNode > 1 ? "_" + std::to_string(s_sharedNode) : std::string(); }
+
 static void SaveState(IEmulator *Model3, std::string file_path = std::string(), std::vector<char> *mem = nullptr, bool quiet = false)
 {
   CBlockFile SaveState;
 
   if (file_path.empty())
-    file_path = Util::Format() << FileSystemPath::GetPath(FileSystemPath::Saves) << Model3->GetGame().name << ".st" << s_saveSlot;
+    file_path = Util::Format() << FileSystemPath::GetPath(FileSystemPath::Saves) << Model3->GetGame().name << NodeSuffix() << ".st" << s_saveSlot;
   if (Result::OKAY != (mem ? SaveState.Create(*mem, "Supermodel Save State", "Supermodel Version " + SupermodelVersion())
                            : SaveState.Create(file_path, "Supermodel Save State", "Supermodel Version " + SupermodelVersion())))
   {
@@ -1020,7 +1031,7 @@ static void LoadState(IEmulator *Model3, std::string file_path = std::string(), 
 
   // Generate file path
   if (file_path.empty())
-    file_path = Util::Format() << FileSystemPath::GetPath(FileSystemPath::Saves) << Model3->GetGame().name << ".st" << s_saveSlot;
+    file_path = Util::Format() << FileSystemPath::GetPath(FileSystemPath::Saves) << Model3->GetGame().name << NodeSuffix() << ".st" << s_saveSlot;
 
   // Open and check to make sure format is correct
   if (Result::OKAY != (mem ? SaveState.Load(*mem) : SaveState.Load(file_path)))
@@ -1180,6 +1191,8 @@ static void NetplayStopRooms()
 
 static void SaveNVRAM(IEmulator *Model3)
 {
+  if (s_sharedNode > 1)
+    return;   // 12/27: a further cabinet of the host's STANDALONE link runs in slot 1's folder - the file is slot 1's
   CBlockFile NVRAM;
 
   std::string file_path = Util::Format() << FileSystemPath::GetPath(FileSystemPath::NVRAM) << Model3->GetGame().name << s_nvramSuffix << ".nv";
@@ -2893,7 +2906,12 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
       }
     }
 
-    bool currentLoadStatePressed = Inputs->uiLoadState->Pressed();
+    // 12/27 (owner): a seat played by a client (InputSystem = NONE) takes no save state / load state / slot change:
+    // the client's pad comes in this PC's layout, so its buttons for them would work here, and on every linked node
+    // (nor does a NETLINK client on its own PC: its game follows the host's, a load would put it out of step)
+    const bool stateKeys = CRemoteInputSystem::GetInstance() == nullptr && !NetlinkClientOn() &&
+                           s_runtime_config["NetlinkConnect"].ValueAsDefault<std::string>("").empty();
+    bool currentLoadStatePressed = stateKeys && Inputs->uiLoadState->Pressed();
     if (replayRequested && !replayStarted)
     {
       ReplayPlayer::Start(replayFile.c_str());
@@ -3179,13 +3197,13 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
 
         Inputs->GetInputSystem()->SetMouseVisibility(!s_runtime_config["FullScreen"].ValueAs<bool>());
       }
-      else if (Inputs->uiSaveState->Pressed() && g_netStateSyncOn && !paused)
+      else if (stateKeys && Inputs->uiSaveState->Pressed() && g_netStateSyncOn && !paused)
       {
         // 11/23 main6: in a link, every node saves on the same frame (SimNetBoard.cpp NetState)
         g_netStateReq = 1;
         g_netStateReqSlot = (int)s_saveSlot;
       }
-      else if (Inputs->uiSaveState->Pressed())
+      else if (stateKeys && Inputs->uiSaveState->Pressed())
       {
         if (!paused)
         {
@@ -3202,7 +3220,7 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
           SetAudioEnabled(true);
         }
       }
-      else if (Inputs->uiChangeSlot->Pressed())
+      else if (stateKeys && Inputs->uiChangeSlot->Pressed())
       {
         // Change save slot
         ++s_saveSlot;
@@ -3655,6 +3673,15 @@ static const OwnSetting s_ownSettings[] =
   { "LifeUpGreen", "true", nullptr },
   { "PosterSwap", "true", nullptr },
   { "SBChars", "true", nullptr },
+  { "SoloLink", "0", "One-cabinet link: 2-8 = P1 is you, P2-P8 are bots that join by themselves (0 = off)" },
+  { "SoloContinue", "true", "A beaten bot continues (1) or leaves the game (0)" },
+  { "SoloChar2", "\"\"", "spike white linda tenshin gorn alberto hikaru fengli rudolf raphael kitty shenlong champ tsuka bullet clay, empty = random" },
+  { "SoloChar3", "\"\"", nullptr },
+  { "SoloChar4", "\"\"", nullptr },
+  { "SoloChar5", "\"\"", nullptr },
+  { "SoloChar6", "\"\"", nullptr },
+  { "SoloChar7", "\"\"", nullptr },
+  { "SoloChar8", "\"\"", nullptr },
 };
 
 // Adds the settings above that the [ Global ] section does not have, at the end of that section. All other lines stay
@@ -5419,6 +5446,7 @@ int main(int argc, char **argv)
   int exitCode = 0;
   IEmulator *Model3 = nullptr;
   std::shared_ptr<CNetServer> netServer;
+  bool soloLink = false;	// 12/27 SoloLink (Model3/SpikeoutSolo.inl): linked with bots inside this program
   std::shared_ptr<CInputSystem> InputSystem;
   CInputs *Inputs = nullptr;
   COutputs *Outputs = nullptr;
@@ -5466,6 +5494,37 @@ int main(int argc, char **argv)
   }
   else if (selectedInputSystem == "none")
     selectedInputSystem = "sdl";   // 11/24: NONE only means something on a STREAM / NETLINK slot (an old launcher's ini)
+
+  s_sharedNode = s_runtime_config["SharedNode"].ValueAsDefault<int>(0);
+
+  // 12/27 SoloLink = 2-8: this cabinet alone is a link, P2-P8 are bots. A real link (Network = 1) and a netlink / satellite
+  // client go before it. Runtime only: the ini keeps what it has.
+  {
+    const int n = s_runtime_config["SoloLink"].ValueAsDefault<int>(0);
+    soloLink = n >= 2 && n <= 8 && game.name == "spikeofe" && !s_runtime_config["Network"].ValueAs<bool>()
+               && !s_runtime_config["SatelliteClone"].ValueAsDefault<bool>(false);
+    if (soloLink)
+    {
+      s_runtime_config.Set("Network", true);
+      s_runtime_config.Set("SimulateNet", true);
+      s_runtime_config.Set("Spikeout8Link", true);
+      s_runtime_config.Set("Spikeout8Players", true);
+    }
+    else if (n >= 3 && n <= 8 && game.name == "spikeofe" && s_runtime_config["Network"].ValueAs<bool>()
+             && s_runtime_config["SoloNodes"].ValueAsDefault<int>(0) >= 2 && s_runtime_config["SoloNodes"].ValueAsDefault<int>(0) < n
+             && !s_runtime_config["SatelliteClone"].ValueAsDefault<bool>(false))
+    {
+      s_runtime_config.Set("SimulateNet", true);
+      // node 1 of a real link of SoloNodes cabinets, with bots behind them up to SoloLink (the host screen starts it so)
+      printf("SoloLink: %d cabinets linked, bots up to %d.\n", s_runtime_config["SoloNodes"].ValueAsDefault<int>(0), n);
+    }
+    else
+    {
+      if (n)
+        printf("SoloLink = %d is not used: %s.\n", n, game.name != "spikeofe" ? "Spikeout Final Edition only" : n < 2 || n > 8 ? "2 to 8" : "this cabinet is in a real link (Network = 1)");
+      s_runtime_config.Set("SoloLink", 0);
+    }
+  }
 
   // 11/23 main6 netlink (R-4 / LB-3): a client connects before the game is loaded and plays with the host's game
   // settings (SpikeJr, EnemyKnockMul, PowerPCFrequency ...) over its own, or its world is another one. Runtime only.
@@ -5820,7 +5879,7 @@ int main(int argc, char **argv)
 
   // Network server: for the net board, and for the programs that connect to
   // the PRO-1000. If it cannot listen, emulation continues.
-  if (game.platform == Game::PLATFORM_PRO1000 || (game.netboard_present && s_runtime_config["Network"].ValueAs<bool>()))
+  if (game.platform == Game::PLATFORM_PRO1000 || (game.netboard_present && s_runtime_config["Network"].ValueAs<bool>() && !soloLink))
   {
     netServer = std::make_shared<CNetServer>(s_runtime_config["PortIn"].ValueAs<unsigned>(), "Supermodel " + SupermodelVersion() + " (" + game.name + ")");
     // 12/21: with the simulated net board, CSimNetBoard::Init starts it once its message handlers are there

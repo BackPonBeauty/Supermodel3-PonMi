@@ -78,6 +78,7 @@ static bool replay = false;
 static std::string replayFilename = "";
 static std::string s_Dir = "";
 namespace fs = std::filesystem;
+
 static float uImageAreaRatioH = 0.5f;
 static float uImageAreaRatioW = 0.5f;
 
@@ -1647,13 +1648,10 @@ void GUI(ImGuiIO &io, Util::Config::Node &config,
         // 12/15 (owner): the host screen from here too. It is started as its own process with -host (and this one
         // closes), as a start with -host is: this settings screen holds the one-client-per-PC lock, and a host
         // screen opened in it would keep that lock, so no lobby client could run on the host PC beside it.
-        // 12/15 (owner): and the Spikeout FE link host (-spikehost), the same way
+        // 12/27 (owner): no SPIKEOUT HOST button any more; its screen still opens with a start with -spikehost
         const char *hostArg = nullptr;
         if (PonUI::Button("HOST", ImVec2(140.0f * scale, btnHeight), PonUI::Kind::Go))
             hostArg = " -host";
-        ImGui::SameLine(0, spacing);
-        if (PonUI::Button("SPIKEOUT HOST", ImVec2(220.0f * scale, btnHeight), PonUI::Kind::Go))
-            hostArg = " -spikehost";
         if (hostArg)
         {
             char exePath[MAX_PATH] = {};

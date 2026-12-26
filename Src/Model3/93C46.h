@@ -51,6 +51,8 @@ public:
 	 *		words	16-bit register values, register 0 first.
 	 *		count	Number of registers (at most 64).
 	 */
+	UINT16 *Words(void) { return regs; }	// the 64 registers (SoloLink)
+
 	void SetContents(const UINT16 *words, unsigned count)
 	{
 		for (unsigned i = 0; i < count && i < 64; i++)
