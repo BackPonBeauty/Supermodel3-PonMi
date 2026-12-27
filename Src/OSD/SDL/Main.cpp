@@ -1326,6 +1326,22 @@ static int s_tagModeLocal = 0, s_tagModeStream = 0;
 static bool s_tagNamesLocal = true;   // 12/10 (owner): Tab = the names on our window on / off (the HP bar and the special marks stay)
 static const char *const kTagModeName[5] = { "everyone + bosses + small fry", "all but self + bosses + small fry", "bosses + small fry", "bosses only", "off" };
 static ImFont *s_tagFont = nullptr;
+// 12/27 (owner): what F2 / F4 just switched to, on our window for two seconds
+static std::string s_modeNotice;
+static Uint32 s_modeNoticeAt = 0;
+static void ShowModeNotice(const std::string &text) { s_modeNotice = text; s_modeNoticeAt = SDL_GetTicks(); }
+static bool ModeNoticeOn() { return !s_modeNotice.empty() && SDL_GetTicks() - s_modeNoticeAt < 2000; }
+static void DrawModeNotice(int w, int h)
+{
+  if (!ModeNoticeOn()) return;
+  ImFont *font = s_tagFont ? s_tagFont : ImGui::GetFont();
+  const float size = std::max(18.0f, h / 26.0f), pad = size * 0.5f;
+  const ImVec2 t = font->CalcTextSizeA(size, FLT_MAX, 0.0f, s_modeNotice.c_str());
+  const ImVec2 at((w - t.x) * 0.5f, h * 0.27f);
+  ImDrawList *dl = ImGui::GetForegroundDrawList();
+  dl->AddRectFilled(ImVec2(at.x - pad, at.y - pad * 0.6f), ImVec2(at.x + t.x + pad, at.y + t.y + pad * 0.6f), IM_COL32(0, 0, 0, 180), pad * 0.6f);
+  dl->AddText(font, size, at, IM_COL32(255, 255, 255, 255), s_modeNotice.c_str());
+}
 // 12/11 (owner: "the Discord profile icon on the tag, left of the HP bar"): the avatar picture from Discord's CDN, fetched once
 // per picture in the background (64 px PNG), turned into a GL texture here (the drawing thread). av = link record +0x2DC
 // (Model3.cpp): user ID, hash, flags 1 set / 2 hash / 4 "a_" / 8 the server avatar; no hash = Discord's default picture
@@ -2340,6 +2356,29 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
   g_spkHitViz = s_runtime_config["HitSpheres"].ValueAsDefault<bool>(false);   // 12/22 (owner): the hit spheres over the picture
   s_tagModeLocal = !s_runtime_config["NameTags"].ValueAsDefault<bool>(true) ? 4 : !s_runtime_config["NameTagSelf"].ValueAsDefault<bool>(true) ? 1 : 0;
   s_tagModeStream = s_tagModeLocal;
+  // 12/27 (owner): shadows cast by the sun, darkened corners, glowing lights and water (Graphics/New3D/R3DEffects.h), F2 switches them
+  g_r3dEffects.shadows = s_runtime_config["Shadows"].ValueAsDefault<bool>(false);
+  g_r3dEffects.ao = s_runtime_config["AmbientOcclusion"].ValueAsDefault<bool>(false);
+  g_r3dEffects.bloom = s_runtime_config["Bloom"].ValueAsDefault<bool>(false);
+  g_r3dEffects.bloomStrength = std::clamp(s_runtime_config["BloomStrength"].ValueAsDefault<int>(60), 0, 100) / 100.0f;
+  g_r3dEffects.water = s_runtime_config["WaterReflection"].ValueAsDefault<bool>(false);
+  g_r3dEffects.waterStrength = std::clamp(s_runtime_config["WaterReflectionStrength"].ValueAsDefault<int>(70), 0, 100) / 100.0f;
+  g_r3dEffects.lights = s_runtime_config["EffectLights"].ValueAsDefault<bool>(false);
+  g_r3dEffects.lightStrength = std::clamp(s_runtime_config["EffectLightStrength"].ValueAsDefault<int>(60), 0, 100) / 100.0f;
+  g_r3dEffects.colour = s_runtime_config["ColourGrading"].ValueAsDefault<bool>(false);
+  g_r3dEffects.colourStrength = std::clamp(s_runtime_config["ColourGradingStrength"].ValueAsDefault<int>(60), 0, 100) / 100.0f;
+  g_r3dEffects.wet = s_runtime_config["WetFloor"].ValueAsDefault<bool>(false);
+  g_r3dEffects.wetStrength = std::clamp(s_runtime_config["WetFloorStrength"].ValueAsDefault<int>(50), 0, 100) / 100.0f;
+  g_r3dEffects.shafts = s_runtime_config["LightShafts"].ValueAsDefault<bool>(false);
+  g_r3dEffects.shaftStrength = std::clamp(s_runtime_config["LightShaftsStrength"].ValueAsDefault<int>(50), 0, 100) / 100.0f;
+  g_r3dEffects.haze = s_runtime_config["HeatHaze"].ValueAsDefault<bool>(false);
+  g_r3dEffects.hazeStrength = std::clamp(s_runtime_config["HeatHazeStrength"].ValueAsDefault<int>(50), 0, 100) / 100.0f;
+  g_r3dEffects.rim = s_runtime_config["RimLight"].ValueAsDefault<bool>(false);
+  g_r3dEffects.rimStrength = std::clamp(s_runtime_config["RimLightStrength"].ValueAsDefault<int>(50), 0, 100) / 100.0f;
+  g_r3dEffects.blur = s_runtime_config["DistanceBlur"].ValueAsDefault<bool>(false);
+  g_r3dEffects.blurStrength = std::clamp(s_runtime_config["DistanceBlurStrength"].ValueAsDefault<int>(50), 0, 100) / 100.0f;
+  g_r3dEffects.shadowStrength = std::clamp(s_runtime_config["ShadowStrength"].ValueAsDefault<int>(50), 0, 100) / 100.0f;
+  g_r3dEffects.aoStrength = std::clamp(s_runtime_config["AmbientOcclusionStrength"].ValueAsDefault<int>(80), 0, 100) / 100.0f;
   // 12/05 (owner): our player's name for the others' tags - a LOCAL cabinet's ini PlayerName (or "P<slot>"); a stream /
   // netlink slot gets its player's Discord name when one connects (below)
   if (!streamingEnabled && !s_runtime_config["SatelliteClone"].ValueAsDefault<bool>(false))
@@ -2454,11 +2493,12 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
         ImGui::TextColored(np.checksBad ? ImVec4(1.0f, 0.75f, 0.3f, 1.0f) : val, "Checks:              %d ok, %d differed, %d resyncs", np.checksOk, np.checksBad, np.resyncs);
       }
       ImGui::End();
+      DrawModeNotice(w, h);
       ImGui::Render();
       ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
       return;
     }
-    if (!hud && !tags)
+    if (!hud && !tags && !ModeNoticeOn())
       return;
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo);
     glViewport(0, 0, w, h);
@@ -2469,6 +2509,7 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
       DrawHitSpheres();
     if (s_tagModeLocal < 4 && g_spkNameTags.n > 0)
       DrawNameTags(s_tagModeLocal, s_tagNamesLocal);
+    DrawModeNotice(w, h);
     if (!hud)
     {
       ImGui::Render();
@@ -3407,12 +3448,42 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
         printf("[NameTags] names %s\n", s_tagNamesLocal ? "on" : "off");
       }
       tab_prev = tab_now;
+      // 12/27 (owner): F2 = off -> all -> shadows + corners -> each effect alone -> off
+      static bool f2_prev = false;
+      const bool f2_now = ks[SDL_SCANCODE_F2] != 0;
+      if (f2_now && !f2_prev)
+      {
+        static const struct { bool *on; const char *name; } kFx[] = {
+          { &g_r3dEffects.shadows, "影 / SHADOWS" }, { &g_r3dEffects.ao, "すみ / CORNERS" }, { &g_r3dEffects.bloom, "にじみ / GLOW" },
+          { &g_r3dEffects.water, "水の反射 / WATER" }, { &g_r3dEffects.lights, "炎と必殺技の光 / FIRE LIGHT" }, { &g_r3dEffects.colour, "色味 / COLOURS" },
+          { &g_r3dEffects.wet, "濡れた床 / WET FLOOR" }, { &g_r3dEffects.shafts, "光の筋 / LIGHT SHAFTS" }, { &g_r3dEffects.haze, "熱のゆらぎ / HEAT HAZE" },
+          { &g_r3dEffects.rim, "輪郭の光 / RIM LIGHT" }, { &g_r3dEffects.blur, "遠くのぼかし / DISTANCE BLUR" } };
+        static const int kN = (int) (sizeof(kFx) / sizeof(kFx[0])), kAll = (1 << kN) - 1;
+        int now = 0;
+        for (int i = 0; i < kN; i++)
+          if (*kFx[i].on) now |= 1 << i;
+        int mode = kAll;                                        // (from off, or a mix set in the ini)
+        std::string name = "全部 / ALL EFFECTS";
+        if (now == kAll) { mode = 3; name = "影＋すみ / SHADOWS + CORNERS"; }
+        else if (now == 3) { mode = 1; name = kFx[0].name; }
+        else
+          for (int i = 0; i < kN; i++)
+            if (now == 1 << i) { mode = i + 1 < kN ? 1 << (i + 1) : 0; name = i + 1 < kN ? kFx[i + 1].name : "効果なし / EFFECTS OFF"; }
+        for (int i = 0; i < kN; i++)
+          *kFx[i].on = (mode >> i & 1) != 0;
+        ShowModeNotice("F2  " + name);
+        printf("[Effects] %s\n", name.c_str());
+      }
+      f2_prev = f2_now;
       // 12/05 (owner): F4 = the name tags on our window on / off
       static bool f4_prev = false;
       const bool f4_now = ks[SDL_SCANCODE_F4] != 0;
       if (f4_now && !f4_prev)
       {
         s_tagModeLocal = (s_tagModeLocal + 1) % 5;
+        static const char *const kTagNotice[5] = { "名札：全員＋ボス＋ザコ / TAGS: EVERYONE + BOSSES + ENEMIES", "名札：自分以外＋ボス＋ザコ / TAGS: ALL BUT YOU + BOSSES + ENEMIES",
+                                                   "名札：ボス＋ザコ / TAGS: BOSSES + ENEMIES", "名札：ボスだけ / TAGS: BOSSES", "名札：なし / TAGS OFF" };
+        ShowModeNotice(std::string("F4  ") + kTagNotice[s_tagModeLocal]);
         printf("[NameTags] %s\n", kTagModeName[s_tagModeLocal]);
       }
       f4_prev = f4_now;
@@ -3665,6 +3736,28 @@ static const OwnSetting s_ownSettings[] =
   { "PlayerName", "\"\"", "Name tags" },
   { "NameTags", "true", nullptr },
   { "NameTagSelf", "true", nullptr },
+  { "Shadows", "false", "Shadows cast by the sun, darkened corners, glowing lights, reflections in water (F2), and how strong they are in percent" },
+  { "ShadowStrength", "50", nullptr },
+  { "AmbientOcclusion", "false", nullptr },
+  { "AmbientOcclusionStrength", "80", nullptr },
+  { "Bloom", "false", nullptr },
+  { "BloomStrength", "60", nullptr },
+  { "EffectLights", "false", nullptr },
+  { "EffectLightStrength", "60", nullptr },
+  { "ColourGrading", "false", nullptr },
+  { "ColourGradingStrength", "60", nullptr },
+  { "WetFloor", "false", nullptr },
+  { "WetFloorStrength", "50", nullptr },
+  { "LightShafts", "false", nullptr },
+  { "LightShaftsStrength", "50", nullptr },
+  { "HeatHaze", "false", nullptr },
+  { "HeatHazeStrength", "50", nullptr },
+  { "RimLight", "false", nullptr },
+  { "RimLightStrength", "50", nullptr },
+  { "DistanceBlur", "false", nullptr },
+  { "DistanceBlurStrength", "50", nullptr },
+  { "WaterReflection", "false", nullptr },
+  { "WaterReflectionStrength", "70", nullptr },
   { "Spikeout8Link", "false", "Spikeout Final Edition" },
   { "Spikeout8Players", "false", nullptr },
   { "CostumeSwap", "true", nullptr },

@@ -205,8 +205,11 @@ vec4 texBiLinear(usampler2D texSampler, ivec2 wrapMode, vec2 texSize, ivec2 texP
 	return mix( pInterp_q0, pInterp_q1, b ); // Interpolate in Y direction.
 }
 
+uniform vec2 waterFlow;			// moves the texture of streaming water (R3DEffects::UpdateFlow()), else 0
+
 vec4 GetTextureValue()
 {
+	vec2 texCoord = fsTexCoord + waterFlow;
 	float lod = -log2(gl_FragCoord.w * gl_FragCoord.w * fsLODBase);
 	float numLevels = floor(log2(min(float(baseTexInfo.z), float(baseTexInfo.w)))) - 1.0;	// r3d only generates down to 2:2 for square textures, otherwise its the min dimension
 	float fLevel = clamp(lod, 0.0, numLevels);
@@ -215,7 +218,7 @@ vec4 GetTextureValue()
 
 	ivec2 tex1Pos = GetTexturePosition(iLevel, baseTexInfo.xy);
 	ivec2 tex1Size = GetTextureSize(iLevel, baseTexInfo.zw);
-	vec4 tex1Data = texBiLinear(textureBank[texturePage], textureWrapMode, vec2(tex1Size), tex1Pos, fsTexCoord, iLevel);
+	vec4 tex1Data = texBiLinear(textureBank[texturePage], textureWrapMode, vec2(tex1Size), tex1Pos, texCoord, iLevel);
 
 	// init second texel with blank data to avoid any potentially undefined behavior
 	vec4 tex2Data = vec4(0.0);
@@ -229,7 +232,7 @@ vec4 GetTextureValue()
 	{
 		ivec2 tex2Pos = GetTexturePosition(iLevel+1, baseTexInfo.xy);
 		ivec2 tex2Size = GetTextureSize(iLevel+1, baseTexInfo.zw);
-		tex2Data = texBiLinear(textureBank[texturePage], textureWrapMode, vec2(tex2Size), tex2Pos, fsTexCoord, iLevel+1);
+		tex2Data = texBiLinear(textureBank[texturePage], textureWrapMode, vec2(tex2Size), tex2Pos, texCoord, iLevel+1);
 
 		blendFactor = ffL;
 	}
@@ -240,7 +243,7 @@ vec4 GetTextureValue()
 
 		// microtextures are always 128x128 and only use LOD 0 mipmap
 		ivec2 tex2Pos = GetMicroTexturePos(microTextureID);
-		tex2Data = texBiLinear(textureBank[(texturePage+1)&1], ivec2(0), ivec2(128), tex2Pos, fsTexCoord * scale, 0);
+		tex2Data = texBiLinear(textureBank[(texturePage+1)&1], ivec2(0), ivec2(128), tex2Pos, texCoord * scale, 0);
 
 		blendFactor = -lod * exp2(-microTextureMinLOD) * 0.5;
 		blendFactor = min(blendFactor, 0.5);
@@ -352,6 +355,53 @@ void ComputeSpotlight(vec4 spotEllipse, vec2 spotRange, float viewZ,
 // where it is odd), keeping its alpha. R3DFrameBuffers::Draw() blends it with its
 // neighbour, which has what is behind it. Out1 marks the translucent pixels: the
 // alpha alone can't tell them from the fog layer behind everything.
+uniform sampler2DShadow	shadowMap;
+uniform mat4			shadowMat;			// view space -> the map (0-1)
+uniform vec3			shadowSun;			// towards the sun, view space
+uniform float			shadowStrength;		// 0 = no shadows
+
+// How much of the light is left at this pixel (R3DEffects.h): 1.0, or less where something is between it and the sun
+float SunShadow(vec3 normal, float alpha)
+{
+	if (shadowStrength <= 0.0 || alpha < 0.999) {
+		return 1.0;
+	}
+	float len = length(normal);
+	if (len < 1e-12) {
+		return 1.0;
+	}
+	normal /= len;
+	if (dot(normal, fsViewVertex) > 0.0) {
+		normal = -normal;							// towards the viewer
+	}
+	float facing = smoothstep(0.04, 0.25, dot(normal, shadowSun));	// a side turned away from the sun is already shaded
+	if (lightEnabled && !fixedShading) {			// a round body: by its smooth normals, or its polygons would show
+		vec3 smoothNormal = normalize(fsViewNormal + vec3(1e-6));
+		if (abs(dot(normal, smoothNormal)) < 0.995) {	// (a flat floor stays as above: the low sun of dawn throws a full shadow on it)
+			facing = smoothstep(-0.05, 0.1, dot(normal, shadowSun)) * smoothstep(0.1, 0.5, dot(smoothNormal, shadowSun));
+		}
+	}
+	if (facing <= 0.0) {
+		return 1.0;
+	}
+	vec3 p = (shadowMat * vec4(fsViewVertex + normal * 0.03, 1.0)).xyz;
+	vec2 edge = abs(p.xy * 2.0 - 1.0);
+	float inside = 1.0 - smoothstep(0.85, 0.98, max(edge.x, edge.y));
+	if (inside <= 0.0 || p.z >= 1.0) {
+		return 1.0;
+	}
+	vec2 texel = 1.0 / vec2(textureSize(shadowMap, 0));
+	float lit = 0.0;
+	for (int y = 0; y < 4; y++) {
+		for (int x = 0; x < 4; x++) {
+			lit += textureLod(shadowMap, vec3(p.xy + (vec2(x, y) - 1.5) * 1.5 * texel, p.z - 0.0002), 0.0);
+		}
+	}
+	return 1.0 - shadowStrength * facing * inside * (1.0 - lit / 16.0);
+}
+
+uniform float waterMark;		// 1.0 for a water surface
+
 void WriteOutputs(vec4 colour)
 {
 	bool translucent = colour.a < 0.999;
@@ -365,7 +415,7 @@ void WriteOutputs(vec4 colour)
 		colour.a = 1.0;
 	}
 	out0 = colour;
-	out1 = vec4(translucent ? 1.0 : 0.0, 0.0, 0.0, 0.0);	// gb: the edge (quads, EdgeInfo())
+	out1 = vec4(translucent ? 1.0 : 0.0, 0.0, 0.0, waterMark);	// gb: the edge (quads, EdgeInfo()), a: water (R3DEffects.h)
 }
 
 )glsl";

@@ -39,6 +39,9 @@ public:
 	void	SetMeshUniforms		(const Mesh* m);
 	void	SetModelStates		(const Model* model);
 	void	SetViewportUniforms	(const Viewport *vp);
+	void	SetWaterMark(float mark);
+	void	SetWaterFlow(float u, float v);
+	void	SetShadow			(float strength, const float *mat, const float *sun);	// after SetViewportUniforms(); strength 0 = none
 	void	Start				();
 	void	SetShader			(bool enable = true);
 	GLint	GetVertexAttribPos	(const std::string& attrib);
@@ -122,6 +125,16 @@ private:
 	GLint m_locFogAmbient;
 	GLint m_locProjMat;
 	GLint m_locCota;
+
+	// the sun's shadow (R3DEffects.h)
+	GLint m_locShadowMap;
+	GLint m_locShadowMat;
+	GLint m_locShadowSun;
+	GLint m_locWaterMark	= -1;
+	float m_waterMark		= 0.0f;
+	GLint m_locWaterFlow	= -1;
+	float m_waterFlow[2]	= {};
+	GLint m_locShadowStrength;
 
 	// lighting / other
 	GLint m_locLighting;

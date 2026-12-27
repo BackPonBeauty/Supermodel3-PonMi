@@ -431,6 +431,7 @@ static const char *SBCharName(unsigned ch, unsigned slot)
 }
 bool g_spkResetWanted = false;	// 12/27: the main loop resets the game (a new NVRAM has its COMM ID now)
 static void SpikeoutSBCharsTick(UINT8 *ram);
+extern void SetEffectStage(int stage, int area);   // R3DEffects.cpp
 static bool Sel8Test(); extern volatile int g_sel8Cell, g_cont8Row; extern volatile bool g_sel8On;
 static void SpikeoutSBInput(const UINT8 *ram, UINT8 &data);
 // 12/21 (owner: "port the moves"): partover/sbmot_N.bin (N = body 0 Spike/Gorn, 1 White/Alberto, 2 Linda/Hikaru, 3 Tenshin/
@@ -4813,6 +4814,7 @@ void CModel3::RunMainBoardFrame(void)
 	if (ArenaTick(ram)) g_fn.ok = false;   // 12/23: the bots' floor map is made again
 	if (g_sbChars) SBPreload(crom);
 	SpikeoutSBCharsTick(ram);   // 12/20 SBChars
+	SetEffectStage(ram[0x10402C ^ 3], ram[0x10402D ^ 3]);   // 12/27 (owner): the picture effects that follow the stage
 	// 12/27: the very first run, no NVRAM file yet: the game sets its memory up as SINGLE. Once that is there it gets our COMM ID, and
 	// the game starts again with it (Main.cpp)
 	if (g_commWant >= 0 && s_soloCommOld < 0)

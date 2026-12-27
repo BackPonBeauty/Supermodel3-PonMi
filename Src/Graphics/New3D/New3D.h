@@ -43,6 +43,7 @@
 #include "R3DScrollFog.h"
 #include "PolyHeader.h"
 #include "R3DFrameBuffers.h"
+#include "R3DEffects.h"
 #include <mutex>
 #include "TextureBank.h"
 
@@ -328,6 +329,9 @@ private:
 	R3DShader m_r3dShader;
 	R3DScrollFog m_r3dScrollFog;
 	R3DFrameBuffers m_r3dFrameBuffers;
+	R3DEffects m_effects;
+	bool m_shadowMapDrawn = false;		// this frame
+	unsigned	m_effectFrame = 0;					// moves the water
 	GLuint m_aaTarget;						// optional, maybe zero
 
 	struct

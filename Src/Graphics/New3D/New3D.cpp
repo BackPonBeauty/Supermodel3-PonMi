@@ -459,6 +459,10 @@ bool CNew3D::RenderScene(int priority, bool renderOverlay)
 	glActiveTexture(GL_TEXTURE5);
 	m_textureBank[5].Bind();
 	for (int i = 6; i < 14; i++) { glActiveTexture(GL_TEXTURE0 + i); m_textureBank[i].Bind(); }
+	if (m_shadowMapDrawn) {
+		glActiveTexture(GL_TEXTURE0 + R3DEffects::SHADOW_TEX_UNIT);
+		glBindTexture(GL_TEXTURE_2D, m_effects.ShadowTexture());
+	}
 	glActiveTexture(GL_TEXTURE0);
 
 	bool hasOverlay = false;		// (high priority polys)
@@ -473,6 +477,8 @@ bool CNew3D::RenderScene(int priority, bool renderOverlay)
 		glViewport(n.viewport.x, n.viewport.y, n.viewport.width, n.viewport.height);
 
 		m_r3dShader.SetViewportUniforms(&n.viewport);
+		const bool shadowed = m_shadowMapDrawn && !renderOverlay && R3DEffects::IsWorldViewport(n.viewport);
+		m_r3dShader.SetShadow(shadowed ? g_r3dEffects.shadowStrength : 0.0f, m_effects.ShadowMatrix(), m_effects.SunView());
 
 		// PRO-1000: layered polygons (decals) go after all non-layered geometry in the viewport, so they are
 		// tested against the surface they sit on
@@ -486,6 +492,8 @@ bool CNew3D::RenderScene(int priority, bool renderOverlay)
 					continue;
 				}
 
+				const bool person = (g_r3dEffects.Finish() || g_r3dEffects.wet) && g_spkEyeMat[16] != 0 && R3DEffects::IsPerson(m, g_spkEyeMat);
+
 				for (auto& mesh : *m.meshes) {
 
 					if (mesh.highPriority) {
@@ -494,12 +502,16 @@ bool CNew3D::RenderScene(int priority, bool renderOverlay)
 
 					if (mesh.layered != (layeredPass == 1)) continue;
 					if (mesh.highPriority != renderOverlay) continue;
+					if (mesh.ovalShadow && shadowed && m_effects.HasShadow(m)) continue;	// the sun's shadow takes its place
 
 					if (!matrixLoaded) {
 						m_r3dShader.SetModelStates(&m);
 						matrixLoaded = true;		// do this here to stop loading matrices we don't need. Ie when rendering non transparent etc
 					}
 
+					m_r3dShader.SetWaterMark(mesh.water ? 1.0f : person ? (m.scenery ? 0.35f : 0.2f) : m.scenery ? 0.5f : 0.0f);
+					const bool slowed = mesh.flowing && g_r3dEffects.water;
+					m_r3dShader.SetWaterFlow(slowed ? m_effects.FlowUV()[0] : 0.0f, slowed ? m_effects.FlowUV()[1] : 0.0f);
 					m_r3dShader.SetMeshUniforms(&mesh);
 					glDrawArrays(m_primType, mesh.vboOffset, mesh.vertexCount);
 				}
@@ -941,6 +953,22 @@ void CNew3D::RenderFrame(void)
 		}
 	}
 
+	m_effectFrame++;
+
+	// the sun's shadows (R3DEffects.h): the map, before the scene that looks into it
+	m_shadowMapDrawn = false;
+	if (g_r3dEffects.shadows && g_r3dEffects.shadowStrength > 0.0f && g_spkEyeMat[16] != 0 && !R3DEffects::IsNight()) {
+		m_vbo.Bind(true);
+		m_shadowMapDrawn = m_effects.DrawShadowMap(m_nodes, s_worldNode, g_spkEyeMat, m_numPolyVerts == 4);
+	}
+
+	if (g_r3dEffects.water && g_spkEyeMat[16] != 0) {
+		m_effects.UpdateFlow(m_nodes, g_spkEyeMat, m_effectFrame);
+	}
+	if ((g_r3dEffects.lights || g_r3dEffects.haze) && g_spkEyeMat[16] != 0) {
+		m_effects.FindScenery(m_nodes, g_spkEyeMat, m_effectFrame);
+	}
+
 	// Our frame: cleared (with the translucent marker), then the fog layers if any, which only write the colour
 	m_r3dFrameBuffers.Bind(true);
 	glClear(GL_COLOR_BUFFER_BIT);
@@ -973,6 +1001,53 @@ void CNew3D::RenderFrame(void)
 			}
 
 			DisableRenderStates();
+
+			// ambient occlusion on the world, while its depth is still there, and bloom, before the 3D HUD is drawn
+			if (pri == 0 && !renderOverlay && (g_r3dEffects.ao || g_r3dEffects.bloom || g_r3dEffects.water || g_r3dEffects.lights || g_r3dEffects.wet || g_r3dEffects.Finish()) && s_worldNode >= 0) {
+				for (const auto& n : m_nodes) {
+					if (R3DEffects::IsWorldViewport(n.viewport) && !n.models.empty()) {
+						if (g_r3dEffects.ao) {
+							m_effects.DrawAO(m_r3dFrameBuffers.ColourTexture(), m_r3dFrameBuffers.DepthTexture(), m_r3dFrameBuffers.Width(), m_r3dFrameBuffers.Height(), n.viewport);
+						}
+						if (g_r3dEffects.lights && g_spkEyeMat[16] != 0) {
+							m_effects.DrawLights(m_r3dFrameBuffers.ColourTexture(), m_r3dFrameBuffers.MarkTexture(), m_r3dFrameBuffers.DepthTexture(), m_r3dFrameBuffers.Width(), m_r3dFrameBuffers.Height(), n.viewport, g_spkEyeMat);
+						}
+						const float seconds = (float)(m_effectFrame % 216000) / 60.0f;
+						if (g_r3dEffects.wet && g_spkEyeMat[16] != 0 && R3DEffects::HasWetFloor()) {
+							m_effects.DrawWater(m_r3dFrameBuffers.ColourTexture(), m_r3dFrameBuffers.MarkTexture(), m_r3dFrameBuffers.DepthTexture(), m_aaTarget,
+								m_r3dFrameBuffers.Width(), m_r3dFrameBuffers.Height(), n.viewport, g_spkEyeMat, seconds, true);
+						}
+						if (g_r3dEffects.water && g_spkEyeMat[16] != 0) {
+							const Viewport *water = nullptr;		// the world can be in several nodes: whichever has the water
+							for (const auto& w : m_nodes) {
+								if (!R3DEffects::IsWorldViewport(w.viewport)) {
+									continue;
+								}
+								for (const auto& m : w.models) {
+									for (const auto& mesh : *m.meshes) {
+										if (mesh.water) {
+											water = &w.viewport;
+										}
+									}
+								}
+							}
+							if (water) {
+								m_effects.DrawWater(m_r3dFrameBuffers.ColourTexture(), m_r3dFrameBuffers.MarkTexture(), m_r3dFrameBuffers.DepthTexture(), m_aaTarget,
+									m_r3dFrameBuffers.Width(), m_r3dFrameBuffers.Height(), *water, g_spkEyeMat, seconds);
+							}
+						}
+						if (g_r3dEffects.bloom) {
+							m_effects.DrawBloom(m_r3dFrameBuffers.ColourTexture(), m_r3dFrameBuffers.MarkTexture(), m_r3dFrameBuffers.DepthTexture(), m_r3dFrameBuffers.Width(), m_r3dFrameBuffers.Height(), n.viewport);
+						}
+						if (g_r3dEffects.Finish() && g_spkEyeMat[16] != 0) {
+							m_effects.DrawFinish(m_r3dFrameBuffers.ColourTexture(), m_r3dFrameBuffers.MarkTexture(), m_r3dFrameBuffers.DepthTexture(), m_aaTarget,
+								m_r3dFrameBuffers.Width(), m_r3dFrameBuffers.Height(), n.viewport, g_spkEyeMat, seconds);
+						}
+						m_r3dFrameBuffers.Bind(true);
+						break;
+					}
+				}
+			}
 
 			if (!hasOverlay) break;								// no high priority polys
 		}
@@ -2568,6 +2643,18 @@ void CNew3D::CacheModel(Model *m, const UINT32 *data)
 		else {
 			// calculate VBO values for current mesh
 			it.second.vboOffset		= (int)m_polyBufferRom.size();
+			if (!it.second.verts.empty()) {
+				float lo[3], hi[3], d = 0;
+				for (int c = 0; c < 3; c++) { lo[c] = hi[c] = it.second.verts[0].base.pos[c]; }
+				for (const auto& v : it.second.verts) {
+					for (int c = 0; c < 3; c++) { lo[c] = std::min(lo[c], v.base.pos[c]); hi[c] = std::max(hi[c], v.base.pos[c]); }
+				}
+				for (int c = 0; c < 3; c++) { d += (hi[c] - lo[c]) * (hi[c] - lo[c]); }
+				it.second.extent = std::sqrt(d);
+				it.second.water = R3DEffects::IsWater(it.second, it.second.verts);
+				if (it.second.water) R3DEffects::FindFlow(it.second, it.second.verts);
+				it.second.ovalShadow = R3DEffects::IsOvalShadow(it.second, it.second.verts);
+			}
 			it.second.vertexCount	= (int)it.second.verts.size();
 
 			// copy poly data to main buffer

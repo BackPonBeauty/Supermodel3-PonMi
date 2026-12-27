@@ -27,7 +27,7 @@ namespace New3D {
 R3DFrameBuffers::R3DFrameBuffers()
 {
 	m_frameBufferID = 0;
-	m_renderBufferID = 0;
+	m_depthTexID = 0;
 	m_colourTexID = 0;
 	m_markTexID = 0;
 	m_width = 0;
@@ -69,10 +69,14 @@ Result R3DFrameBuffers::CreateFBO(int width, int height)
 	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, m_markTexID, 0);
 
 	// depth/stencil attachment
-	glGenRenderbuffers(1, &m_renderBufferID);
-	glBindRenderbuffer(GL_RENDERBUFFER, m_renderBufferID);
-	glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH32F_STENCIL8, width, height);
-	glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, m_renderBufferID);
+	glGenTextures(1, &m_depthTexID);
+	glBindTexture(GL_TEXTURE_2D, m_depthTexID);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH32F_STENCIL8, width, height, 0, GL_DEPTH_STENCIL, GL_FLOAT_32_UNSIGNED_INT_24_8_REV, nullptr);
+	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D, m_depthTexID, 0);
 
 	// check setup was successful (while bound)
 	auto fboStatus = glCheckFramebufferStatus(GL_FRAMEBUFFER);
@@ -86,11 +90,10 @@ void R3DFrameBuffers::DestroyFBO()
 {
 	if (m_frameBufferID) {
 		glBindFramebuffer(GL_FRAMEBUFFER, 0);
-		glDeleteRenderbuffers(1, &m_renderBufferID);
 		glDeleteFramebuffers(1, &m_frameBufferID);
 	}
 
-	for (GLuint *tex : { &m_colourTexID, &m_markTexID }) {
+	for (GLuint *tex : { &m_colourTexID, &m_markTexID, &m_depthTexID }) {
 		if (*tex) {
 			glDeleteTextures(1, tex);
 			*tex = 0;
@@ -98,7 +101,6 @@ void R3DFrameBuffers::DestroyFBO()
 	}
 
 	m_frameBufferID = 0;
-	m_renderBufferID = 0;
 	m_width = 0;
 	m_height = 0;
 }

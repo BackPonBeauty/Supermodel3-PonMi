@@ -159,6 +159,7 @@ void WriteOutputs(vec4 colour);
 float Sqr(float a);
 float SqrLength(vec2 a);
 void ComputeSpotlight(vec4 spotEllipse, vec2 spotRange, float viewZ, out float lobeEffect, out float lobeFogEffect);
+float SunShadow(vec3 normal, float alpha);
 
 void main()
 {
@@ -166,6 +167,8 @@ void main()
 	vec4 colData;
 	vec4 finalData;
 	vec4 fogData;
+
+	vec3 faceNormal = cross(dFdx(fsViewVertex), dFdy(fsViewVertex));	// before anything can discard
 
 	if(fsDiscardPoly > 0.0) {
 		discard;		//emulate back face culling here
@@ -268,6 +271,9 @@ void main()
 
 	// Final clamp: we need it for proper shading in dimmed light and dark ambients
 	finalData.rgb = min(finalData.rgb, vec3(1.0));
+
+	// The sun's shadow (R3DEffects.h; 1.0 when off)
+	finalData.rgb *= SunShadow(faceNormal, finalData.a);
 
 	// Spotlight on fog
 	vec3 lSpotFogColor = spotFogColor * fogAttenuation * fogColour.rgb * lobeFogEffect;

@@ -19,6 +19,7 @@
  **/
 
 #include "R3DShader.h"
+#include "R3DEffects.h"
 #include "R3DShaderQuads.h"
 #include "R3DShaderTriangles.h"
 #include "R3DShaderCommon.h"
@@ -203,6 +204,19 @@ bool R3DShader::LoadShader(const char* vertexShader, const char* fragmentShader)
 	m_locTransLayer			= glGetUniformLocation(m_shaderProgram, "transLayer");
 
 	m_locCota				= glGetUniformLocation(m_shaderProgram, "cota");
+
+	m_locShadowMap			= glGetUniformLocation(m_shaderProgram, "shadowMap");
+	m_locShadowMat			= glGetUniformLocation(m_shaderProgram, "shadowMat");
+	m_locShadowSun			= glGetUniformLocation(m_shaderProgram, "shadowSun");
+	m_locWaterMark			= glGetUniformLocation(m_shaderProgram, "waterMark");
+	m_locWaterFlow			= glGetUniformLocation(m_shaderProgram, "waterFlow");
+	m_locShadowStrength		= glGetUniformLocation(m_shaderProgram, "shadowStrength");
+
+	// always its own unit: two kinds of samplers on one unit make every draw call fail, even with the shadows off
+	glUseProgram(m_shaderProgram);
+	glUniform1i(m_locShadowMap, R3DEffects::SHADOW_TEX_UNIT);
+	glUniform1f(m_locShadowStrength, 0.0f);
+	glUseProgram(0);
 
 	return true;
 }
@@ -449,6 +463,34 @@ void R3DShader::SetViewportUniforms(const Viewport *vp)
 	glUniform1i(m_locStep15Luminous, vp->step15Luminous);
 
 	glUniform1f(m_locCota, vp->cota);
+}
+
+void R3DShader::SetShadow(float strength, const float *mat, const float *sun)
+{
+	glUniform1f(m_locShadowStrength, strength);
+	if (strength > 0.0f) {
+		glUniformMatrix4fv(m_locShadowMat, 1, GL_FALSE, mat);
+		glUniform3fv(m_locShadowSun, 1, sun);
+	}
+}
+
+// written to the translucent marker's alpha: which pixels are water (R3DEffects::DrawWater())
+void R3DShader::SetWaterMark(float mark)
+{
+	if (m_dirtyMesh || mark != m_waterMark) {
+		glUniform1f(m_locWaterMark, mark);
+		m_waterMark = mark;
+	}
+}
+
+// added to the texture coordinates (R3DEffects::UpdateFlow())
+void R3DShader::SetWaterFlow(float u, float v)
+{
+	if (m_dirtyMesh || u != m_waterFlow[0] || v != m_waterFlow[1]) {
+		glUniform2f(m_locWaterFlow, u, v);
+		m_waterFlow[0] = u;
+		m_waterFlow[1] = v;
+	}
 }
 
 void R3DShader::SetModelStates(const Model* model)

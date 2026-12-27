@@ -50,13 +50,19 @@ public:
 	// Draws the frame to the bound frame buffer, blending the translucent pixels
 	void	Draw();
 
+	GLuint	ColourTexture() const	{ return m_colourTexID; }
+	GLuint	MarkTexture() const		{ return m_markTexID; }
+	GLuint	DepthTexture() const	{ return m_depthTexID; }
+	int		Width() const			{ return m_width; }
+	int		Height() const			{ return m_height; }
+
 private:
 
 	GLuint	CreateTexture(int width, int height, GLint format);
 	void	AllocShader();
 
 	GLuint m_frameBufferID;
-	GLuint m_renderBufferID;
+	GLuint m_depthTexID;		// depth (reverse z) and stencil; a texture, for R3DEffects
 	GLuint m_colourTexID;		// the frame
 	GLuint m_markTexID;			// r = 1: a translucent pixel
 	int m_width;

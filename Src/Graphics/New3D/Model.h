@@ -156,6 +156,14 @@ struct Mesh
 	// opengl resources
 	int vboOffset		= 0;			// this will be calculated later
 	int vertexCount		= 0;			// /3 for triangles /4 for quads
+
+	bool water			= false;		// a water surface (R3DEffects::IsWater()), never for dynamic models
+	bool flowing		= false;		// water that streams: the game shows a row of models in turn, the texture a step further on each
+	float flowUV[2]		= {};			// its first vertex: the texture coordinates
+	float flowPos[2]	= {};			// and the place (x, z)
+	float flowDir[2][3]	= {};			// the way on the model that one whole texture takes, in u and in v
+	bool ovalShadow		= false;		// a piece of the game's own shadow of a person (R3DEffects::IsOvalShadow()), never for dynamic models
+	float extent		= 0;			// how big it is (its bounding box's diagonal), 0 for dynamic models: R3DEffects
 };
 
 struct SortingMesh : public Mesh		// This struct temporarily holds the model data, before it gets copied to the main buffer
@@ -184,6 +192,8 @@ struct Model
 
 	//node transparency
 	float alpha = 1.0f;
+
+	bool scenery = false;	// no fire or special move (R3DEffects::FindScenery)
 };
 
 struct Viewport
