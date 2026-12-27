@@ -1320,11 +1320,24 @@ static void SpkBuildAvatar(const std::string &id, const std::string &avh, bool g
   if (ok) av[24] |= 2 | (gav ? 8 : 0);
   else { memset(av + 8, 0, 16); av[24] &= 1; }
 }
-// 12/07 (owner): F4 cycles the tags: 0 everyone + bosses + small fry, 1 all but our own player + bosses + small fry,
-// 2 bosses + small fry, 3 bosses only, 4 none
-static int s_tagModeLocal = 0, s_tagModeStream = 0;
+enum NameTagMode
+{
+  TagsEveryone,
+  TagsExceptSelf,
+  TagsEnemies,
+  TagsBosses,
+  TagsOff,
+  TagsPlayers,
+  TagModeCount
+};
+
+static constexpr int kStreamTagModeCount = TagsOff + 1;
+static int s_tagModeLocal = TagsEveryone, s_tagModeStream = TagsEveryone;
 static bool s_tagNamesLocal = true;   // 12/10 (owner): Tab = the names on our window on / off (the HP bar and the special marks stay)
-static const char *const kTagModeName[5] = { "everyone + bosses + small fry", "all but self + bosses + small fry", "bosses + small fry", "bosses only", "off" };
+static const char *const kTagModeName[TagModeCount] = {
+  "everyone + bosses + small fry", "all but self + bosses + small fry", "bosses + small fry",
+  "bosses only", "off", "players only"
+};
 static ImFont *s_tagFont = nullptr;
 // 12/11 (owner: "the Discord profile icon on the tag, left of the HP bar"): the avatar picture from Discord's CDN, fetched once
 // per picture in the background (64 px PNG), turned into a GL texture here (the drawing thread). av = link record +0x2DC
@@ -1487,7 +1500,9 @@ static void DrawNameTags(int mode, bool names = true)
   {
     const SpkNameTag &t = nt.t[i];
     const bool player = !t.boss && !t.mob;
-    if (mode >= 4 || (mode == 3 && !t.boss) || (mode == 2 && player) || (mode == 1 && player && t.slot == nt.self)) continue;
+    if (mode == TagsOff || (mode == TagsPlayers && !player) || (mode == TagsBosses && !t.boss) ||
+        (mode == TagsEnemies && player) || (mode == TagsExceptSelf && player && t.slot == nt.self))
+      continue;
     const float *p = t.pos;   // eye = E (p, 1); GL eye space looks down -z
     const float ex = E[0] * p[0] + E[4] * p[1] + E[8] * p[2] + E[12];
     const float ey = E[1] * p[0] + E[5] * p[1] + E[9] * p[2] + E[13];
@@ -2338,7 +2353,7 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
     PonUI::AddWindowsFont(16.0f);   // 11/24 (owner): the overlay's text in a Windows font
   s_tagFont = PonUI::AddWindowsFont(24.0f, true);   // 12/05: the name tags (Japanese names: the glyphs load as needed)
   g_spkHitViz = s_runtime_config["HitSpheres"].ValueAsDefault<bool>(false);   // 12/22 (owner): the hit spheres over the picture
-  s_tagModeLocal = !s_runtime_config["NameTags"].ValueAsDefault<bool>(true) ? 4 : !s_runtime_config["NameTagSelf"].ValueAsDefault<bool>(true) ? 1 : 0;
+  s_tagModeLocal = !s_runtime_config["NameTags"].ValueAsDefault<bool>(true) ? TagsOff : !s_runtime_config["NameTagSelf"].ValueAsDefault<bool>(true) ? TagsExceptSelf : TagsEveryone;
   s_tagModeStream = s_tagModeLocal;
   // 12/05 (owner): our player's name for the others' tags - a LOCAL cabinet's ini PlayerName (or "P<slot>"); a stream /
   // netlink slot gets its player's Discord name when one connects (below)
@@ -2399,7 +2414,7 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
       return;
     NetlinkStats st = NetlinkClientStats();
     const bool hud = s_netlinkHud && st.on;
-    const bool tags = (s_tagModeLocal < 4 && g_spkNameTags.n > 0) || g_spkHitViz;   // 12/05 (owner): name tags on our window (F4); 12/22 HitSpheres
+    const bool tags = (s_tagModeLocal != TagsOff && g_spkNameTags.n > 0) || g_spkHitViz;   // 12/05 (owner): name tags on our window (F4); 12/22 HitSpheres
     // Netplay step 2: the latency display of a one-cabinet game (F3) - a seat, a spectator, the host
     const Netplay::Stats np = Netplay::ClientStats();
     if (s_netlinkHud && (np.on || Netplay::HostOn()))
@@ -2467,7 +2482,7 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
     ImGui::NewFrame();
     if (g_spkHitViz)
       DrawHitSpheres();
-    if (s_tagModeLocal < 4 && g_spkNameTags.n > 0)
+    if (s_tagModeLocal != TagsOff && g_spkNameTags.n > 0)
       DrawNameTags(s_tagModeLocal, s_tagNamesLocal);
     if (!hud)
     {
@@ -2508,7 +2523,7 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
     bool hasBitrate = false;   // 11/24: the bitrate notice is the client's now (PushBitrateNotify sends a NOTICE)
     (void) now;
     // 12/05 (owner): the name tags in the stream picture (the stream client's F4 turns them off / on)
-    const bool tags = s_tagModeStream < 4 && g_spkNameTags.n > 0 && superAA->IsStreamingEnabled() && superAA->IsEncodeOn();
+    const bool tags = s_tagModeStream != TagsOff && g_spkNameTags.n > 0 && superAA->IsStreamingEnabled() && superAA->IsEncodeOn();
     bool needDraw   = s_debugPanelVisible || hasBitrate || tags;
     if (!needDraw) return;
 
@@ -2628,7 +2643,7 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
     cb.onMetaKeys = [](uint8_t risen) {
       if (risen & StreamProto::META_NAMES)   // 12/05 (owner): the stream client's F4
       {
-        s_tagModeStream = (s_tagModeStream + 1) % 5;
+        s_tagModeStream = (s_tagModeStream + 1) % kStreamTagModeCount;
         printf("[NameTags] In the stream picture: %s\n", kTagModeName[s_tagModeStream]);
       }
       // Bitrate ceiling up/down from the client's arrow keys (SV-15, same as the old XInput meta keys)
@@ -3412,7 +3427,7 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
       const bool f4_now = ks[SDL_SCANCODE_F4] != 0;
       if (f4_now && !f4_prev)
       {
-        s_tagModeLocal = (s_tagModeLocal + 1) % 5;
+        s_tagModeLocal = (s_tagModeLocal + 1) % TagModeCount;
         printf("[NameTags] %s\n", kTagModeName[s_tagModeLocal]);
       }
       f4_prev = f4_now;
