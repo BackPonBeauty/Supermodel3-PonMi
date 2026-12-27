@@ -405,6 +405,8 @@ static int g_spikeoutAIChar = -1;   // AIChar (11/14): the character a bot picks
 // the costume's texture offset). A bot takes AIChar gorn / alberto / hikaru / fengli (or 4-7).
 bool g_sbChars = false;
 static UINT8 s_sbOwn = 0;
+static int s_sbOwnLoad = -1;	// 12/27: the published set of a state just loaded (SpikeoutSBCharsTick)
+static bool s_sbOwnKeep = false;	// 12/27: who plays came with a state: a bot keeps that set until its next select / continue
 static bool s_sbLoaded = false;	// 12/25: a state was loaded - the players' flags count at once (SpikeoutSBCharsTick)
 static int g_sbBotPick = 0;
 // 12/25 (owner: after a state load on the select the lever did nothing): the select's own state (Sel8Input), kept in the save state
@@ -594,6 +596,23 @@ static UINT32 SBMotTable(const UINT8 *ram, UINT8 *crom)
 // u32 n, n x (u32 motion id, u32 part)) gives the part: a copy of the record with that part goes to an empty (0xFF) piece of
 // the fixed CROM (0xFF880000) and the pointer read returns the copy for a player who is a Spikers Battle character.
 static UINT32 g_sbHitPtr[kSBSets][3401], g_sbHitNew[100];	// [SBSetIdx]; g_sbHitNew: ids 3401..., the thrown one's records
+// 12/28 (owner: "Kitty's B+J is a double jump"): her three (2084-2086, short / middle / long) have no part 0x300 ("jumps by its own motion"),
+// so the game's own jump came first and the somersault on top. Every other character's record has one. It is put in behind the hit
+// (word 18), as SBCharMaker does it for the others: the frames of Linda's own, moved along with the hit; the rest from Linda's record.
+// A pack that has it already stays as it is
+static void SBKittyJump(std::vector<UINT8> &r, UINT32 id, const UINT8 *crom)	// r = the record, big-endian
+{
+	auto w = [&](size_t k) { return r[2 * k] << 8 | r[2 * k + 1]; };
+	if (r.size() < 40 || w(6) != 0x200 || w(10) >> 8 != 4 || w(18) != 0x800) return;
+	const UINT32 p = *(const UINT32 *) &crom[0x2D0000 + 4 * id];
+	if (p < 0xFF800000 || p >= 0xFFFFFF80 || (p & 3)) return;
+	UINT8 part[24];
+	for (UINT32 k = 0; k < 24; k++) part[k] = crom[((p & 0x7FFFFF) + 36 + k) ^ 3];
+	if (part[0] != 3 || part[1] != 0) return;
+	const UINT8 from = id == 2084 ? 11 : 10, to = id == 2084 ? 35 : 32;
+	part[2] = part[4] = part[6] = 0; part[3] = from; part[5] = part[7] = to;
+	r.insert(r.begin() + 36, part, part + 24);
+}
 static void SBHitLoad(UINT8 *crom)
 {
 	UINT32 at = 0x080000;
@@ -647,8 +666,12 @@ static void SBHitLoad(UINT8 *crom)
 		if (fread(h, 4, 2, f) == 2 && h[0] == 0x31544253 && h[1] <= 200)
 			for (UINT32 i = 0; i < h[1] && fread(e, 4, 2, f) == 2; i++)
 			{
-				if (e[0] < 1 || e[0] > kSBMotMax || e[1] > 0x400 || at + e[1] + 4 > lim) break;
-				for (UINT32 k = 0; k < e[1]; k++) crom[(at + k) ^ 3] = (UINT8) fgetc(f);
+				if (e[0] < 1 || e[0] > kSBMotMax || e[1] > 0x400 || at + e[1] + 28 > lim) break;
+				std::vector<UINT8> rec(e[1]);
+				for (UINT8 &x : rec) x = (UINT8) fgetc(f);
+				if (c2 == 6 && e[0] >= 2084 && e[0] <= 2086) SBKittyJump(rec, e[0], crom);
+				e[1] = (UINT32) rec.size();
+				for (UINT32 k = 0; k < e[1]; k++) crom[(at + k) ^ 3] = rec[k];
 				// 12/26 (owner: "Shenlong's fully charged C hardly hits"): his shoulder charge (2040) hits with Spikers Battle's part 0x37 (chest,
 				// waist, thighs), a number past the end of Spikeout's table (0x90878, 0x00-0x36): three stray spheres. 0x34 = Spikeout's
 				// own nearest set: chest, both arms, thighs (12 spheres)
@@ -4336,6 +4359,16 @@ void CModel3::LoadState(CBlockFile *SaveState)
       if (ver == 2) SaveState->Read(w, sizeof(w));
       if ((w[0] & 0xFF) >= 1 && (w[0] & 0xFF) <= 16 && w[1] <= 3) { s_sel8Load = (int) (w[0] & 0x1FF); g_sel8Cell = (int) (w[0] & 0xFF) - 1; s_sbOwn = (UINT8) w[1]; }
       s_sbLoaded = false;
+      if (ver == 2 && w[1] <= 3) s_sbOwn = (UINT8) w[1];
+    }
+    // 12/27 (owner: a loaded new character became White): our own set comes with the state in a stage too, not only on the
+    // select screen - this run's (0 after the start) went out as our flag and took the player back to the old character
+    const UINT32 own = *(const UINT32 *) &ram[0x140100 + 0x2F8];
+    if ((own >> 16) == 0x5342u)
+    {
+      if (ver != 2) s_sbOwn = (UINT8) (own & 3);
+      s_sbOwnLoad = (int) (own & 3);
+      s_sbOwnKeep = true;
     }
   }
   SpikeoutSoloLoaded(ram);
@@ -5780,6 +5813,8 @@ static void SpikeoutSBCharsTick(UINT8 *ram)
 	// the host's: they come in the followed node's own segment, +0x2F8 (bits 0-1 the set, 8-10 the body + 1, 11-15 the cell + 1)
 	const bool netClient = g_satClone.on && NetlinkClientOn() && !NetlinkClientIsWatch();
 	static UINT8 s_pub = 0;
+	if (s_sbOwnLoad >= 0) { s_pub = (UINT8) s_sbOwnLoad; s_sbOwnLoad = -1; }
+	if (ram[0x140104 ^ 3] == 2 || s_sbContRow >= 0) s_sbOwnKeep = false;	// picked anew
 	if (netClient)
 	{
 		const UINT32 w = *(const UINT32 *) &ram[0x140100 + 0x2F8];	// (until the first segment: from the host's state)
@@ -5795,7 +5830,7 @@ static void SpikeoutSBCharsTick(UINT8 *ram)
 		s_sbOwn = s_pub; g_sel8Cell = cell >= 0 && cell < 16 ? cell : -1;
 		if (g_sel8Cell >= 0) { int st, bd; SB12Of(g_sel8Cell, st, bd); s_sbOwn = (UINT8) st; }
 	}
-	if (g_spikeoutAI && !SpkHumanHere() && !Sel8Test()) s_sbOwn = (UINT8) g_sbBotPick;
+	if (g_spikeoutAI && !SpkHumanHere() && !Sel8Test() && !s_sbOwnKeep) s_sbOwn = (UINT8) g_sbBotPick;
 	{	// 12/21 (owner: the close-up after the pick showed the old character): the own link state leaves 2 at the pick, the
 		// game's select mode (0x104008 = 5) lasts until the close-up is over
 		static bool sel = false;
