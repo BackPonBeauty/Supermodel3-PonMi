@@ -1,13 +1,157 @@
-# 🎮 Supermodel3-PonMi — Spikeout FE 8-link & WAN streaming
+# 🎮 Supermodel3-PonMi — Spikeout Final Edition for up to 8 players
 
-<img width="1920" height="1080" alt="vlcsnap-2026-11-14-16h07m11s076" src="https://github.com/user-attachments/assets/9f0bce05-759c-4869-9e6d-71a7ff5e107f" />
-<img width="1920" height="1080" alt="vlcsnap-2026-11-14-14h18m37s350" src="https://github.com/user-attachments/assets/e3c38231-1e39-4c26-86ed-c8ce4c81f9ec" />
+<img width="640" alt="Eight players in one fight" src="Docs/Images/8players.gif" />
 
+**4人用だったスパイクアウト ファイナルエディションを、最大8人で遊べます。ボットと一人でも、ネットで友達とも。**
 
-**Start a host in the launcher, pick a slot in the lobby, and play.**
-**StreamReceiver, XinputReceiver and ViGEmBus are no longer needed.**
+**The arcade game was made for 4 players. Here 8 can fight side by side: with bots on your own, or with friends over the internet.**
+A Windows build of the Sega Model 3 emulator [Supermodel](https://github.com/trzy/Supermodel). The emulator is free and open source (GPL v3).
 
-> Build 20261228 / PonLuncher 3.0.9
+### [⬇️ 最新版をダウンロード / Download the latest version](https://github.com/BackPonBeauty/Supermodel3-PonMi/releases/latest)
+
+> Build 20261228 / PonLuncher 3.0.9 · Windows 10 / 11, 64-bit
+
+**[日本語](#-日本語)** · **[English](#-english)**
+
+---
+
+## 🇯🇵 日本語
+
+### ▶️ ボットと一人で遊ぶ（ログインなし）
+
+1. [最新版のzip](https://github.com/BackPonBeauty/Supermodel3-PonMi/releases/latest)をダウンロードして、解凍します
+2. 自分のROM `spikeofe.zip` を `PonMi/Roms/` に入れます（ゲームは入っていません）
+3. コントローラーをつないで `PonMi/PonLuncher.exe` を起動し、**MAIN** タブで **SOLO** を押します（人数は **LINKS** で2〜8人。はじめは8人です）
+
+タイトル画面で **START** を押せば始まります。ボットは自動で入ってきます。
+
+| Xbox型コントローラー | ゲーム |
+|---|---|
+| X | ビート |
+| Y | チャージ |
+| RB | ジャンプ |
+| A | シフト |
+| START / BACK | スタート / コイン |
+
+#### 便利なキー（キーボード）
+
+| キー | 表示するもの |
+|---|---|
+| **F4** | キャラクターの頭の上の**名前タグ**（名前、HPバー、スペシャルの残り）。押すたびに切り替わります：全員＋敵 → 自分以外＋敵 → 敵だけ → ボスだけ → なし |
+| **Tab** | 名前タグの**名前だけ**をオン／オフ。HPバーとスペシャルの残りはそのまま出ます（STREAM の席では使えません） |
+| **F3** | **通信の状態と遅れ**（オン／オフ）。往復の時間と通信量が出ます。NETLINK の席では、ボタンを押してからゲームに届くまでの時間も出ます。ネットで遊ぶときだけのもので、SOLO では何も出ません |
+
+> 初めて起動するとき、Windows の警告が出ることがあります。「詳細情報」→「実行」で起動できます
+
+### 🌐 友達と遊ぶ
+
+- **参加する**：`PonMi/00/supermodel.exe -lobby` を起動して、Discord でログインし、あいている席を押します
+- **ホストになる**：`PonMi/PonLuncher.exe` を起動して、**DISCORD** タブでログインし、**HOST** タブで名前を入れて、**MAIN** タブの **LUNCH** を押します
+- ネットで遊ぶには、[Discord サーバー](https://discord.com/invite/zpKBFDA52f)への参加が必要です。遊ぶ相手もここで探せます
+- 映像で参加する席なら、ROMを持っていない友達も遊べます
+
+一人ひとりに自分の画面があって、同じ戦いに参加します。
+
+<img width="640" alt="The screens of four of the eight players" src="Docs/Images/8players_screens.gif" />
+
+### 🚀 PonLuncher（ランチャー）の使い方
+
+`PonMi/PonLuncher.exe` は、ゲームの設定と起動をまとめて行う画面です。
+
+<img width="800" alt="PonLuncher の MAIN タブ" src="Docs/Images/ponluncher.png" />
+
+**下のボタン（MAIN タブ）**
+
+| ボタン | はたらき |
+|---|---|
+| **SOLO** | ボットと一人で遊びます。ログインはいりません（LINKS は2以上） |
+| **LUNCH** | ホストとして全部の席を起動し、ロビーに出します。Discord のログインと HOST NAME が必要です |
+| **STOP** | LUNCH で起動したものを全部止めます |
+| **LOBBY** | ロビーを開いて、ほかの人のホストに参加します |
+| **SAVE** | 変えた設定を保存します |
+
+**席の種類（SLOT 1〜8）**
+
+| 種類 | 遊ぶ人 |
+|---|---|
+| **LOCAL** | このPCのコントローラーで遊ぶ人 |
+| **BOT** | ボット。右の欄でキャラクターを選べます。最初の BOT より後ろの席は、全部 BOT になります |
+| **NETLINK** | ネットの人。自分のROMで動かすので、遅れが少ないです |
+| **STREAM** | ネットの人。映像で遊ぶので、ROMがいりません |
+| **REMOTE** | ネットの人。NETLINK か STREAM かを、入るときに選べます |
+
+NETLINK、STREAM、REMOTE の席は、右の欄でボットを選んでおくと、だれもいない間はボットが遊びます。
+
+**タブ**
+
+| タブ | 設定すること |
+|---|---|
+| **MAIN** | 人数（LINKS）、席、ボットの進む道（ROUTE）、やられたボットが続けるか（SOLO BOT CONTINUE）など |
+| **HOST** | ロビーに出る名前（HOST NAME、英数字）、映像の形式、NET BUFFER |
+| **GAME** | ゲームの地域と難しさ |
+| **DISPLAY** | 画面の大きさ |
+| **DISCORD** | ログイン。ログインしていないと、最初にこのタブが開きます |
+| **DEVELOP** | 遊び方を変えるオプション。闘技場（ARENA）とプレイヤー同士の対戦（FRIENDLY ATTACK）もここです |
+
+灰色の CONTROLS、GRAPHICS、AUDIO は、今は使えません。
+
+ロビーのくわしい説明は [ホストとロビーの使い方](README_HOST_LOBBY.md) を見てください。
+
+---
+
+## 🇬🇧 English
+
+### ▶️ Play alone with bots
+
+No login, no network setup, nobody to wait for.
+
+1. **Unzip** `Supermodel3-PonMi-….zip`
+2. **Put your own ROM** `spikeofe.zip` in `PonMi/Roms/` (no game is included)
+3. **Plug in your controller**, start `PonMi/PonLuncher.exe`, open the **MAIN** tab and press **SOLO** (**LINKS** = number of players, 2–8; it starts at 8)
+
+Press **START** at the title. You are player 1, and the bots join by themselves.
+
+| Xbox-type controller | Game |
+|---|---|
+| X | Beat |
+| Y | Charge |
+| RB | Jump |
+| A | Shift |
+| START / BACK | Start / coin |
+
+#### Handy keys (keyboard)
+
+| Key | What it shows |
+|---|---|
+| **F4** | **Name tags** over the characters: name, HP bar and special stock. Each press goes to the next view: everyone + enemies → all but yourself + enemies → enemies only → bosses only → off |
+| **Tab** | The **names** on the tags, on / off. The HP bars and special stock stay (not on a STREAM slot) |
+| **F3** | **Connection and latency**, on / off: round trip and data rate, and on a NETLINK slot also the button → game time. For online play only; it shows nothing in SOLO |
+
+> Windows may warn you the first time: [what to do](#%EF%B8%8F-windows-smartscreen)
+
+### 🌐 Play with friends
+
+| You want to | Do this |
+|---|---|
+| **Join a game** | Start `PonMi/00/supermodel.exe -lobby`, log in with Discord, press a free slot → [Playing](#%EF%B8%8F-playing-client) |
+| **Host a game** | Start `PonMi/PonLuncher.exe`, log in on the **DISCORD** tab, type a name on the **HOST** tab, press **LUNCH** on **MAIN** → [Hosting](#-hosting) |
+
+Online play is for members of [our Discord server](https://discord.com/invite/zpKBFDA52f). It is also the place to find people to play with.
+Some slots stream the game as video, so a friend **without the ROM** can join too.
+
+### 🚀 PonLuncher, the launcher
+
+`PonMi/PonLuncher.exe` holds the settings and starts the game (picture [above](#-ponluncherランチャーの使い方)). The buttons on its **MAIN** tab:
+
+| Button | What it does |
+|---|---|
+| **SOLO** | You and bots. No login (LINKS 2 or more) |
+| **LUNCH** | Starts every slot as a host and lists it in the lobby. Needs the Discord login and a HOST NAME |
+| **STOP** | Stops everything LUNCH started |
+| **LOBBY** | Opens the lobby to join somebody else's game |
+| **SAVE** | Keeps the settings you changed |
+
+All tabs, options and slot types: [Hosting](#-hosting)
 
 ---
 
@@ -16,6 +160,9 @@
 - **20261228** — **SOLO**: play Spikeout Final Edition alone with 1–7 bots in **one** supermodel.exe. Press **SOLO** on PonLuncher's MAIN tab; no Discord login is needed. A player on an online slot can no longer save / load a state or change the save slot. PonLuncher 3.0.9
 - **20261227** — **ARENA**: the first area can be an arena of our own, and players can fight each other there (**FRIENDLY ATTACK**: 4 VS 4 or ALL). CONTROL > CONFIG no longer crashes in a host folder. Hit fixes for two of the additional characters. PonLuncher 3.0.8
 - **20261226** — a NETLINK client can move over all characters on the first character select again (only four could be reached), and a team mate's face no longer stays in the sky after a player joins. The host screen has the launcher's **DEVELOP** options on a tab of their own, and several supermodel.exe can run at once. The game list shows platform, year and whether the ROM is there. An ini file without this version's own settings gets them written at the first start
+<details>
+<summary><b>Older changes and the full list of features</b></summary>
+
 - **20261225** — **STREAM and REMOTE slots are back**: a player without the ROM can join by video again. NETLINK clients can pick the additional characters, and joining during a fight no longer puts players out of place. On the character select the announcer says the additional characters' names (needs a `sbchars.pak` made with SBCharMaker v15.1 or later; an older file works, without the names). The window size set with **F11 / F12** is kept for the next start
 - **20261224** — **support for 12 additional characters** in Spikeout Final Edition, when a character file (`sbchars.pak`) stands beside `spikeofe.zip`. The file is **not included** and holds game data, so please do not share it; without it the game has its own four characters. In link play every player must have the same file, or nobody: a player with it and one without it cannot join each other. Most of their "thanks / help / sorry" lines are synthetic speech (preset speakers of Qwen3-TTS, Apache-2.0), not recordings or copies of the actors
 - **20261223** — online slots were NETLINK only in 20261223 and 20261224 (STREAM is back since 20261225). Hold **Start for 5 seconds** during play to put your own player down. Steadier 57.5 frames per second, more reliable link start-up, and bots that use doors which open by themselves
@@ -33,7 +180,7 @@
 - **H.264 / H.265** video, Opus audio
 - **Anti-abuse** — disconnect after 3 minutes without input, host-side kick, one PonLuncher per PC, one slot per Discord account, old versions cannot connect
 - **Satellite node 09** (new in 20261120) — a spectator cabinet that shows one player after another, from the link data alone, with its own overlay (title, the player's name and life bar, STAGE - AREA, bosses with their names and life bars, a scrolling ticker). Since 20261121: the followed player's name in its HUD colour, allies on the left with their colours (`_BOT` on bot cabinets), `LOADING...` during joins and area / stage changes, and the timer held at 99 so the satellite never times out. Since 20261122: the camera is the game's own camera moved over to the shown player, following smoothly and gliding to the next one without going through walls; while a boss is out it shows the boss (every 10 s the next boss), with all 8 players in the ally list and ⚡ marks for their specials; the satellite also changes the cabinet it copies mid-game (only while the link is quiet and both players are alive). Since 20261125: the ally list on the left shows every player, the followed one too; the ticker reads `Welcome to PonMi's SPIKEOUT FE 8-Link ONLINE SYSTEM. ::: Current status Difficulty … ::: Stage …: Area … ::: …/… Player(s) ...` (the difficulty from slot 1's NVRAM); the overlay text has the font's dark edge on top as well
-- **Name tags (20261205)** — each player's name over their head (Discord name, or `CHARACTER_BOT` on bot cabinets), in the colour of their costume (black costumes in grey). Shown in the window, the stream picture, on the satellite and on NETLINK clients; **F4** turns them on / off. Since 20261206: a small HP bar under each name (green, yellow under 50 %, red under 25 %) and the special stock as small lightning marks
+- **Name tags (20261205)** — each player's name over their head (Discord name, or `CHARACTER_BOT` on bot cabinets), in the colour of their costume (black costumes in grey). Shown in the window, the stream picture, on the satellite and on NETLINK clients; **F4** switches what is shown. Since 20261206: a small HP bar under each name (green, yellow under 50 %, red under 25 %) and the special stock as small lightning marks
 - **WATCH (20261205)** — up to 4 spectators per host can watch from the lobby (entry ticket over the internet; TCP 55034, opened with UPnP)
 - **Bots on online slots (20261205)** — a STREAM / NETLINK / REMOTE slot can have a bot that plays until a player connects, and again 3 seconds after the player leaves
 - **Lobby** (20261125) — each server shows its ping (ms) after its name: green under 60, yellow under 120, red above; `-` = no answer (a host on an older build). The setup screen shows the build number next to its title
@@ -109,6 +256,8 @@
 - **Enemy list (20261126, test option):** with `EnemyHud = 1` in a node's Supermodel.ini, the live enemies are listed on the left of the game screen (name, life bar, HP, which player each one is after, distance, state, motion ids), in the game font
 - **Save states with the link (20261123):** a save or load on one cabinet is done on every cabinet of the link at the same frame
 - **BOSS HP x1** also keeps the damage players receive at x1 (it normally grows with the number of players)
+
+</details>
 
 ---
 
@@ -265,8 +414,9 @@ On a NETLINK slot, **F3** shows the round trip, the frames in hand, button → g
 | Key | Action |
 |-----|--------|
 | F11 / F12 | Smaller / larger window (the last size is used at the next start) |
-| F3 | Show latency and other stats |
-| F4 | Name tags on / off |
+| F3 | Connection and latency on / off |
+| F4 | Name tags: everyone + enemies → all but yourself + enemies → enemies only → bosses only → off |
+| Tab | The names on the tags on / off, the HP bars stay (not on a STREAM slot) |
 | ↑ / ↓ | Raise / lower the bitrate |
 | ESC | Full screen → window → back to the lobby |
 
