@@ -78,6 +78,13 @@ public:
 	// Draws the shadow map of the world viewports' models. eye: the world -> view matrix. False: nothing drawn
 	bool	DrawShadowMap(const std::vector<Node>& nodes, int worldNode, const float *eye, bool quads);
 
+	// Every frame: how misty or rainy it is, 0-1 (the sun is weaker then, and so are its shadows)
+	void	UpdateMist(const std::vector<Node>& nodes, bool rain);
+	float	Mist() const			{ return m_mist > 0.0f ? m_mist : 0.0f; }
+
+	// The stage from above (what is under a roof stays dry), before DrawWater() with floor
+	void	DrawRoofMap(const std::vector<Node>& nodes, const float *eye, bool quads);
+
 	// Darkens the corners in colourTex, from depthTex, inside the viewport
 	void	DrawAO(GLuint colourTex, GLuint depthTex, int width, int height, const Viewport& vp);
 
@@ -118,6 +125,7 @@ public:
 
 private:
 	void	InitShadow();
+	void	DrawCasters(const std::vector<Node>& nodes, const float *eye, bool quads, GLuint fbo, int size, const float *clip, const float *sun, bool roof);
 	void	InitAO(int width, int height);
 	void	InitBloom(int width, int height);
 	void	InitWater(int width, int height);
@@ -128,6 +136,9 @@ private:
 
 	GLuint	m_shadowFBO = 0, m_shadowTex = 0, m_shadowVAO = 0, m_quadEBO = 0;
 	GLuint	m_aoFBO = 0, m_aoTex = 0, m_colourFBO = 0, m_emptyVAO = 0;
+	GLuint	m_roofFBO = 0, m_roofTex = 0;
+	float	m_roofArea[4] = {};					// the map's centre (x, z), half its size, the height of its middle
+	bool	m_roofDrawn = false;
 	int		m_aoWidth = 0, m_aoHeight = 0;
 	GLuint	m_bloomFBO = 0, m_bloomOutFBO = 0, m_bloomVAO = 0, m_bloomTex[BLOOM_LEVELS] = {};
 	int		m_bloomWidth = 0, m_bloomHeight = 0;
@@ -151,6 +162,7 @@ private:
 	GLSLShader m_shadowShader, m_aoShader, m_aoBlurShader;
 	float	m_shadowMat[16] = {};
 	float	m_sunView[3] = {};
+	float	m_mist = -1.0f;						// -1: not known yet
 	bool	m_shadowReady = false, m_aoReady = false;
 };
 

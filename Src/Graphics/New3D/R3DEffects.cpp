@@ -41,6 +41,10 @@ static const float	SHADOW_AHEAD	= 18.0f;		// its centre, in front of the camera
 static const float	SHADOW_DEPTH	= 90.0f;		// casters up to this far towards the sun
 static const float	SUN_MIN_HEIGHT	= 0.34f;		// the sine of the sun's lowest angle (20 degrees)
 static const float	SCENERY_SIZE	= 2.0f;			// IsScenery()
+static const int	ROOF_SIZE		= 2048;
+static const float	ROOF_RADIUS		= 34.0f;		// what the map from above covers
+static const float	ROOF_AHEAD		= 20.0f;		// its centre, in front of the camera
+static const float	ROOF_HEIGHT		= 30.0f;		// what is this far above the camera is no roof any more
 static const int	MAX_QUADS		= 16384;		// a draw call's quads (index buffer)
 
 // column-major 4x4 matrices, as OpenGL's: r = a * b
@@ -81,10 +85,10 @@ static void Cross(const float *a, const float *b, float *r)
 
 R3DEffects::~R3DEffects()
 {
-	for (GLuint fbo : { m_shadowFBO, m_aoFBO, m_colourFBO, m_bloomFBO, m_bloomOutFBO, m_waterFBO }) {
+	for (GLuint fbo : { m_shadowFBO, m_aoFBO, m_colourFBO, m_bloomFBO, m_bloomOutFBO, m_waterFBO, m_roofFBO }) {
 		if (fbo) glDeleteFramebuffers(1, &fbo);
 	}
-	for (GLuint tex : { m_shadowTex, m_aoTex, m_waterTex, m_skyTex }) {
+	for (GLuint tex : { m_shadowTex, m_aoTex, m_waterTex, m_skyTex, m_roofTex }) {
 		if (tex) glDeleteTextures(1, &tex);
 	}
 	for (GLuint vao : { m_shadowVAO, m_emptyVAO, m_bloomVAO, m_waterVAO }) {
@@ -119,6 +123,7 @@ void R3DEffects::InitShadow()
 	uniform mat4 lightMat;			// view space -> the map's clip space
 	uniform mat4 modelMat;
 	uniform vec3 sun;				// towards the sun, view space
+	uniform bool roof;				// from above: every side of everything
 
 	in vec4 inVertex;
 	in vec3 inFaceNormal;
@@ -126,12 +131,14 @@ void R3DEffects::InitShadow()
 	void main()
 	{
 		// Only the polygons that face the sun cast a shadow: a ceiling or a sky seen from inside doesn't
-		if (dot(mat3(modelMat) * inFaceNormal, sun) <= 0.0) {
+		if (!roof && dot(mat3(modelMat) * inFaceNormal, sun) <= 0.0) {
 			gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
 			return;
 		}
 		gl_Position = lightMat * (modelMat * inVertex);
-		gl_Position.z = max(gl_Position.z, -1.0);		// nearer the sun than the map: still casts
+		if (!roof) {
+			gl_Position.z = max(gl_Position.z, -1.0);	// nearer the sun than the map: still casts
+		}
 	}
 	)glsl";
 
@@ -144,6 +151,7 @@ void R3DEffects::InitShadow()
 	m_shadowShader.uniformLoc[0] = m_shadowShader.GetUniformLocation("lightMat");
 	m_shadowShader.uniformLoc[1] = m_shadowShader.GetUniformLocation("modelMat");
 	m_shadowShader.uniformLoc[2] = m_shadowShader.GetUniformLocation("sun");
+	m_shadowShader.uniformLoc[3] = m_shadowShader.GetUniformLocation("roof");
 	const int locVertex = m_shadowShader.GetAttributeLocation("inVertex");
 	const int locNormal = m_shadowShader.GetAttributeLocation("inFaceNormal");
 
@@ -205,6 +213,25 @@ static bool IsScenery(const Model& m, const float *eye)
 		}
 	}
 	return false;
+}
+
+// How misty the air is: by how much the game's fog hides what is 25 m away. Only its density: its start value is a colour over
+// everything (dawn in the prologue, a flash). Rain is as much, with or without fog. Slowly, a hit changes the fog for a moment too
+void R3DEffects::UpdateMist(const std::vector<Node>& nodes, bool rain)
+{
+	const Node *main = nullptr;
+	for (const auto& n : nodes) {
+		if (IsWorldViewport(n.viewport) && !n.models.empty() && (!main || n.models.size() > main->models.size())) {
+			main = &n;
+		}
+	}
+	if (!main) {
+		m_mist = -1.0f;
+		return;
+	}
+	float mist = std::clamp((main->viewport.fogDensity * 25.0f - 0.05f) / 0.35f, 0.0f, 1.0f);
+	mist = rain ? 1.0f : mist * mist * (3.0f - 2.0f * mist);
+	m_mist = m_mist < 0.0f ? mist : m_mist + (mist - m_mist) * 0.04f;
 }
 
 // The scene's vertex buffer must be bound
@@ -293,7 +320,69 @@ bool R3DEffects::DrawShadowMap(const std::vector<Node>& nodes, int worldNode, co
 		InitShadow();
 	}
 
-	glBindFramebuffer(GL_FRAMEBUFFER, m_shadowFBO);
+	DrawCasters(nodes, eye, quads, m_shadowFBO, SHADOW_SIZE, clip, sun, false);
+	return true;
+}
+
+// The stage from straight above, as heights: the floor below something doesn't get wet. The scene's vertex buffer must be bound
+void R3DEffects::DrawRoofMap(const std::vector<Node>& nodes, const float *eye, bool quads)
+{
+	m_roofDrawn = false;
+	float right[3] = { eye[0], eye[4], eye[8] }, up[3] = { eye[1], eye[5], eye[9] }, back[3] = { eye[2], eye[6], eye[10] };	// the view's axes in the world
+	if (!Normalise(right) || !Normalise(up) || !Normalise(back)) {
+		return;
+	}
+	float cam[3];
+	const float scale2 = eye[0]*eye[0] + eye[1]*eye[1] + eye[2]*eye[2];
+	for (int i = 0; i < 3; i++) {
+		cam[i] = -(eye[i*4]*eye[12] + eye[i*4+1]*eye[13] + eye[i*4+2]*eye[14]) / scale2;
+	}
+	const float across = std::max(std::sqrt(back[0]*back[0] + back[2]*back[2]), 1e-3f);
+	const float texel = 2.0f * ROOF_RADIUS / ROOF_SIZE;
+	m_roofArea[0] = std::floor((cam[0] - back[0] / across * ROOF_AHEAD) / texel) * texel;
+	m_roofArea[1] = std::floor((cam[2] - back[2] / across * ROOF_AHEAD) / texel) * texel;
+	m_roofArea[2] = ROOF_RADIUS;
+	m_roofArea[3] = cam[1];
+
+	// view space -> clip: x and z of the world, and the height, from ROOF_HEIGHT above the camera (0) to as far below it (1)
+	static const int axis[3] = { 0, 2, 1 };
+	const float mul[3] = { 1.0f / ROOF_RADIUS, 1.0f / ROOF_RADIUS, -1.0f / ROOF_HEIGHT };
+	const float off[3] = { m_roofArea[0], m_roofArea[1], cam[1] };
+	float clip[16] = {};
+	for (int r = 0; r < 3; r++) {
+		clip[r]			= right[axis[r]] * mul[r];
+		clip[4 + r]		= up[axis[r]] * mul[r];
+		clip[8 + r]		= back[axis[r]] * mul[r];
+		clip[12 + r]	= (cam[axis[r]] - off[r]) * mul[r];
+	}
+	clip[15] = 1.0f;
+
+	if (!m_shadowReady) {
+		InitShadow();
+	}
+	if (!m_roofFBO) {
+		glActiveTexture(GL_TEXTURE0);
+		glGenTextures(1, &m_roofTex);
+		glBindTexture(GL_TEXTURE_2D, m_roofTex);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, ROOF_SIZE, ROOF_SIZE, 0, GL_DEPTH_COMPONENT, GL_FLOAT, nullptr);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+		glBindTexture(GL_TEXTURE_2D, 0);
+		glGenFramebuffers(1, &m_roofFBO);
+		glBindFramebuffer(GL_FRAMEBUFFER, m_roofFBO);
+		glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, m_roofTex, 0);
+		glDrawBuffer(GL_NONE);
+		glReadBuffer(GL_NONE);
+	}
+	DrawCasters(nodes, eye, quads, m_roofFBO, ROOF_SIZE, clip, up, true);
+	m_roofDrawn = true;
+}
+
+void R3DEffects::DrawCasters(const std::vector<Node>& nodes, const float *eye, bool quads, GLuint fbo, int size, const float *clip, const float *sun, bool roof)
+{
+	glBindFramebuffer(GL_FRAMEBUFFER, fbo);
 	const GLboolean scissor = glIsEnabled(GL_SCISSOR_TEST);
 	glDisable(GL_SCISSOR_TEST);
 	glDisable(GL_STENCIL_TEST);
@@ -303,7 +392,7 @@ bool R3DEffects::DrawShadowMap(const std::vector<Node>& nodes, int worldNode, co
 	glDepthFunc(GL_LESS);
 	glDepthMask(GL_TRUE);
 	glClearDepth(1.0);
-	glViewport(0, 0, SHADOW_SIZE, SHADOW_SIZE);
+	glViewport(0, 0, size, size);
 	glClear(GL_DEPTH_BUFFER_BIT);
 	glEnable(GL_POLYGON_OFFSET_FILL);
 	glPolygonOffset(2.0f, 4.0f);
@@ -311,6 +400,7 @@ bool R3DEffects::DrawShadowMap(const std::vector<Node>& nodes, int worldNode, co
 	m_shadowShader.EnableShader();
 	glUniformMatrix4fv(m_shadowShader.uniformLoc[0], 1, GL_FALSE, clip);
 	glUniform3fv(m_shadowShader.uniformLoc[2], 1, sun);
+	glUniform1i(m_shadowShader.uniformLoc[3], roof);
 	glBindVertexArray(m_shadowVAO);
 
 	for (const auto& n : nodes) {
@@ -321,7 +411,7 @@ bool R3DEffects::DrawShadowMap(const std::vector<Node>& nodes, int worldNode, co
 			if (!m.meshes || m.meshes->empty() || m.alpha < 0.99f) {
 				continue;
 			}
-			if (IsScenery(m, eye)) {
+			if (roof ? IsPerson(m, eye) : IsScenery(m, eye)) {
 				continue;
 			}
 			bool matrixLoaded = false;
@@ -354,7 +444,6 @@ bool R3DEffects::DrawShadowMap(const std::vector<Node>& nodes, int worldNode, co
 		glEnable(GL_SCISSOR_TEST);
 	}
 	glBindFramebuffer(GL_FRAMEBUFFER, 0);
-	return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -1150,15 +1239,26 @@ void R3DEffects::DrawLights(GLuint colourTex, GLuint markTex, GLuint depthTex, i
 // Spikeout's water, by what its polygons look like: the game has no other sign of it
 bool R3DEffects::IsWater(const Mesh& mesh, const std::vector<FVertex>& verts)
 {
-	if (verts.empty() || !mesh.textured || mesh.page != 0) {
+	if (verts.empty() || (mesh.textured && mesh.page != 0)) {
 		return false;
 	}
 	const UINT8 *c = verts[0].faceColour;
+	// the opera's garden: a canal under one faint bluish sheet without a texture
+	const bool canal = !mesh.textured && mesh.polyAlpha && !mesh.lighting && c[0] == 162 && c[1] == 223 && c[2] == 223 && c[3] < 64;
+	if (!mesh.textured && !canal) {
+		return false;
+	}
 	// the prologue's sea: eight 64x64 sheets, four colour channels each, in turn
 	const bool sea = mesh.x >= 256 && mesh.x <= 448 && (mesh.y == 0 || mesh.y == 64) && mesh.width == 64 && mesh.height == 64 && c[0] == 198 && c[1] == 246 && c[2] == 255;
 	// Diesel Town's sewer: a translucent sheet
 	const bool sewer = mesh.x == 960 && mesh.y == 640 && mesh.width == 64 && mesh.height == 128 && mesh.polyAlpha && c[3] < 255;
-	if (!sea && !sewer) {
+	// the mall's pond: a translucent sheet over its floor
+	const bool pond = mesh.x == 512 && mesh.y == 0 && mesh.width == 64 && mesh.height == 128 && mesh.polyAlpha && c[3] < 255;
+	// the opera's fountain: a round sheet, translucent by its texture
+	const bool fountain = mesh.x == 256 && mesh.y == 512 && mesh.width == 128 && mesh.height == 128 && mesh.format == 7 && mesh.textureAlpha && verts.size() == 60;
+	// the opera's courtyard: the water around the round walks, three solid sheets
+	const bool court = mesh.x >= 1408 && mesh.x <= 1536 && mesh.y == 256 && mesh.width == 64 && mesh.height == 256 && mesh.format == 0 && !mesh.lighting && !mesh.polyAlpha;
+	if (!sea && !sewer && !pond && !canal && !fountain && !court) {
 		return false;
 	}
 	for (const auto& v : verts) {				// lying, not a waterfall
@@ -1171,7 +1271,7 @@ bool R3DEffects::IsWater(const Mesh& mesh, const std::vector<FVertex>& verts)
 
 void R3DEffects::FindFlow(Mesh& mesh, const std::vector<FVertex>& verts)
 {
-	mesh.flowing = mesh.polyAlpha && mesh.width != mesh.height;		// the sewer; the sea has sheets in turn
+	mesh.flowing = mesh.polyAlpha && mesh.x == 960;		// the sewer; the sea has sheets in turn, the pond stands
 	if (!mesh.flowing || verts.size() < 3) {
 		mesh.flowing = false;
 		return;
@@ -1319,6 +1419,10 @@ void R3DEffects::InitWater(int width, int height)
 	uniform float seconds;
 	uniform float strength;
 	uniform vec2 flow;				// how far the sewer's water has streamed
+	uniform bool pond;				// the mall's and the opera's water stands, in the open: its own colour stays
+	uniform sampler2D roofTex;		// the stage from above (DrawRoofMap())
+	uniform vec4 roofArea;			// its centre's x and z, half its size, the height of its middle
+	uniform float roofHeight;		// from there to its top
 
 	out vec4 fragColor;
 
@@ -1374,6 +1478,26 @@ void R3DEffects::InitWater(int width, int height)
 		return vec3(a + (b - a)*u.x + (c - a)*u.y + k*u.x*u.y, du * vec2(b - a + k*u.y, c - a + k*u.x));
 	}
 
+#ifdef FLOOR
+	// 1: open sky above, 0: something is
+	float Open(vec3 world, vec2 p)
+	{
+		vec2 uv = (world.xz - roofArea.xy) / roofArea.z * 0.5 + 0.5;
+		vec2 in01 = step(vec2(0.02), uv) * step(uv, vec2(0.98));
+		if (in01.x * in01.y == 0.0) {
+			return 1.0;
+		}
+		float turn = fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715)))) * 6.2831853, open = 0.0;
+		for (int i = 0; i < 16; i++) {
+			float a = float(i) * 2.3999632 + turn;
+			vec2 o = vec2(cos(a), sin(a)) * 0.5 * sqrt((float(i) + 0.5) / 16.0);
+			float top = roofArea.w + roofHeight * (1.0 - 2.0 * textureLod(roofTex, uv + o / roofArea.z * 0.5, 0.0).r);
+			open += 1.0 - smoothstep(1.6, 2.0, top - world.y);
+		}
+		return smoothstep(0.15, 0.85, open / 16.0);
+	}
+#endif
+
 	void main()
 	{
 		ivec2 p = ivec2(gl_FragCoord.xy);
@@ -1397,13 +1521,17 @@ void R3DEffects::InitWater(int width, int height)
 		if (texelFetch(markTex, p, 0).a < 0.75) {
 			discard;
 		}
-		sewer = texelFetch(markTex, p, 0).r > 0.5;		// its water is translucent, the sea isn't
+		sewer = pond || texelFetch(markTex, p, 0).r > 0.5;		// its water is translucent, the sea isn't
 #endif
 		float dist = length(pos);
 		vec3 eyeDir = pos / dist;
 		vec3 world = transpose(worldToView) * pos + camera;
 
 #ifdef FLOOR
+		lying *= Open(world, vec2(p));
+		if (lying <= 0.0) {
+			discard;
+		}
 		// puddles, and a film of water between them that is rough
 		float puddle = smoothstep(0.5, 0.62, Noise(world.xz * 0.35).x * 0.65 + Noise(world.xz * 1.1 + 7.3).x * 0.35);
 		float grain = 1.0 - smoothstep(0.004, 0.03, dist / (proj.y * vp.w));
@@ -1414,7 +1542,10 @@ void R3DEffects::InitWater(int width, int height)
 		vec2 slope = vec2(0.0);
 		vec2 on = world.xz;
 		float drift = seconds;
-		if (sewer) {							// they go with the stream, and change a little on the way
+		if (pond) {
+			drift *= 0.6;
+		}
+		else if (sewer) {						// they go with the stream, and change a little on the way
 			on -= flow;
 			drift *= 0.3;
 		}
@@ -1439,7 +1570,7 @@ void R3DEffects::InitWater(int width, int height)
 		float before = 0.0, t = 0.15 + dist * 0.01;
 		vec2 lo = vp.xy + 4.0, hi = vp.xy + vp.zw - 6.0;		// (the outermost rows aren't always drawn)
 		vec2 last = vec2(p);
-		float jitter = fract(52.9829189 * fract(dot(vec2(p), vec2(0.06711056, 0.00583715))));
+		float jitter = pond ? 0.5 : fract(52.9829189 * fract(dot(vec2(p), vec2(0.06711056, 0.00583715))));
 		for (int i = 0; i < STEPS; i++) {
 			vec3 q = pos + r * t;
 			if (q.z > -nearPlane) {
@@ -1470,7 +1601,22 @@ void R3DEffects::InitWater(int width, int height)
 
 		bool sky = Scene(vec2((lo.x + hi.x) * 0.5, hi.y)) >= 60.0;	// is there one on the screen
 		vec3 mirrored;
-		if (at.x >= 0.0) {
+		if (pond) {
+			// still water shows every seam: what isn't on the screen is one calm colour, the top of the picture,
+			// and what is on it goes over into that softly
+			vec3 calm = vec3(0.0);
+			for (int i = 0; i < 8; i++) {
+				calm += Picture(vec2(mix(lo.x, hi.x, (float(i) + 0.5) / 8.0), hi.y - float(i % 3) * vp.w * 0.05));
+			}
+			mirrored = calm / 8.0;
+			vec2 s = at.x >= 0.0 ? at : (r.z < -0.02 ? Pixel(r) : vec2(-1.0));
+			vec2 side = min(s - lo, hi - s) / vp.zw;
+			float on = smoothstep(0.0, 0.12, min(side.x, side.y));
+			if (on > 0.0 && (at.x >= 0.0 || Scene(s) >= 60.0)) {
+				mirrored = mix(mirrored, Picture(s), on);
+			}
+		}
+		else if (at.x >= 0.0) {
 			mirrored = Picture(at);
 		}
 		else {
@@ -1503,7 +1649,7 @@ void R3DEffects::InitWater(int width, int height)
 		float fresnel = 0.12 + 0.88 * pow(1.0 - facing, 3.0);
 		float k = fresnel * strength;
 		if (sewer) {							// dark and still under a low ceiling: it mirrors more, and the lamps glitter on the ripples
-			k = (0.42 + 0.58 * pow(1.0 - facing, 2.0)) * strength;
+			k = (pond ? 0.18 + 0.72 * pow(1.0 - facing, 2.5) : 0.42 + 0.58 * pow(1.0 - facing, 2.0)) * strength;
 			vec2 off = slope - vec2(0.035, 0.02);
 			float glint = exp(-dot(off, off) * 2200.0) * (1.0 - smoothstep(10.0, 35.0, dist));
 			mirrored += vec3(1.0, 0.88, 0.62) * glint * 0.7;
@@ -1530,8 +1676,8 @@ void R3DEffects::InitWater(int width, int height)
 	if (!m_waterVAO) {
 		m_waterShader.LoadShaders(vs, (std::string("#version 410 core\n") + fs).c_str());
 		m_floorShader.LoadShaders(vs, (std::string("#version 410 core\n#define FLOOR\n") + fs).c_str());
-		static const char *names[] = { "colourTex", "skyTex", "markTex", "depthTex", "proj", "nearPlane", "vp", "worldToView", "camera", "seconds", "strength", "flow" };
-		for (int i = 0; i < 12; i++) {
+		static const char *names[] = { "colourTex", "skyTex", "markTex", "depthTex", "proj", "nearPlane", "vp", "worldToView", "camera", "seconds", "strength", "flow", "roofTex", "roofArea", "roofHeight", "pond" };
+		for (int i = 0; i < 16; i++) {
 			m_waterShader.uniformLoc[i] = m_waterShader.GetUniformLocation(names[i]);
 			m_floorShader.uniformLoc[i] = m_floorShader.GetUniformLocation(names[i]);
 		}
@@ -1578,8 +1724,8 @@ void R3DEffects::DrawWater(GLuint colourTex, GLuint markTex, GLuint depthTex, GL
 	glBindVertexArray(m_waterVAO);
 	glViewport(vp.x, vp.y, vp.width, vp.height);
 
-	const GLuint textures[4] = { m_waterTex, m_skyTex, markTex, depthTex };
-	for (int i = 3; i >= 0; i--) {
+	const GLuint textures[5] = { m_waterTex, m_skyTex, markTex, depthTex, m_roofTex };
+	for (int i = 4; i >= 0; i--) {
 		glActiveTexture(GL_TEXTURE0 + i);
 		glBindTexture(GL_TEXTURE_2D, textures[i]);
 	}
@@ -1608,12 +1754,18 @@ void R3DEffects::DrawWater(GLuint colourTex, GLuint markTex, GLuint depthTex, GL
 	glUniform1f(loc[9], seconds);
 	glUniform1f(loc[10], floor ? g_r3dEffects.wetStrength : g_r3dEffects.waterStrength);
 	glUniform2f(loc[11], m_flowWorld[0], m_flowWorld[1]);
+	glUniform1i(loc[15], !floor && (g_r3dEffects.stage == 4 || g_r3dEffects.stage == 5));
+	if (floor) {
+		glUniform1i(loc[12], 4);
+		glUniform4f(loc[13], m_roofArea[0], m_roofArea[1], m_roofDrawn ? m_roofArea[2] : 1e-6f, m_roofArea[3]);
+		glUniform1f(loc[14], ROOF_HEIGHT);
+	}
 	glDrawArrays(GL_TRIANGLES, 0, 3);
 	shader.DisableShader();
 
 	glDisable(GL_BLEND);
 	glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-	for (int i = 3; i >= 0; i--) {
+	for (int i = 4; i >= 0; i--) {
 		glActiveTexture(GL_TEXTURE0 + i);
 		glBindTexture(GL_TEXTURE_2D, 0);
 	}
@@ -1634,7 +1786,7 @@ bool R3DEffects::IsNight()
 
 bool R3DEffects::HasWetFloor()
 {
-	return g_r3dEffects.stage == 3 || g_r3dEffects.stage == 6;		// Diesel Town and the shipyard: stone and asphalt
+	return g_r3dEffects.stage == 3;		// Diesel Town: stone and asphalt
 }
 
 // A part of a person (or something they throw): small and turned otherwise than the world
@@ -2023,6 +2175,7 @@ void R3DEffects::DrawFinish(GLuint colourTex, GLuint markTex, GLuint depthTex, G
 			seen = 0.55f;
 			turn = std::atan2(eye[2], eye[10]) * proj[5] * 0.5f * std::max(sun[1] / across, 0.35f);
 		}
+		seen *= 1.0f - 0.85f * Mist();					// the sun hardly comes through
 		glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, m_raysTex, 0);
 		bind({ m_maskTex });
 		loc = m_raysShader.uniformLoc;

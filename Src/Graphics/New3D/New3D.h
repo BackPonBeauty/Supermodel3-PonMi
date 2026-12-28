@@ -250,6 +250,7 @@ private:
 	bool RenderScene(int priority, bool renderOverlay);			// returns if has overlay plane
 	bool IsDynamicModel(UINT32 *data) const;				// check if the model has a colour palette
 	bool IsVROMModel(UINT32 modelAddr) const;
+	bool IsRaining();
 	void DrawScrollFog();
 	void DrawAmbientFog();
 	bool SkipLayer(int layer);

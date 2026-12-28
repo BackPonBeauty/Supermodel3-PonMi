@@ -294,6 +294,44 @@ void CNew3D::UploadTextures(unsigned level, unsigned x, unsigned y, unsigned wid
 	if (page >= 0 && page < 4) m_textureBank[page].UploadTextures(level, x, y, width, height);	// y 2048-4095: ghost pages
 }
 
+// Diesel Town has rainy days: the drops are thin upright quads without a texture, about ten of them, made anew every frame
+bool CNew3D::IsRaining()
+{
+	const float *eye = g_spkEyeMat;
+	int drops = 0;
+	for (const auto& n : m_nodes) {
+		if (!R3DEffects::IsWorldViewport(n.viewport)) {
+			continue;
+		}
+		for (const auto& m : n.models) {
+			if (!m.dynamic || m.meshes->size() != 1) {
+				continue;
+			}
+			const Mesh& mesh = m.meshes->front();
+			const size_t first = (size_t)(mesh.vboOffset - MAX_ROM_VERTS);
+			if (mesh.textured || mesh.vertexCount != 4 || mesh.vboOffset < MAX_ROM_VERTS || first + 4 > m_polyBufferRam.size()) {
+				continue;
+			}
+			// its size in the world
+			float lo[3] = { 1e9f, 1e9f, 1e9f }, hi[3] = { -1e9f, -1e9f, -1e9f };
+			for (int i = 0; i < 4; i++) {
+				const float *p = m_polyBufferRam[first + i].base.pos, *a = m.modelMat;
+				const float v[3] = { a[0]*p[0] + a[4]*p[1] + a[8]*p[2], a[1]*p[0] + a[5]*p[1] + a[9]*p[2], a[2]*p[0] + a[6]*p[1] + a[10]*p[2] };
+				for (int k = 0; k < 3; k++) {
+					const float w = eye[k*4]*v[0] + eye[k*4+1]*v[1] + eye[k*4+2]*v[2];
+					lo[k] = std::min(lo[k], w);
+					hi[k] = std::max(hi[k], w);
+				}
+			}
+			const float across = std::max(hi[0] - lo[0], hi[2] - lo[2]);
+			if (hi[1] - lo[1] > 0.1f && across < (hi[1] - lo[1]) * 0.35f) {
+				drops++;
+			}
+		}
+	}
+	return drops >= 3;
+}
+
 void CNew3D::DrawScrollFog()
 {
 	// this is my best guess at the logic based upon what games are doing
@@ -478,7 +516,7 @@ bool CNew3D::RenderScene(int priority, bool renderOverlay)
 
 		m_r3dShader.SetViewportUniforms(&n.viewport);
 		const bool shadowed = m_shadowMapDrawn && !renderOverlay && R3DEffects::IsWorldViewport(n.viewport);
-		m_r3dShader.SetShadow(shadowed ? g_r3dEffects.shadowStrength : 0.0f, m_effects.ShadowMatrix(), m_effects.SunView());
+		m_r3dShader.SetShadow(shadowed ? g_r3dEffects.shadowStrength * (1.0f - 0.6f * m_effects.Mist()) : 0.0f, m_effects.ShadowMatrix(), m_effects.SunView());
 
 		// PRO-1000: layered polygons (decals) go after all non-layered geometry in the viewport, so they are
 		// tested against the surface they sit on
@@ -957,11 +995,16 @@ void CNew3D::RenderFrame(void)
 
 	// the sun's shadows (R3DEffects.h): the map, before the scene that looks into it
 	m_shadowMapDrawn = false;
+	m_effects.UpdateMist(m_nodes, g_spkEyeMat[16] != 0 && IsRaining());
 	if (g_r3dEffects.shadows && g_r3dEffects.shadowStrength > 0.0f && g_spkEyeMat[16] != 0 && !R3DEffects::IsNight()) {
 		m_vbo.Bind(true);
 		m_shadowMapDrawn = m_effects.DrawShadowMap(m_nodes, s_worldNode, g_spkEyeMat, m_numPolyVerts == 4);
 	}
 
+	if (g_r3dEffects.wet && g_spkEyeMat[16] != 0 && R3DEffects::HasWetFloor()) {
+		m_vbo.Bind(true);
+		m_effects.DrawRoofMap(m_nodes, g_spkEyeMat, m_numPolyVerts == 4);
+	}
 	if (g_r3dEffects.water && g_spkEyeMat[16] != 0) {
 		m_effects.UpdateFlow(m_nodes, g_spkEyeMat, m_effectFrame);
 	}
