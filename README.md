@@ -37,7 +37,7 @@ A Windows build of the Sega Model 3 emulator [Supermodel](https://github.com/trz
 
 | キー | 表示するもの |
 |---|---|
-| **F4** | キャラクターの頭の上の**名前タグ**（名前、HPバー、スペシャルの残り）。押すたびに切り替わります：全員＋敵 → 自分以外＋敵 → 敵だけ → ボスだけ → なし |
+| **F4** | キャラクターの頭の上の**名前タグ**（名前、HPバー、スペシャルの残り）。押すたびに切り替わります：全員＋敵 → 自分以外＋敵 → 敵だけ → ボスだけ → なし → プレイヤーだけ → 全員＋敵。プレイヤーだけにすると、通常の敵とボスの頭上に名前や HP バーが表示されなくなります。 |
 | **Tab** | 名前タグの**名前だけ**をオン／オフ。HPバーとスペシャルの残りはそのまま出ます（STREAM の席では使えません） |
 | **F3** | **通信の状態と遅れ**（オン／オフ）。往復の時間と通信量が出ます。NETLINK の席では、ボタンを押してからゲームに届くまでの時間も出ます。ネットで遊ぶときだけのもので、SOLO では何も出ません |
 
@@ -123,7 +123,7 @@ Press **START** at the title. You are player 1, and the bots join by themselves.
 
 | Key | What it shows |
 |---|---|
-| **F4** | **Name tags** over the characters: name, HP bar and special stock. Each press goes to the next view: everyone + enemies → all but yourself + enemies → enemies only → bosses only → off |
+| **F4** | **Name tags** over the characters: name, HP bar and special stock. Each press goes to the next view: everyone + enemies → all but yourself + enemies → enemies only → bosses only → off → players only → everyone + enemies. Players only hides the overhead names and HP bars of regular enemies and bosses. |
 | **Tab** | The **names** on the tags, on / off. The HP bars and special stock stay (not on a STREAM slot) |
 | **F3** | **Connection and latency**, on / off: round trip and data rate, and on a NETLINK slot also the button → game time. For online play only; it shows nothing in SOLO |
 
@@ -415,7 +415,7 @@ On a NETLINK slot, **F3** shows the round trip, the frames in hand, button → g
 |-----|--------|
 | F11 / F12 | Smaller / larger window (the last size is used at the next start) |
 | F3 | Connection and latency on / off |
-| F4 | Name tags: everyone + enemies → all but yourself + enemies → enemies only → bosses only → off |
+| F4 | Cycles the overhead name tags. NETLINK includes **Players only** after **Off**. On STREAM, the next press after **Off** returns to everyone + enemies. |
 | Tab | The names on the tags on / off, the HP bars stay (not on a STREAM slot) |
 | ↑ / ↓ | Raise / lower the bitrate |
 | ESC | Full screen → window → back to the lobby |
