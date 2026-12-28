@@ -551,7 +551,7 @@ bool CRender2D::TitleAvailable(int idx)
 	if (!m_titleTried[idx])
 	{
 		m_titleTried[idx] = true;
-		static const char *kName[4] = { "title_white.png", "title_yellow.png", "CharSel.png", "title_gate.png" };
+		static const char *kName[4] = { "title_white.png", "title_yellow.png", "CharSel.png", "ai_gate.png" };
 		const std::string nm = kName[idx];
 		const std::string kPaths[] = { "Config/" + nm, "../Config/" + nm, "../" + nm, nm, "the built-in " + nm };
 		stbi_set_flip_vertically_on_load(true);   // (as SuperAA has it) - the picture's last row is v = 0
@@ -662,9 +662,130 @@ bool CRender2D::Sel8Available(void)
 	return m_sel8State > 0;
 }
 
-bool CRender2D::DrawSel8(void)
+bool CRender2D::AiFacesAvailable(void)
 {
-	if (!Sel8Available() || !m_xPixels || !m_yPixels) return false;
+	if (m_aiState == 0)
+	{
+		m_aiState = -1;
+		for (const char *path : { "Config/ai_faces.png", "../Config/ai_faces.png" })
+		{
+			int w = 0, h = 0, n = 0;
+			stbi_set_flip_vertically_on_load(false);
+			unsigned char *px = stbi_load(path, &w, &h, &n, 4);
+			stbi_set_flip_vertically_on_load(true);   // (as the other pictures have it)
+			if (!px) continue;
+			if (w == 1600 && h == 1112)
+			{
+				glGenTextures(1, &m_aiTex); glBindTexture(GL_TEXTURE_2D, m_aiTex);
+				glPixelStorei(GL_UNPACK_ROW_LENGTH, 0); glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+				glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+				glBindTexture(GL_TEXTURE_2D, 0);
+				m_aiState = 1;
+			}
+			InfoLog("AI faces: %s %s (%dx%d).", path, m_aiState > 0 ? "loaded" : "has another size than 1600x1112", w, h);
+			stbi_image_free(px);
+			if (m_aiState > 0) break;
+		}
+	}
+	return m_aiState > 0;
+}
+
+bool CRender2D::AiTeamAvailable(void)
+{
+	if (m_aiTeamState == 0)
+	{
+		m_aiTeamState = -1;
+		for (const char *path : { "Config/ai_team.png", "../Config/ai_team.png" })
+		{
+			int w = 0, h = 0, n = 0;
+			stbi_set_flip_vertically_on_load(false);
+			unsigned char *px = stbi_load(path, &w, &h, &n, 4);
+			stbi_set_flip_vertically_on_load(true);   // (as the other pictures have it)
+			if (!px) continue;
+			if (w == 3328 && h == 3360)
+			{
+				glGenTextures(1, &m_aiTeamTex); glBindTexture(GL_TEXTURE_2D, m_aiTeamTex);
+				glPixelStorei(GL_UNPACK_ROW_LENGTH, 0); glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+				glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+				glBindTexture(GL_TEXTURE_2D, 0);
+				m_aiTeamState = 1;
+			}
+			InfoLog("AI team: %s %s (%dx%d).", path, m_aiTeamState > 0 ? "loaded" : "has another size than 3328x3360", w, h);
+			stbi_image_free(px);
+			if (m_aiTeamState > 0) break;
+		}
+	}
+	return m_aiTeamState > 0;
+}
+
+// THE NEW TEAM's pictures. wide: the game's screen is stretched over the window; the people in the pictures are not
+void CRender2D::DrawAiTeam(bool wide)
+{
+	if (!m_aiTeamN || !m_aiTeamShown || !m_xPixels || !m_yPixels || !m_totalYPixels || !AiTeamAvailable() || !Sel8Program()) return;
+	const float f = wide ? std::max(1.0f, ((float)m_totalXPixels / m_totalYPixels) / ((float)m_xPixels / m_yPixels)) : 1.0f;
+	if (m_aaTarget) glBindFramebuffer(GL_FRAMEBUFFER, m_aaTarget);
+	glUseProgram(m_sel8Prog);
+	glUniform1i(m_sel8U[4], 0);
+	glBindVertexArray(m_vao);
+	glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, m_aiTeamTex);
+	glEnable(GL_BLEND); glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE);
+	glUniform4f(m_sel8U[2], 1, 1, 1, 1);
+	glUniform4f(m_sel8U[3], m_aiTeamOff[0], m_aiTeamOff[1], m_aiTeamOff[2], 1.0f);
+	auto quad = [&](float x, float y, float w, float h, float sx, float sy, float sw, float sh)
+	{
+		glUniform4f(m_sel8U[0], x / 248.0f - 1.0f, 1.0f - y / 192.0f, (x + w) / 248.0f - 1.0f, 1.0f - (y + h) / 192.0f);
+		glUniform4f(m_sel8U[1], (sx + 0.5f) / 3328.0f, (sy + 0.5f) / 3360.0f, (sx + sw - 0.5f) / 3328.0f, (sy + sh - 0.5f) / 3360.0f);
+		glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+	};
+	for (int i = 0; i < m_aiTeamN; i++)
+	{
+		const AiPic &p = m_aiPic[i]; const float cx = (p.cell % 8) * 416.0f, cy = (float)(p.cell / 8);
+		if (p.cell < 0) { quad(p.x, p.y, p.w, p.h, 416, 2592, 164, 768); continue; }	// the "&" on its white
+		if (p.body)
+		{
+			quad(p.x, p.y, p.w, p.h, 0, 2592, 416, 768);
+			quad(p.x + p.w * (1 - 1 / f) * 0.5f, p.y, p.w / f, p.h, cx, cy * 768, 416, 768);
+		}
+		else
+		{
+			const float a = p.w * f / p.h;	// how wide the place is on the window, by its height
+			float sw = 340, sh = sw / a; if (sh > 500) { sh = 500; sw = sh * a; }
+			quad(p.x, p.y, p.w, p.h, cx + (416 - sw) * 0.5f, 1536 + cy * 528 + 8, sw, sh);
+		}
+	}
+	glDisable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+	glBindTexture(GL_TEXTURE_2D, 0); glBindVertexArray(0); glUseProgram(0);
+	if (m_aaTarget) glBindFramebuffer(GL_FRAMEBUFFER, 0);
+}
+
+// the own face on the HUD (32 x 40 at 8,16 of the game's 496 x 384), inside the game's black edge (26 x 36)
+void CRender2D::DrawAiHud(void)
+{
+	if (m_aiHud < 0 || m_aiHud > 15 || !AiFacesAvailable() || !Sel8Program()) return;
+	if (m_aaTarget) glBindFramebuffer(GL_FRAMEBUFFER, m_aaTarget);
+	glUseProgram(m_sel8Prog);
+	glUniform1i(m_sel8U[4], 0);
+	glBindVertexArray(m_vao);
+	glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, m_aiTex);
+	glDisable(GL_BLEND);
+	glUniform4f(m_sel8U[0], 11 / 248.0f - 1.0f, 1.0f - 18 / 192.0f, 37 / 248.0f - 1.0f, 1.0f - 54 / 192.0f);
+	const float x = (m_aiHud % 8) * 200 + 10.0f, y = 612 + (m_aiHud / 8) * 250 + 0.5f;
+	glUniform4f(m_sel8U[1], x / 1600.0f, y / 1112.0f, (x + 180) / 1600.0f, (y + 249) / 1112.0f);
+	glUniform4f(m_sel8U[2], 1, 1, 1, 1);
+	glUniform4f(m_sel8U[3], m_aiOff[0], m_aiOff[1], m_aiOff[2], 1.0f);
+	glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+	glBindVertexArray(0); glUseProgram(0);
+	if (m_aaTarget) glBindFramebuffer(GL_FRAMEBUFFER, 0);
+}
+
+bool CRender2D::Sel8Program(void)
+{
 	if (!m_sel8Prog)
 	{
 		static const char *vs = "#version 410 core\nuniform vec4 dst; uniform vec4 src; out vec2 uv;\n"
@@ -675,9 +796,19 @@ bool CRender2D::DrawSel8(void)
 		const GLuint v = sh(GL_VERTEX_SHADER, vs), f = sh(GL_FRAGMENT_SHADER, fs);
 		m_sel8Prog = glCreateProgram(); glAttachShader(m_sel8Prog, v); glAttachShader(m_sel8Prog, f); glLinkProgram(m_sel8Prog); glDeleteShader(v); glDeleteShader(f);
 		GLint ok = 0; glGetProgramiv(m_sel8Prog, GL_LINK_STATUS, &ok);
-		if (!ok) { m_sel8State = -1; return false; }
+		if (!ok) { m_sel8State = -1; m_aiState = -1; return false; }
 		const char *u[5] = { "dst", "src", "col", "off", "tex1" };
 		for (int i = 0; i < 5; i++) m_sel8U[i] = glGetUniformLocation(m_sel8Prog, u[i]);
+	}
+	return true;
+}
+
+bool CRender2D::DrawSel8(void)
+{
+	if (!Sel8Available() || !m_xPixels || !m_yPixels || !Sel8Program()) return false;
+	const bool ai = AiFacesAvailable();
+	if (!m_sel8Tex)
+	{
 		glGenTextures(1, &m_sel8Tex); glBindTexture(GL_TEXTURE_2D, m_sel8Tex);
 		glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
 		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, m_sel8W, m_sel8H, 0, GL_RGBA, GL_UNSIGNED_BYTE, m_sel8Px.data());
@@ -698,10 +829,17 @@ bool CRender2D::DrawSel8(void)
 	auto quad = [&](int sp, float x, float y, float w, float h, float r, float g, float b, float a, float mode)	// sp -1: plain
 	{
 		glUniform4f(m_sel8U[0], (x - 320.0f) / (visW * 0.5f), (240.0f - y) / (visH * 0.5f), (x + w - 320.0f) / (visW * 0.5f), (240.0f - y - h) / (visH * 0.5f));
-		if (sp >= 0) { const unsigned *q = &m_sel8Rect[sp * 4]; glUniform4f(m_sel8U[1], q[0] / (float)m_sel8W, q[1] / (float)m_sel8H, (q[0] + q[2]) / (float)m_sel8W, (q[1] + q[3]) / (float)m_sel8H); }
+		const int ac = sp >= 1000 ? sp - 1000 : -1;	// 12/28: a cell's AI picture
+		if (ac >= 0)
+		{
+			glBindTexture(GL_TEXTURE_2D, m_aiTex);
+			const float ax = (ac % 8) * 200 + 0.5f, ay = (ac / 8) * 306 + 0.5f; glUniform4f(m_sel8U[1], ax / 1600.0f, ay / 1112.0f, (ax + 199) / 1600.0f, (ay + 305) / 1112.0f);
+		}
+		else if (sp >= 0) { const unsigned *q = &m_sel8Rect[sp * 4]; glUniform4f(m_sel8U[1], q[0] / (float)m_sel8W, q[1] / (float)m_sel8H, (q[0] + q[2]) / (float)m_sel8W, (q[1] + q[3]) / (float)m_sel8H); }
 		glUniform4f(m_sel8U[2], r, g, b, a);
 		glUniform4f(m_sel8U[3], m_sel8.off[0], m_sel8.off[1], m_sel8.off[2], mode);
 		glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+		if (ac >= 0) glBindTexture(GL_TEXTURE_2D, m_sel8Tex);
 	};
 	// 12/22 (owner: 6 x 2): cell = y * 6 + x; columns 0-3 the first 8 (sprites 0-7, names 23-30), 4-5 the third set (31-34, names 35-38)
 	// 12/22 (owner: 4 more): 8 x 2, columns 6-7 set 3 (39-42, names 43-46)
@@ -715,7 +853,7 @@ bool CRender2D::DrawSel8(void)
 		{
 			const float x = 25.0f + c * 37.0f; const bool me = c == m_sel8.cell; const float g = me ? 1.0f : m_sel8.faces ? 0.64f : 0.35f;
 			quad(-1, x - 1, y - 1, 79 * k + 2, 126 * k + 2, 0.12f, 0.12f, 0.12f, 1, 0);
-			quad(faceSp(c), x, y, 79 * k, 126 * k, g, me ? 1.0f : g * 0.93f, me ? 1.0f : g * 0.87f, 1, me && m_sel8.flash ? 2.0f : 1.0f);
+			quad(ai ? 1000 + c : faceSp(c), x, y, 79 * k, 126 * k, g, me ? 1.0f : g * 0.93f, me ? 1.0f : g * 0.87f, 1, me && m_sel8.flash ? 2.0f : 1.0f);
 			if (me) quad(8, x - 4.5f * k, y - 4.5f * k, 88 * k, 135 * k, 1, 1, 1, 1, 1);
 		};
 		for (int c = 0; c < 16; c++) if (c != m_sel8.cell) face(c);
@@ -744,7 +882,7 @@ bool CRender2D::DrawSel8(void)
 		{
 			const float x = 22.0f + (c % 8) * 47.0f, y = 106.0f + (c / 8) * 78.0f; const bool me = c == m_sel8.cell; const int sp = faceSp(c);
 			quad(-1, x - 1, y - 1, W(sp) * k + 2, H(sp) * k + 2, 0.12f, 0.12f, 0.12f, 1, 0);
-			quad(sp, x, y, W(sp) * k, H(sp) * k, me ? 1.0f : 0.64f, me ? 1.0f : 0.59f, me ? 1.0f : 0.55f, 1, me && m_sel8.flash ? 2.0f : 1.0f);
+			quad(ai ? 1000 + c : sp, x, y, W(sp) * k, H(sp) * k, me ? 1.0f : 0.64f, me ? 1.0f : 0.59f, me ? 1.0f : 0.55f, 1, me && m_sel8.flash ? 2.0f : 1.0f);
 		}
 		const int c = m_sel8.cell; if (c >= 0) quad(8, 22.0f + (c % 8) * 47.0f - 4.5f * k, 106.0f + (c / 8) * 78.0f - 4.5f * k, W(8) * k, H(8) * k, 1, 1, 1, 1, 1);
 	}
@@ -834,16 +972,21 @@ void CRender2D::RenderFrameTop(void)
 {
 	if (m_gateOn)   // 12/01 (owner, 2nd): the gate - the game's own top layers stretched over the whole window (no picture)
 	{
+		if (m_gateReal && TitleAvailable(3) && DrawGate()) return;	// 12/28 (owner): Config\ai_gate.png, when it is there
 		Setup2D(false);
-		if (m_config["WideScreen"].ValueAsDefault<bool>(false))
+		const bool wideAll = m_config["WideScreen"].ValueAsDefault<bool>(false);
+		if (wideAll)
 			glViewport(0, 0, m_totalXPixels, m_totalYPixels);
+		DrawAiTeam(wideAll);
 		DrawSurface(m_textureIDs[1]);
 		return;
 	}
 	if (m_titleIdx >= 0)
 		DrawTitle(m_titleIdx);   // 12/01 (owner): under layer 0's text (layer 2 is left out of the top surface)
 	Setup2D(false);
+	DrawAiTeam(false);
 	DrawSurface(m_textureIDs[1]);
+	DrawAiHud();
 	if (m_sel8.cont) DrawSel8();
 }
 

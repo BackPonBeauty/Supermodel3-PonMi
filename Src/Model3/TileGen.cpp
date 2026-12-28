@@ -229,6 +229,7 @@ void CTileGen::RenderFrameTop(void)
     }
     else
       m_gateLatch = false;
+    const bool gate = on;
     if (!on && m_a88 && IsEnabled(3) && Above3D(3))   // 12/01 (owner): the face over the clouds (stage 7 area 88) - stretched as the gate
     {
       on = true; full = true; top = 384; bot = 384;
@@ -255,7 +256,7 @@ void CTileGen::RenderFrameTop(void)
         on = true; full = true; top = 384; bot = 384;
       }
     }
-    Render2D->SetGate(on, top, bot, full);
+    Render2D->SetGate(on, top, bot, full, gate);
     Render2D->SetGateOffset(m_colourOffsetRegs[0].r / 255.0f, m_colourOffsetRegs[0].g / 255.0f, m_colourOffsetRegs[0].b / 255.0f);
   }
   Render2D->RenderFrameTop();
@@ -922,7 +923,7 @@ static void SBTeamRow(const UINT8 *src, int x, int w, int offR, int offG, int of
 }
 void CTileGen::TeamScan(void)
 {
-	const bool was = m_team.on; const int wasN = m_team.n; m_team.on = false; m_team.n = 0; m_team.gn = 0;
+	const bool was = m_team.on; const int wasN = m_team.n, wasOwn = m_team.own, wasBody[3] = { m_team.body[0], m_team.body[1], m_team.body[2] }; m_team.on = false; m_team.n = 0; m_team.gn = 0;
 	s_teamOk = SBTeamReady();
 	auto tile = [&](int l, int c, int r) { const UINT32 w = m_vramP[(0xF8000 + l * 0x2000) / 4 + r * 32 + c / 2]; return (int) ((c & 1) ? (w & 0xFFFF) : (w >> 16)); };
 	if (IsEnabled(2) && !Is4Bit(2) && GetXScroll(2) == 0 && GetYScroll(2) == 0)
@@ -969,6 +970,11 @@ void CTileGen::TeamScan(void)
 			};
 			m_team.own = who(0, 0, 208, 384, kTeamBodySig);
 			for (int i = 0; i < m_team.n; i++) m_team.body[i] = m_team.big ? who(288, 32, 208, 264, kTeamBigSig) : m_team.mid ? who(320, m_team.row[i] * 8, 128, 160, kTeamBigSig) : who(336, m_team.row[i] * 8, 112, 104, kTeamFaceSig);
+			if (was && wasN == m_team.n)	// 12/28: (its pictures go a moment before the screen does)
+			{
+				if (m_team.own < 0) m_team.own = wasOwn;
+				for (int i = 0; i < m_team.n; i++) if (m_team.body[i] < 0) m_team.body[i] = wasBody[i];
+			}
 			// whose picture: the game's player with this character; what is left: who is coming (their character is not known yet), then anyone
 			UINT8 used = 0; int got[3] = { -1, -1, -1 };
 			for (int pass = 0; pass < 3; pass++) for (int i = 0; i < m_team.n; i++) for (int k = 0; k < g_sbTeam.n && got[i] < 0; k++)
@@ -1116,6 +1122,7 @@ void CTileGen::RecomputePalettes(int layer)
 
 void CTileGen::DrawLine(int line)
 {
+	if (line == 0) m_aiRows = 0;
 	for (int i = 2; i-- > 0;) {
 
 		const int primaryIndex	= i * 2;
@@ -1179,11 +1186,27 @@ void CTileGen::DrawLine(int line)
 			for (int q = 0; q < m_team.n && !m_team.big && !m_team.mid; q++)
 			{ const int v = line - m_team.row[q] * 8; if (const UINT8 *pic = v >= 0 && v < 104 ? SBTeamPic(1, m_team.body[q], m_team.sb[q]) : nullptr) SBTeamRow(&pic[v * 112 * 3], 336, 112, oR, oG, oB, lineMask, drawLayers[0]); }
 		}
+		if (i == 1 && hasLayer[0])	// open for the AI pictures; a pixel less on each side that is not the screen's edge
+			for (int q = 0; q < m_aiHoles; q++)
+			{
+				const auto &a = m_aiHole[q];
+				if (line < a.y || line >= a.y + a.h) continue;
+				bool shown = true; for (int c = a.x / 32; c <= (a.x + a.w - 1) / 32; c++) shown = shown && (lineMask & (1 << (15 - c)));
+				if (!shown) continue;
+				m_aiRows++;
+				if (line < a.y + (a.y > 0) || line >= a.y + a.h - (a.y + a.h < 384)) continue;
+				for (int x = a.x + (a.x > 0); x < a.x + a.w - (a.x + a.w < 496); x++) drawLayers[0][x] = 0x00FFFFFF;
+			}
 		if (i == 0 && m_team.gn && hasLayer[0] && s_teamOk)
 			for (int q = 0; q < m_team.gn; q++)
 			{ const int v = line - m_team.g[q].y * 8; if (v >= 0 && v < 24 && m_team.g[q].body >= 0 && !s_teamPic[2][m_team.g[q].body].empty()) SBTeamRow(&s_teamPic[2][m_team.g[q].body][v * 24 * 3], m_team.g[q].x * 8, 24, m_colourOffsetRegs[0].r, m_colourOffsetRegs[0].g, m_colourOffsetRegs[0].b, lineMask, drawLayers[0]); }
 		if (i == 1 && m_sbSel && hasLayer[1]) SBSelRow(m_vramP, line, m_colourOffsetRegs[1].r, m_colourOffsetRegs[1].g, m_colourOffsetRegs[1].b, drawLayers[1]);
 
+	}
+	if (line == 383)
+	{
+		int want = 0; for (int q = 0; q < m_aiHoles; q++) want += m_aiHole[q].h;
+		Render2D->SetAiTeamShown(m_aiHoles && m_aiRows == want);
 	}
 }
 
@@ -1227,6 +1250,7 @@ void CTileGen::SetSkyScroll(bool on, float loops, float lagLoops, float lagLines
 extern int SB12Cell(int set, int body);
 extern bool g_sbChars; extern unsigned g_ppcTraceFrame; extern volatile int g_sel8Cell; volatile int g_selBody = -1;	// g_selBody: where the game's own cursor is
 volatile bool g_sel8Have = false, g_sel8On = false;	// our select is on the screen
+volatile int g_sel8Picked = 0;	// 12/28: frames the game has shown our face's negative on this select (= the pick is made)
 // the game's countdown, from its two digits (2 x 3 tiles each)
 template <class T> static int Sel8Time(T tile)
 {
@@ -1246,7 +1270,26 @@ void CTileGen::SetCharSel(bool on)
 	}
 #endif
 	{	// 12/22 (owner): all 8 at once, as Spikers Battle's select. The game's own cursor is read from its 4 faces (layer 3): coloured = there, negative = picked
-		if (g_sbChars) TeamScan(); else { m_team.on = false; m_team.gn = 0; }
+		const bool aiTeam = Render2D->AiTeamAvailable(); if (g_sbChars || aiTeam) TeamScan(); else { m_team.on = false; m_team.gn = 0; }
+		// 12/28 (owner: the pictures when linking too): THE NEW TEAM's figure and faces from the AI pictures
+		CRender2D::AiPic ap[8]; m_aiHoles = 0;
+		if (m_team.on && Above3D(2) && Render2D->AiTeamAvailable())
+		{
+			auto add = [&](int set, int body, bool whole, int x, int y, int w, int h)
+			{
+				if (body < 0 || body > 3 || set < 0 || set > 3) return;
+				for (int r = y; r < y + h; r++) { const int m = GetLineMask(2, r); for (int c = x / 32; c <= (x + w - 1) / 32; c++) if (!(m & (1 << (15 - c)))) return; }	// (the layer is turned off there)
+				ap[m_aiHoles] = { SB12Cell(set, body), whole, (float) x, (float) y, (float) w, (float) h };
+				m_aiHole[m_aiHoles++] = { x, y, w, h };
+			};
+			add(g_sbTeam.ownSB, m_team.own, true, 0, 0, 208, 384);
+			if (m_aiHoles) { ap[m_aiHoles] = { -1, false, 206.0f, 0.0f, 82.0f, 384.0f }; m_aiHole[m_aiHoles++] = { 205, 0, 83, 384 }; }	// the "&": the game's figures reach behind it
+			for (int i = 0; i < m_team.n; i++)
+				if (m_team.big) add(m_team.sb[i], m_team.body[i], false, 288, 32, 208, 264);
+				else if (m_team.mid) add(m_team.sb[i], m_team.body[i], false, 320, m_team.row[i] * 8, 128, 160);
+				else add(m_team.sb[i], m_team.body[i], false, 336, m_team.row[i] * 8, 112, 104);
+		}
+		Render2D->SetAiTeam(ap, m_aiHoles, m_colourOffsetRegs[1].r / 255.0f, m_colourOffsetRegs[1].g / 255.0f, m_colourOffsetRegs[1].b / 255.0f);
 		static CRender2D::Sel8 s_keep; CRender2D::Sel8 s; g_selBody = -1;
 		if (on && m_sel8Hold) { s = s_keep; s.frame = g_ppcTraceFrame; }	// the gate closes over it
 		else if (on && g_sbChars && Render2D->Sel8Available())
@@ -1268,6 +1311,7 @@ void CTileGen::SetCharSel(bool on)
 			s.off[0] = m_colourOffsetRegs[1].r / 255.0f; s.off[1] = m_colourOffsetRegs[1].g / 255.0f; s.off[2] = m_colourOffsetRegs[1].b / 255.0f;
 		}
 		if (s.on && !s.faces && s_keep.on && s_keep.faces) { s = s_keep; s.frame = g_ppcTraceFrame; }	// the game takes its faces away a little before the gate
+		if (!s.on) g_sel8Picked = 0; else if (s.faces && s.flash) g_sel8Picked = g_sel8Picked + 1;
 		g_sel8On = s.on; s_keep = s; g_sel8Have = g_sbChars && Render2D->Sel8Available();
 		if (!s.on && g_cont8Row >= 0)
 		{
@@ -1276,6 +1320,16 @@ void CTileGen::SetCharSel(bool on)
 			s.off[0] = m_colourOffsetRegs[0].r / 255.0f; s.off[1] = m_colourOffsetRegs[0].g / 255.0f; s.off[2] = m_colourOffsetRegs[0].b / 255.0f;
 		}
 		Render2D->SetSel8(s);
+		// 12/28 (owner: the own face on the HUD from the AI pictures): the game's face is 4 x 5 tiles at 1,2 of layer 0, B + body x 4 + row x 0x10 + column
+		int cell = -1;
+		if (IsEnabled(0) && Above3D(0) && (g_sbListOn || !g_sbChars) && Render2D->AiFacesAvailable())
+		{
+			auto t0 = [&](int c, int r) { const UINT32 w = m_vramP[0xF8000 / 4 + r * 32 + c / 2]; return (int) (((c & 1) ? w : (w >> 16)) & 0x3FFF); };
+			const int b = t0(1, 2), body = (b & 0x7F) >> 2; bool ok = b >= 0x80 && !(b & 3) && body < 4;
+			for (int r = 0; r < 5 && ok; r++) for (int c = 0; c < 4 && ok; c++) ok = t0(1 + c, 2 + r) == b + r * 0x10 + c;
+			if (ok) cell = g_sbHudChar >= 0 ? SB12Cell(g_sbHudChar / 4 + 1, body) : SB12Cell(0, body);
+		}
+		Render2D->SetAiHud(cell, m_colourOffsetRegs[0].r / 255.0f, m_colourOffsetRegs[0].g / 255.0f, m_colourOffsetRegs[0].b / 255.0f);
 		m_sbSel = !s.on && on && g_sbSelect == 1 && SBSelReady();
 	}
 	Render2D->SetCharSelSB(m_sbSel);

@@ -341,6 +341,7 @@ private:
 	};
 
 	ColourOffsetRegister m_colourOffsetRegs[2];
+	struct { int x, y, w, h; } m_aiHole[8] = {}; int m_aiHoles = 0, m_aiRows = 0;	// 12/28: where THE NEW TEAM's AI pictures show through layer 2
 	void TeamScan(void);	// 12/22: the screens after joining a running game (THE NEW TEAM, GAME SELECT)
 	struct { bool on = false, big = false, mid = false; int n = 0; int row[3] = {}; int own = -1; int body[3] = {}, sb[3] = {}; int gn = 0; struct { int x, y, body; } g[32]; } m_team;
 	bool m_sel8Hold = false;	// 12/22: the gate is closing over our select

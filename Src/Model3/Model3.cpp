@@ -492,6 +492,12 @@ static void SBMotLoad(UINT8 *crom)
 		}
 		fclose(f);
 		g_sbMotTab[c] = tab;
+		// (12/28: and the motion itself, as long as its record: see SBHitLoad, 1725)
+		if (c == 2 && g_sbMotHas[c][1725])
+		{
+			const UINT32 p = (*(const UINT32 *) (tabOf(c) + (1725 - 1) * 24)) & 0x7FFFFF;
+			if (p + 2 <= 0x7FC000 && bank[p ^ 3] == (594 >> 8) && bank[(p + 1) ^ 3] == (594 & 0xFF)) { bank[p ^ 3] = 0; bank[(p + 1) ^ 3] = 250; }
+		}
 		printf("SB motions: set %d body %d, %u motions\n", c / 4 + 1, c & 3, h[1]);
 	}
 }
@@ -671,6 +677,9 @@ static void SBHitLoad(UINT8 *crom)
 				std::vector<UINT8> rec(e[1]);
 				for (UINT8 &x : rec) x = (UINT8) fgetc(f);
 				if (c2 == 6 && e[0] >= 2084 && e[0] <= 2086) SBKittyJump(rec, e[0], crom);
+				// 12/28 (owner: Hikaru's body broke after the pick): her pose there is 594 frames long and from ~500 on her arms, then all of
+				// her, are lost. It ends at 250, where she stands straight (the longest of the others is 252); word 9 = the length
+				if (c2 == 2 && e[0] == 1725 && rec.size() >= 20 && (rec[18] << 8 | rec[19]) == 594) { rec[18] = 0; rec[19] = 250; }
 				e[1] = (UINT32) rec.size();
 				for (UINT32 k = 0; k < e[1]; k++) crom[(at + k) ^ 3] = rec[k];
 				// 12/26 (owner: "Shenlong's fully charged C hardly hits"): his shoulder charge (2040) hits with Spikers Battle's part 0x37 (chest,
@@ -5443,7 +5452,7 @@ static void SBContSelect(const UINT8 *ram)
 }
 // 12/22 (owner: all 8 on one screen): our own cursor on Spikers Battle's grid of 4 x 2; the game's cursor (4 faces) is led to the body
 // that belongs to it, a button counts only when it is there. PONMI_SELTEST: a made-up player for the test
-volatile int g_sel8Cell = -1; extern volatile int g_selBody; extern volatile bool g_sel8On;
+volatile int g_sel8Cell = -1; extern volatile int g_selBody, g_sel8Picked; extern volatile bool g_sel8On;
 static bool Sel8Test() { static const bool s = DevEnv("PONMI_SELTEST") != nullptr; return s; }
 static void Sel8Input(UINT8 &data, bool cont)
 {
@@ -5469,7 +5478,7 @@ static void Sel8Input(UINT8 &data, bool cont)
 		if (g_sel8Cell >= 0)
 		{
 			int x = g_sel8Cell % 8, y = g_sel8Cell / 8;
-			if (!wait && !fire && (!done || cont))	// 12/22 (owner): once decided the lever no longer moves the cursor (not on a continue: the game goes on at once)
+			if (!wait && !fire && !done)	// 12/22 (owner): once decided the lever no longer moves the cursor (12/28: on a continue too - each one starts unlocked)
 			{
 				if (edge & 0x40) x = (x + 1) % 8; if (edge & 0x80) x = (x + 7) % 8;
 				if (edge & (0x20 | 0x10)) y ^= 1;	// up / down: the other row (12/22 owner: Shift no longer switches)
@@ -5489,9 +5498,15 @@ static void SpikeoutSBInput(const UINT8 *ram, UINT8 &data)
 	int &lastKind = s_sel8Kind;
 	const int kind = (g_sbChars && ram[0x140104 ^ 3] == 2 && (!g_spikeoutAI || SpkHumanHere() || Sel8Test()) && g_sel8On) ? 1
 		: (g_sbChars && g_cont8Row >= 0 && !s_sbContDone && (!g_spikeoutAI || SpkHumanHere() || Sel8Test())) ? 2 : 0;
-	if (kind != lastKind && kind) s_sel8New = true;	// a new select: its own cursor, not locked
+	// a new select: its own cursor, not locked. 12/28 (owner: the frame could still be moved after the pick): not when the same one was only
+	// away for a moment; and it is locked however the pick was made - Start or the time running out are the game's own, no button of ours:
+	// the game's select is past its picking (mode 05 04 / 05 05), or it shows our face's negative
+	static int s_was = 0; static UINT32 s_wasF = 0;
+	if (kind != lastKind && kind && (kind != s_was || g_ppcTraceFrame - s_wasF > 30)) s_sel8New = true;
+	if (kind) { s_was = kind; s_wasF = g_ppcTraceFrame; }
+	const bool picked = kind == 1 && ((ram[0x104008 ^ 3] == 5 && (ram[0x104009 ^ 3] == 4 || ram[0x104009 ^ 3] == 5)) || g_sel8Picked >= 2);
 	lastKind = kind;
-	if (kind) { Sel8Input(data, kind == 2); return; }
+	if (kind) { if (picked && !s_sel8New && !s_sel8Load) s_sel8Done = true; Sel8Input(data, kind == 2); return; }
 	if (!g_sbChars || (ram[0x140104 ^ 3] != 2 && (s_sbContRow < 0 || s_sbContDone))) return;
 	if (g_spikeoutAI && !SpkHumanHere()) { s_sbOwn = (UINT8) g_sbBotPick; return; }
 	// 12/22 (owner): Shift no longer switches old / new characters (all 8 are on the select screen)
@@ -5898,7 +5913,11 @@ static void SpikeoutSBCharsTick(UINT8 *ram)
 		}
 	}
 	if (g_sbForceAll) for (int k = 0; k < 8; k++) sl[k] = 1;	// dev check: every player (the attract too)
-	for (int k = 0; k < 8; k++) g_sbSlot[k] = sl[k];
+	// 12/28 (owner: Hikaru's body broke while waiting for the others after the pick): the select's figures stand in the slot of their body
+	// (Linda's = slot 2), so they moved by the set of whoever plays there (player 3), and when that one's choice changed, the pose went on
+	// in a motion that is much shorter. On the select every figure is our own choice.
+	const bool ownFigures = g_sbSelect >= 0 && ram[0x104008 ^ 3] == 5;
+	for (int k = 0; k < 8; k++) g_sbSlot[k] = ownFigures ? (UINT8) g_sbSelect : sl[k];
 	g_sbSelf = self >= 1 && self <= 8 ? (int) self - 1 : 0;
 	for (int k = 0; k < 8; k++)
 	{

@@ -96,10 +96,20 @@ public:
 	// 12/22 (owner: a character select like Spikers Battle's): all 8 at once from partover/sel8.bin (spkrbtl_work/sel8_gen.py)
 	struct Sel8 { bool on = false, faces = false, flash = false, cont = false; float contY = 0.0f; int cell = 0, time = -1; unsigned frame = 0; float off[3] = {}; };
 	bool Sel8Available(void);
+	// 12/28 (owner: the pictures made with AI on the select, the gate and the HUD): Config\ai_faces.png (8 x 2 select faces of 200 x 306, below them
+	// 8 x 2 HUD faces of 200 x 250, in the select's order) and Config\ai_gate.png. Without the files everything is as before.
+	bool AiFacesAvailable(void);
+	void SetAiHud(int cell, float r, float g, float b) { m_aiHud = cell; m_aiOff[0] = r; m_aiOff[1] = g; m_aiOff[2] = b; }	// -1 = none
+	// 12/28 (owner: THE NEW TEAM too): Config\ai_team.png (3328 x 3360: 8 x 2 whole figures of 416 x 768, 8 x 2 busts of 416 x 528, the backdrop
+	// of the figure 416 x 768). They are drawn under the top surface, where the layer's lines leave them open.
+	struct AiPic { int cell; bool body; float x, y, w, h; };
+	bool AiTeamAvailable(void);
+	void SetAiTeamShown(bool on) { m_aiTeamShown = on; }	// the lines were really left open in this frame
+	void SetAiTeam(const AiPic *p, int n, float r, float g, float b) { m_aiTeamN = n; for (int i = 0; i < n; i++) m_aiPic[i] = p[i]; m_aiTeamOff[0] = r; m_aiTeamOff[1] = g; m_aiTeamOff[2] = b; }
 	void SetSel8(const Sel8 &s) { m_sel8 = s; }
 	void SetCharSel(bool on) { m_charSelOn = on; }
 	void SetCharSelSB(bool on) { m_charSelSB = on; }	// 12/21: the faces are all the game layer's (the Spikers Battle four)
-	void SetGate(bool on, int top, int bottom, bool full) { m_gateOn = on; m_gateTop = top; m_gateBot = bottom; m_gateFull = full; }   // 12/01 (owner): the gate before a game -> title_gate.png               // 12/01 (owner): the character select screen (bottom layers) -> CharSel.png
+	void SetGate(bool on, int top, int bottom, bool full, bool gate) { m_gateOn = on; m_gateReal = gate; m_gateTop = top; m_gateBot = bottom; m_gateFull = full; }   // 12/01 (owner): the gate before a game -> title_gate.png               // 12/01 (owner): the character select screen (bottom layers) -> CharSel.png
 	void SetTitleOffset(float r, float g, float b) { m_titleOff[0] = r; m_titleOff[1] = g; m_titleOff[2] = b; }
 	void SetGateOffset(float r, float g, float b) { m_gateOff[0] = r; m_gateOff[1] = g; m_gateOff[2] = b; }   // 12/01 (owner): layers 2 / 3 colour offset (fades)
 
@@ -247,6 +257,18 @@ private:
 	bool   m_charSelSB = false;
 	Sel8   m_sel8;
 	bool   DrawSel8(void);
+	bool   Sel8Program(void);
+	void   DrawAiHud(void);
+	void   DrawAiTeam(bool wide);
+	bool   m_aiTeamShown = false;
+	int    m_aiTeamState = 0, m_aiTeamN = 0;
+	GLuint m_aiTeamTex = 0;
+	AiPic  m_aiPic[8] = {};
+	float  m_aiTeamOff[3] = {};
+	int    m_aiState = 0, m_aiHud = -1;      // 0 not tried, 1 there, -1 none
+	GLuint m_aiTex = 0;
+	float  m_aiOff[3] = {};
+	bool   m_gateReal = false;               // the gate before a game itself, not another whole-screen picture
 	int    m_sel8State = 0;                  // 0 not tried, 1 there, -1 none
 	std::vector<unsigned char> m_sel8Px;
 	std::vector<unsigned> m_sel8Rect;        // x, y, w, h of every sprite
