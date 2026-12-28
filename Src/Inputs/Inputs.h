@@ -50,6 +50,9 @@ private:
   // Vector of all created inputs
   std::vector<std::shared_ptr<CInput>> m_inputs;
 
+  // A local binding for existing controls, excluded from the emulated input list.
+  std::shared_ptr<CSwitchInput> m_spikeoutDischarge;
+
   /*
    * Adds a switch input (eg button) to this collection.
    */
@@ -275,7 +278,9 @@ public:
   /*
    * Creates a set of inputs with the given input system.
    */
-  CInputs(std::shared_ptr<CInputSystem> system);
+  CInputs(std::shared_ptr<CInputSystem> system, bool enableSpikeoutDischarge = false);
+
+  void ClearSpikeoutDischargeMapping();
 
   /*
    * CInputs destructor.

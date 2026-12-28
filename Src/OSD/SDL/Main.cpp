@@ -5737,7 +5737,12 @@ int main(int argc, char **argv)
 
   // Create inputs from input system (configuring them if required)
   BOOT_TIME("inputs start");
+#ifdef SUPERMODEL_WIN32
+  Inputs = new CInputs(InputSystem, selectedInputSystem != "none" &&
+                       (game.name == "spikeofe" || (cmd_line.config_inputs && game.name.empty())));
+#else
   Inputs = new CInputs(InputSystem);
+#endif
   if (!Inputs->Initialize())
   {
     ErrorLog("Unable to initalize inputs.\n");
@@ -5846,6 +5851,7 @@ int main(int argc, char **argv)
         cleared++;
       }
     }
+    Inputs->ClearSpikeoutDischargeMapping();
     InfoLog("Bot node: %u game controls ignore the local keyboard and pads (UI keys kept).", cleared);
   }
 

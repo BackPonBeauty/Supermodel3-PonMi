@@ -43,6 +43,16 @@ CSwitchInput::CSwitchInput(const char *inputId, const char *inputLabel, unsigned
 	//
 }
 
+void CSwitchInput::SetAlternateBinding(const std::shared_ptr<CInput> &binding)
+{
+	m_alternateBinding = binding;
+}
+
+bool CSwitchInput::PeekSwitch() const
+{
+	return CInput::PeekSwitch() || (m_alternateBinding && m_alternateBinding->PeekSwitch());
+}
+
 void CSwitchInput::Poll()
 {
 	prevValue = value;
@@ -52,6 +62,9 @@ void CSwitchInput::Poll()
 		value = (boolValue ? m_onVal : m_offVal);
 	else
 		value = m_offVal;
+
+	if (m_alternateBinding && m_alternateBinding->PeekSwitch())
+		value = m_onVal;
 }
 
 bool CSwitchInput::Pressed() const

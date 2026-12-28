@@ -36,10 +36,14 @@ private:
 	// On and off values
 	UINT16 m_offVal;
 	UINT16 m_onVal;
+	std::shared_ptr<CInput> m_alternateBinding;
 
 public:
 	CSwitchInput(const char *inputId, const char *inputLabel, unsigned inputGameFlags, const char *defaultMapping, 
 		UINT16 offVal = 0x00, UINT16 onVal = 0x01);
+
+	void SetAlternateBinding(const std::shared_ptr<CInput> &binding);
+	bool PeekSwitch() const;
 
 	/*
 	 * Polls (updates) the input, updating its value from the input source

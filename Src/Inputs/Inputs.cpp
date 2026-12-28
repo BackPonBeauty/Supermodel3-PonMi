@@ -59,7 +59,7 @@ using namespace std;
 uint32_t g_frameCounter = 0;
 uint32_t lastEmuFrame = 0;
 
-CInputs::CInputs(std::shared_ptr<CInputSystem> system)
+CInputs::CInputs(std::shared_ptr<CInputSystem> system, bool enableSpikeoutDischarge)
 	: m_system(system)
 {
 	// UI controls are hard coded here, everything else is initialized to NONE so that it can be loaded from
@@ -136,6 +136,14 @@ CInputs::CInputs(std::shared_ptr<CInputSystem> system)
 	beat = AddSwitchInput("Beat", "Beat", Game::INPUT_SPIKEOUT, "NONE");
 	charge = AddSwitchInput("Charge", "Charge", Game::INPUT_SPIKEOUT, "NONE");
 	jump = AddSwitchInput("Jump", "Jump", Game::INPUT_SPIKEOUT, "NONE");
+	if (enableSpikeoutDischarge)
+	{
+		m_spikeoutDischarge = make_shared<CSwitchInput>("Discharge", "Spikeout FE Discharge (Beat + Charge + Jump)",
+		                                               Game::INPUT_SPIKEOUT, "NONE");
+		beat->SetAlternateBinding(m_spikeoutDischarge);
+		charge->SetAlternateBinding(m_spikeoutDischarge);
+		jump->SetAlternateBinding(m_spikeoutDischarge);
+	}
 
 	// Virtua Striker Buttons
 	shortPass[0] = AddSwitchInput("ShortPass", "P1 Short Pass", Game::INPUT_SOCCER, "NONE");
@@ -482,6 +490,9 @@ bool CInputs::Initialize()
 		i->Initialize(m_system);
 	}
 
+	if (m_spikeoutDischarge)
+		m_spikeoutDischarge->Initialize(m_system);
+
 	return true;
 }
 
@@ -493,6 +504,8 @@ void CInputs::LoadFromConfig(const Util::Config::Node &config)
 	{
 		i->LoadFromConfig(config);
 	}
+	if (m_spikeoutDischarge)
+		m_spikeoutDischarge->LoadFromConfig(config);
 }
 
 void CInputs::StoreToConfig(Util::Config::Node *config)
@@ -503,6 +516,14 @@ void CInputs::StoreToConfig(Util::Config::Node *config)
 	{
 		i->StoreToConfig(config);
 	}
+	if (m_spikeoutDischarge)
+		m_spikeoutDischarge->StoreToConfig(config);
+}
+
+void CInputs::ClearSpikeoutDischargeMapping()
+{
+	if (m_spikeoutDischarge)
+		m_spikeoutDischarge->ClearMapping();
 }
 
 bool CInputs::ConfigureInputs(const Game &game)
@@ -530,6 +551,8 @@ bool CInputs::ConfigureInputs(const Game &game)
 	{
 		if ((*it)->IsConfigurable() && ((*it)->gameFlags & gameFlags))
 			toConfigure.push_back(*it);
+		if (*it == jump && m_spikeoutDischarge && (gameFlags & Game::INPUT_SPIKEOUT))
+			toConfigure.push_back(m_spikeoutDischarge);
 	}
 
 	// Remember current mappings for each input in case changes need to be undone later
