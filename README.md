@@ -37,7 +37,7 @@ A Windows build of the Sega Model 3 emulator [Supermodel](https://github.com/trz
 
 | キー | 表示するもの |
 |---|---|
-| **F4** | キャラクターの頭の上の**名前タグ**（名前、HPバー、スペシャルの残り）。押すたびに切り替わります：全員＋敵 → 自分以外＋敵 → 敵だけ → ボスだけ → なし |
+| **F4** | キャラクターの頭の上の**名前タグ**（名前、HPバー、スペシャルの残り）。押すたびに切り替わります：全員＋敵 → 自分以外＋敵 → 敵だけ → ボスだけ → なし。**はじめは「なし」です** |
 | **Tab** | 名前タグの**名前だけ**をオン／オフ。HPバーとスペシャルの残りはそのまま出ます（STREAM の席では使えません） |
 | **F2** | スパイクアウトの**画面効果**（影、光、水や濡れた床の反射など）。押すたびに切り替わります：全部あり → 左だけありの比較 → なし。はじめは「なし」です。重くなるので、カクつくときは「なし」にしてください |
 | **F3** | **フレームレート（FPS）**（オン／オフ）。ネットで遊ぶときは、往復の時間と通信量も出ます。NETLINK の席では、ボタンを押してからゲームに届くまでの時間も出ます |
@@ -124,7 +124,7 @@ Press **START** at the title. You are player 1, and the bots join by themselves.
 
 | Key | What it shows |
 |---|---|
-| **F4** | **Name tags** over the characters: name, HP bar and special stock. Each press goes to the next view: everyone + enemies → all but yourself + enemies → enemies only → bosses only → off |
+| **F4** | **Name tags** over the characters: name, HP bar and special stock. Each press goes to the next view: everyone + enemies → all but yourself + enemies → enemies only → bosses only → off. They start off |
 | **Tab** | The **names** on the tags, on / off. The HP bars and special stock stay (not on a STREAM slot) |
 | **F2** | **Picture effects** for Spikeout (shadows, light, reflections in water and wet floors): all on → left half on, right half off → off. They start off, and they need a stronger GPU |
 | **F3** | **Frame rate**, on / off. In online play also the round trip and data rate, and on a NETLINK slot the button → game time |
@@ -419,7 +419,7 @@ On a NETLINK slot, **F3** shows the round trip, the frames in hand, button → g
 | F11 / F12 | Smaller / larger window (the last size is used at the next start) |
 | F2 | Picture effects (Spikeout): all on → left half only → off |
 | F3 | Frame rate; in online play also connection and latency, on / off |
-| F4 | Name tags: everyone + enemies → all but yourself + enemies → enemies only → bosses only → off |
+| F4 | Name tags (off at the start): everyone + enemies → all but yourself + enemies → enemies only → bosses only → off |
 | Tab | The names on the tags on / off, the HP bars stay (not on a STREAM slot) |
 | ↑ / ↓ | Raise / lower the bitrate |
 | ESC | Full screen → window → back to the lobby |

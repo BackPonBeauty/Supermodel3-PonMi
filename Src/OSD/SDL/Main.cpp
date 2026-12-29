@@ -1293,7 +1293,7 @@ using New3D::g_spkEyeVp;
 
 // 12/05 (owner): name tags over the players' heads (Model3.cpp SpikeoutNameTagsUpdate fills g_spkNameTags each frame).
 // Drawn with ImGui into our window (F4 here) and into the stream picture (F4 on the stream client -> META_NAMES).
-// ini NameTags = 0: off at start; NameTagSelf = 0: not over our own player.
+// ini NameTags = 1: on at start (12/29, owner: off unless asked for); NameTagSelf = 0: not over our own player.
 struct SpkNameTag { float pos[3]; int slot; bool bot; char name[132]; int col; int hp, hpMax; int sp; bool boss; bool mob; int chr; bool help; uint8_t av[25]; };   // 12/11: av = the player's Discord avatar (link record +0x2DC)   // 12/07: mob = small fry; chr = the player's character (Rob +0x3F00)   // col: costume colour 0-7; hp / hpMax: Rob +0x3F02 / +0x3F04; sp: special stock +0x3F25 (12/05)
 struct SpkNameTags { uint32_t f; int n; int self; float cam[3], itr[3]; SpkNameTag t[28]; };   // 12/07: 8 players + the enemies (slots up to 19)
 extern SpkNameTags g_spkNameTags;
@@ -2355,7 +2355,7 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
     PonUI::AddWindowsFont(16.0f);   // 11/24 (owner): the overlay's text in a Windows font
   s_tagFont = PonUI::AddWindowsFont(24.0f, true);   // 12/05: the name tags (Japanese names: the glyphs load as needed)
   g_spkHitViz = s_runtime_config["HitSpheres"].ValueAsDefault<bool>(false);   // 12/22 (owner): the hit spheres over the picture
-  s_tagModeLocal = !s_runtime_config["NameTags"].ValueAsDefault<bool>(true) ? 4 : !s_runtime_config["NameTagSelf"].ValueAsDefault<bool>(true) ? 1 : 0;
+  s_tagModeLocal = !s_runtime_config["NameTags"].ValueAsDefault<bool>(false) ? 4 : !s_runtime_config["NameTagSelf"].ValueAsDefault<bool>(true) ? 1 : 0;
   s_tagModeStream = s_tagModeLocal;
   // 12/27 (owner): shadows cast by the sun, darkened corners, glowing lights and water (Graphics/New3D/R3DEffects.h), F2 switches them
   g_r3dEffects.shadows = s_runtime_config["Shadows"].ValueAsDefault<bool>(false);
@@ -3745,7 +3745,7 @@ static const OwnSetting s_ownSettings[] =
   { "NetlinkHud", "false", "NETLINK: frame rate and latency display at the start (F3), frames kept in hand (0-2)" },
   { "NetlinkBuffer", "1", nullptr },
   { "PlayerName", "\"\"", "Name tags" },
-  { "NameTags", "true", nullptr },
+  { "NameTags", "false", nullptr },
   { "NameTagSelf", "true", nullptr },
   { "Shadows", "false", "Shadows cast by the sun, darkened corners, glowing lights, reflections in water (F2), and how strong they are in percent" },
   { "ShadowStrength", "50", nullptr },

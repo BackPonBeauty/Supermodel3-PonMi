@@ -1663,6 +1663,21 @@ static UINT8 *g_genStopRam = nullptr;
 // linked cabinet), not advanced. Real3D.cpp swaps the costume upload to that look; the name tag takes its colour.
 // The game's colour byte (0-7, HUD name colour) stays as it is.
 static UINT8 *g_costumeRandRam = nullptr;
+// 12/29 (owner: "Shenlong began with black though nobody else was him"): the colours are given by counting the players of
+// the same character (0x7347C), and the game only knows the four bodies: Akemi and Shenlong counted as one. The set each
+// cabinet sends (+0x2F8, in the same record as the body +0x25) counts too. Returns the body, or none if the sets differ
+static UINT8 *g_colourRam = nullptr;
+static UINT32 SpikeoutColourBody(const UINT8 *ram, UINT32 other, UINT32 node)
+{
+	const auto setOf = [&](UINT32 rec) -> UINT32
+	{
+		rec &= 0x7FFFFF;
+		const UINT32 w = rec >= 0x100000 && rec < 0x7FFC00 ? *(const UINT32 *) &ram[(rec & ~3u) + 0x2F8] : 0;
+		return (w >> 16) == 0x5342u ? (w & 7) : 0;
+	};
+	const UINT32 own = *(const UINT32 *) &ram[0x150060 + 4 * (node & 15)];
+	return setOf(other) == setOf(own) ? ram[((other & 0x7FFFFF) + 0x25) ^ 3] : 0xFFu;
+}
 static void SpikeoutCostumeRandom(UINT8 *ram)
 {
 	const UINT32 slot = ppc_get_gpr(22) & 7, chr = ppc_get_gpr(19) & 0xFF, cols = ppc_get_gpr(23) & 0x7FFFFF;
@@ -2248,6 +2263,7 @@ static bool SpikeoutEnemyCloneHook(UINT32 pc)
 	if (g_sbVoiceRam && (pc == 0x1AC58 || pc == 0x1AC5C)) { SBListName(g_sbVoiceRam); ppc_jump(0x1ACE4); return true; }
 	if (g_sbVoiceRam && (pc == 0x5858 || pc == 0x585C)) { ppc_jump(SBVoiceSend(g_sbVoiceRam) ? 0x5A04 : 0x5910); return true; }
 	if (pc == 0x0E04 && g_genStopRam) { SpikeoutGenStopList(g_genStopRam); return true; }
+	if ((pc == 0x34D0 || pc == 0x7352C) && g_colourRam) { ppc_set_gpr(4, SpikeoutColourBody(g_colourRam, ppc_get_gpr(3), ppc_get_gpr(22))); return true; }	// 12/29: their "lbz r4,0x25(r3)"
 	if (pc == 0x3DC8 && g_costumeRandRam) { ppc_set_gpr(0, 0); SpikeoutCostumeRandom(g_costumeRandRam); return true; }   // 12/06: its "li r0,0" is the sc
 	// 12/06 (owner: "the HUD name colour does not match the costume"): the colour byte the game stores (r3, was "mr r3,r18")
 	// = the costume's look, so the HUD name takes that colour. Looks 8-15 have no HUD colour: the nearest of the 8
@@ -7913,7 +7929,7 @@ Result CModel3::Init(const Game &game, const ROMSet &rom_set)
     };
     bool linkApplied = applyPatches("Spikeout8Link", s_spikeout8LinkPatches, sizeof(s_spikeout8LinkPatches) / sizeof(s_spikeout8LinkPatches[0]));
     // 12/05 EnemyClone: its hook in the queue routine (copies only come with 5+ players, so only with the 8-link patches)
-    g_ppcScHook = nullptr; g_enemyCloneRam = nullptr; g_genStopRam = nullptr; g_costumeRandRam = nullptr; g_selfDownRam = nullptr;
+    g_ppcScHook = nullptr; g_enemyCloneRam = nullptr; g_genStopRam = nullptr; g_costumeRandRam = nullptr; g_selfDownRam = nullptr; g_colourRam = nullptr;
     if (linkApplied && g_spikeoutEnemyClone && applyPatches("EnemyClone", s_enemyClonePatch, sizeof(s_enemyClonePatch) / sizeof(s_enemyClonePatch[0])))
     {
       g_enemyCloneRam = ram;
@@ -7947,7 +7963,7 @@ Result CModel3::Init(const Game &game, const ROMSet &rom_set)
       { 0x75F10, 0x3C6000A0, 0x44000002 }, { 0x75F60, 0x4BFACD25, 0x44000002 }, { 0x75E18, 0x80710000, 0x44000002 }, { 0x76044, 0x4BF8F7ED, 0x44000002 } };
     g_sbVoiceRam = nullptr;
     g_sbHitScale = m_config["SBHitScale"].ValueAsDefault<float>(1.0f);   // 12/22 (owner): the attack spheres of the Spikers Battle players
-    if (linkApplied && g_sbChars && applyPatches("SBVoice", s_sbVoicePatch, 9)) { g_sbVoiceRam = ram; g_sbVoiceCrom = crom; g_ppcScHook = SpikeoutEnemyCloneHook; }
+    if (linkApplied && g_sbChars && applyPatches("SBVoice", s_sbVoicePatch, sizeof(s_sbVoicePatch) / sizeof(s_sbVoicePatch[0]))) { g_sbVoiceRam = ram; g_sbVoiceCrom = crom; g_ppcScHook = SpikeoutEnemyCloneHook; }
     g_spikeoutFriendly = g_spikeoutFriendlyAll = false;
     if (linkApplied && m_config["Spikeout8Players"].ValueAsDefault<bool>(false))
     {
@@ -7961,6 +7977,9 @@ Result CModel3::Init(const Game &game, const ROMSet &rom_set)
       else if (p8 && friendly == 1)
         g_spikeoutFriendly = applyPatches("FriendlyAttack", s_friendlyPatch, sizeof(s_friendlyPatch) / sizeof(s_friendlyPatch[0]));
       printf("FriendlyAttack: %s\n", g_spikeoutFriendlyAll ? "on (everybody)" : g_spikeoutFriendly ? "on (players 1-4 against 5-8)" : "off");
+      // 12/29 (owner): the costume colours are counted by character, not by body (SpikeoutColourBody)
+      static const Spikeout8LinkPatch s_colourPatch[] = { { 0x034D0, 0x88830025, 0x44000002 }, { 0x7352C, 0x88830025, 0x44000002 } };
+      if (p8 && applyPatches("CostumeCount", s_colourPatch, 2)) { g_colourRam = ram; g_ppcScHook = SpikeoutEnemyCloneHook; }
       // 12/06 CostumeRandom (see SpikeoutCostumeRandom): the col8 cave's "li r0,0" -> sc
       static const Spikeout8LinkPatch s_costumeRandPatch[] = { { 0x03DC8, 0x38000000, 0x44000002 }, { 0x03DD4, 0x7E439378, 0x44000002 } };
       g_costumeRandRam = nullptr;
