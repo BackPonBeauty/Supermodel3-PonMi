@@ -20,7 +20,7 @@
 
 namespace SBChars
 {
-  constexpr uint32_t SB_PACK_VERSION = 15;                  // the version this program reads (SBCharMaker writes it)
+  constexpr uint32_t SB_PACK_VERSION = 16;                  // the version this program reads (SBCharMaker writes it)
 
   struct Pack
   {

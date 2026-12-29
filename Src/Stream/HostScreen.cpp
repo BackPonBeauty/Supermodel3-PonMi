@@ -84,9 +84,9 @@ namespace HostScreen
   static const char *const kModes[] = { "STREAM", "LOCAL", "BOT", "NETLINK", "REMOTE" };   // REMOTE = the player picks STREAM or NETLINK
   enum { M_STREAM, M_LOCAL, M_BOT, M_NETLINK, M_REMOTE };
   static const char *const kBotChars[] = { "ORIGINAL", "SPIKE", "LINDA", "TENSHIN", "WHITE", "GORN", "ALBERTO", "HIKARU", "FENGLI",
-    "RUDOLF", "RAPHAEL", "KITTY", "SHENLONG", "CHAMP", "TSUKA", "BULLET", "CLAY" };
+    "RUDOLF", "RAPHAEL", "KITTY", "SHENLONG", "CHAMP", "TSUKA", "BULLET", "CLAY", "JUNIOR", "MINFA" };
   static const char *const kBotFills[] = { "NO BOT", "ORIGINAL", "SPIKE", "LINDA", "WHITE", "TENSHIN", "GORN", "ALBERTO", "HIKARU", "FENGLI",
-    "RUDOLF", "RAPHAEL", "KITTY", "SHENLONG", "CHAMP", "TSUKA", "BULLET", "CLAY" };
+    "RUDOLF", "RAPHAEL", "KITTY", "SHENLONG", "CHAMP", "TSUKA", "BULLET", "CLAY", "JUNIOR", "MINFA" };
   static const int kBotCharN = (int) (sizeof(kBotChars) / sizeof(kBotChars[0])), kBotFillN = (int) (sizeof(kBotFills) / sizeof(kBotFills[0]));
   static const char *const kRoutes[] = { "FRONT MALL", "BACK MALL", "FRONT SHIP", "BACK SHIP" };
   static const char *const kRoutes2[] = { "OTHER SIDE", "TOY SHOP" };

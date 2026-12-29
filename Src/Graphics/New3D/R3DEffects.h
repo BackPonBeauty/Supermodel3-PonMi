@@ -48,6 +48,7 @@ struct R3DEffectSettings
 	bool	haze = false;			// HeatHaze: the air over a fire
 	bool	rim = false;			// RimLight: the edges of people
 	bool	blur = false;			// DistanceBlur
+	bool	demo = false;			// F2: the left half of the picture with the effects, the right half without
 	float	shadowStrength = 0.5f;
 	float	aoStrength = 0.8f;
 	float	bloomStrength = 0.6f;
@@ -61,6 +62,7 @@ struct R3DEffectSettings
 	float	blurStrength = 0.5f;
 	int		stage = 0;				// Spikeout's stage and area (Model3.cpp), 0 = not known
 	int		area = 0;
+	bool	rain = false;			// the game's own word for it, Diesel Town only
 	bool	Finish() const { return colour || shafts || haze || rim || blur; }
 };
 extern R3DEffectSettings g_r3dEffects;
@@ -70,20 +72,26 @@ namespace New3D {
 class R3DEffects {
 
 public:
-	static const int SHADOW_TEX_UNIT = 14;		// 0-13 are the texture sheets
+	static const int SHADOW_TEX_UNIT = 18;		// 0-17 are the texture sheets
 
 	R3DEffects() = default;
 	~R3DEffects();
 
 	// Draws the shadow map of the world viewports' models. eye: the world -> view matrix. False: nothing drawn
-	bool	DrawShadowMap(const std::vector<Node>& nodes, int worldNode, const float *eye, bool quads);
+	bool	DrawShadowMap(const std::vector<Node>& nodes, const std::vector<Model>& more, int worldNode, const float *eye, bool quads);
+
+	// Before the others, once a frame
+	void	BeginFrame();
 
 	// Every frame: how misty or rainy it is, 0-1 (the sun is weaker then, and so are its shadows)
 	void	UpdateMist(const std::vector<Node>& nodes, bool rain);
 	float	Mist() const			{ return m_mist > 0.0f ? m_mist : 0.0f; }
+	float	Sun() const				{ return m_rain < 0.02f ? 1.0f : m_rain > 0.98f ? 0.0f : 1.0f - m_rain; }	// no sun in the rain
 
 	// The stage from above (what is under a roof stays dry), before DrawWater() with floor
-	void	DrawRoofMap(const std::vector<Node>& nodes, const float *eye, bool quads);
+	// more: pieces of the stage out of the picture. shadows: also people from above, for the shadows under a roof
+	void	DrawRoofMap(const std::vector<Node>& nodes, const std::vector<Model>& more, const float *eye, bool quads, bool shadows);
+	static bool		NeedsRoofMap();
 
 	// Darkens the corners in colourTex, from depthTex, inside the viewport
 	void	DrawAO(GLuint colourTex, GLuint depthTex, int width, int height, const Viewport& vp);
@@ -106,6 +114,11 @@ public:
 	// colours of the stage. Also changes target, the frame with the 2D layers behind the 3D (the sky)
 	void	DrawFinish(GLuint colourTex, GLuint markTex, GLuint depthTex, GLuint target, int width, int height, const Viewport& vp, const float *eye, float seconds);
 
+	// The demo: the frame is drawn without the effects first, and its right half kept; then with them, and the right half put back
+	void	SaveHalf(GLuint colourTex, GLuint markTex, GLuint target, int width, int height);
+	void	RestoreHalf(GLuint colourTex, GLuint markTex, GLuint target, int width, int height);
+	void	DrawDivider(int width, int height);		// on the bound frame buffer
+
 	static bool		IsNight();				// no sun: no shadows and shafts of it
 	static bool		HasWetFloor();			// is the stage a street
 	static bool		IsPerson(const Model& m, const float *eye);
@@ -113,6 +126,10 @@ public:
 	GLuint			ShadowTexture() const	{ return m_shadowTex; }
 	const float*	ShadowMatrix() const	{ return m_shadowMat; }		// view space -> shadow map (0-1)
 	const float*	SunView() const			{ return m_sunView; }		// towards the sun, view space
+	const float*	RoofMatrix() const		{ return m_roofMat; }		// view space -> the maps from above (0-1)
+	const float*	UpView() const			{ return m_upView; }
+	bool			RoofShadows() const		{ return m_roofShadows; }	// this frame
+	static float	RoofMargin();										// what is less high above a point is no roof, on the map
 
 	static bool		IsWorldViewport(const Viewport& vp);
 	// Streaming water: at half the game's speed, and the ripples of its mirror (DrawWater()) go with it
@@ -125,7 +142,9 @@ public:
 
 private:
 	void	InitShadow();
-	void	DrawCasters(const std::vector<Node>& nodes, const float *eye, bool quads, GLuint fbo, int size, const float *clip, const float *sun, bool roof);
+	void	CopyHalf(GLuint fromTex, GLuint fromFBO, GLuint toTex, GLuint toFBO, int width, int height);
+	void	CopySky(GLuint target, int width, int height);
+	void	DrawCasters(const std::vector<Node>& nodes, const float *eye, bool quads, GLuint fbo, int left, int bottom, int size, const float *clip, const float *sun, int kind, const std::vector<Model> *more = nullptr);
 	void	InitAO(int width, int height);
 	void	InitBloom(int width, int height);
 	void	InitWater(int width, int height);
@@ -136,9 +155,18 @@ private:
 
 	GLuint	m_shadowFBO = 0, m_shadowTex = 0, m_shadowVAO = 0, m_quadEBO = 0;
 	GLuint	m_aoFBO = 0, m_aoTex = 0, m_colourFBO = 0, m_emptyVAO = 0;
+	GLboolean m_scissor = GL_FALSE;				// as it was before the effects
+	GLint	m_scissorBox[4] = {};
+	int		m_skyWidth = 0, m_skyHeight = 0;
+	bool	m_skyCopied = false;
+
+	GLuint	m_halfTex[3] = {}, m_halfFBO[2] = {};	// colour, mark, the 2D layers behind
+	int		m_halfWidth = 0, m_halfHeight = 0;
+
 	GLuint	m_roofFBO = 0, m_roofTex = 0;
 	float	m_roofArea[4] = {};					// the map's centre (x, z), half its size, the height of its middle
-	bool	m_roofDrawn = false;
+	bool	m_roofDrawn = false, m_roofShadows = false;
+	float	m_roofMat[16] = {}, m_upView[3] = {};
 	int		m_aoWidth = 0, m_aoHeight = 0;
 	GLuint	m_bloomFBO = 0, m_bloomOutFBO = 0, m_bloomVAO = 0, m_bloomTex[BLOOM_LEVELS] = {};
 	int		m_bloomWidth = 0, m_bloomHeight = 0;
@@ -155,13 +183,15 @@ private:
 	std::unordered_map<const void*, std::vector<Standing>> m_standing;
 	GLSLShader m_gatherShader, m_lightShader, m_lightOutShader;
 	GLSLShader m_waterShader, m_floorShader;
-	GLuint	m_finFBO = 0, m_finOutFBO = 0, m_finVAO = 0, m_finTex = 0, m_finSkyTex = 0, m_maskTex = 0, m_raysTex = 0;
+	GLuint	m_finFBO = 0, m_finOutFBO = 0, m_finVAO = 0, m_finTex = 0, m_maskTex = 0, m_raysTex = 0;
 	int		m_finWidth = 0, m_finHeight = 0;
 	GLSLShader m_maskShader, m_raysShader, m_finShader;
 	GLSLShader m_brightShader, m_downShader, m_upShader;
 	GLSLShader m_shadowShader, m_aoShader, m_aoBlurShader;
 	float	m_shadowMat[16] = {};
 	float	m_sunView[3] = {};
+	float	m_rain = -1.0f;						// 0-1, -1: not known yet
+	int		m_rainHold = 0;
 	float	m_mist = -1.0f;						// -1: not known yet
 	bool	m_shadowReady = false, m_aoReady = false;
 };

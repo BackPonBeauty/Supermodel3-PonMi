@@ -913,7 +913,8 @@ static unsigned s_saveSlot = 0;          // save state slot #
 // (left, kicked, the host gone) this process starts itself again with the lobby and why (-netlink-lobby=<why>).
 static bool s_netlinkFromLobby = false;
 static uint64_t s_slotChosenTick = 0;          // 11/24: GetTickCount64() when the NETLINK slot was chosen in the lobby
-static bool s_netlinkHud = false;               // F3: the latency display (netlink client)
+static bool s_netlinkHud = false;               // F3: the frame rate, and the latency in a netlink / netplay game
+static double s_fps = 0.0;                      // measured every second (the number of ShowFrameRate; 0 = not yet)
 static int s_netlinkBuffer = 1;                 // ini NetlinkBuffer: frames kept in hand (0..2, default 1)
 static std::string s_netlinkLeave;              // why we left (empty: the player closed the game)
 static std::thread s_watchMapThread;            // 12/05: opens the spectator port (an online room's node with NetlinkWatchPort)
@@ -1320,24 +1321,11 @@ static void SpkBuildAvatar(const std::string &id, const std::string &avh, bool g
   if (ok) av[24] |= 2 | (gav ? 8 : 0);
   else { memset(av + 8, 0, 16); av[24] &= 1; }
 }
-enum NameTagMode
-{
-  TagsEveryone,
-  TagsExceptSelf,
-  TagsEnemies,
-  TagsBosses,
-  TagsOff,
-  TagsPlayers,
-  TagModeCount
-};
-
-static constexpr int kStreamTagModeCount = TagsOff + 1;
-static int s_tagModeLocal = TagsEveryone, s_tagModeStream = TagsEveryone;
+// 12/07 (owner): F4 cycles the tags: 0 everyone + bosses + small fry, 1 all but our own player + bosses + small fry,
+// 2 bosses + small fry, 3 bosses only, 4 none
+static int s_tagModeLocal = 0, s_tagModeStream = 0;
 static bool s_tagNamesLocal = true;   // 12/10 (owner): Tab = the names on our window on / off (the HP bar and the special marks stay)
-static const char *const kTagModeName[TagModeCount] = {
-  "everyone + bosses + small fry", "all but self + bosses + small fry", "bosses + small fry",
-  "bosses only", "off", "players only"
-};
+static const char *const kTagModeName[5] = { "everyone + bosses + small fry", "all but self + bosses + small fry", "bosses + small fry", "bosses only", "off" };
 static ImFont *s_tagFont = nullptr;
 // 12/27 (owner): what F2 / F4 just switched to, on our window for two seconds
 static std::string s_modeNotice;
@@ -1516,9 +1504,7 @@ static void DrawNameTags(int mode, bool names = true)
   {
     const SpkNameTag &t = nt.t[i];
     const bool player = !t.boss && !t.mob;
-    if (mode == TagsOff || (mode == TagsPlayers && !player) || (mode == TagsBosses && !t.boss) ||
-        (mode == TagsEnemies && player) || (mode == TagsExceptSelf && player && t.slot == nt.self))
-      continue;
+    if (mode >= 4 || (mode == 3 && !t.boss) || (mode == 2 && player) || (mode == 1 && player && t.slot == nt.self)) continue;
     const float *p = t.pos;   // eye = E (p, 1); GL eye space looks down -z
     const float ex = E[0] * p[0] + E[4] * p[1] + E[8] * p[2] + E[12];
     const float ey = E[1] * p[0] + E[5] * p[1] + E[9] * p[2] + E[13];
@@ -2369,7 +2355,7 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
     PonUI::AddWindowsFont(16.0f);   // 11/24 (owner): the overlay's text in a Windows font
   s_tagFont = PonUI::AddWindowsFont(24.0f, true);   // 12/05: the name tags (Japanese names: the glyphs load as needed)
   g_spkHitViz = s_runtime_config["HitSpheres"].ValueAsDefault<bool>(false);   // 12/22 (owner): the hit spheres over the picture
-  s_tagModeLocal = !s_runtime_config["NameTags"].ValueAsDefault<bool>(true) ? TagsOff : !s_runtime_config["NameTagSelf"].ValueAsDefault<bool>(true) ? TagsExceptSelf : TagsEveryone;
+  s_tagModeLocal = !s_runtime_config["NameTags"].ValueAsDefault<bool>(true) ? 4 : !s_runtime_config["NameTagSelf"].ValueAsDefault<bool>(true) ? 1 : 0;
   s_tagModeStream = s_tagModeLocal;
   // 12/27 (owner): shadows cast by the sun, darkened corners, glowing lights and water (Graphics/New3D/R3DEffects.h), F2 switches them
   g_r3dEffects.shadows = s_runtime_config["Shadows"].ValueAsDefault<bool>(false);
@@ -2452,8 +2438,8 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
     if (!ImGui::GetCurrentContext())
       return;
     NetlinkStats st = NetlinkClientStats();
-    const bool hud = s_netlinkHud && st.on;
-    const bool tags = (s_tagModeLocal != TagsOff && g_spkNameTags.n > 0) || g_spkHitViz;   // 12/05 (owner): name tags on our window (F4); 12/22 HitSpheres
+    const bool hud = s_netlinkHud;                    // 12/29 (owner): the frame rate in every mode
+    const bool tags = (s_tagModeLocal < 4 && g_spkNameTags.n > 0) || g_spkHitViz;   // 12/05 (owner): name tags on our window (F4); 12/22 HitSpheres
     // Netplay step 2: the latency display of a one-cabinet game (F3) - a seat, a spectator, the host
     const Netplay::Stats np = Netplay::ClientStats();
     if (s_netlinkHud && (np.on || Netplay::HostOn()))
@@ -2477,6 +2463,10 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
         ImGui::TextColored(head, "NETPLAY  %dP%s", np.seat, s_netplayRoom ? "" : "  (home test)");
       else
         ImGui::TextColored(head, "NETPLAY  spectator");
+      if (s_fps > 0.0)
+        ImGui::TextColored(val, "FPS:                 %.3f", s_fps);
+      else
+        ImGui::TextColored(dim, "FPS:                 -");
       // both seats, as the host tells everybody: round trip to the host, control -> the frame that has it
       for (int k = 0; k < Netplay::kMaxSeats; k++)
       {
@@ -2522,7 +2512,7 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
     ImGui::NewFrame();
     if (g_spkHitViz)
       DrawHitSpheres();
-    if (s_tagModeLocal != TagsOff && g_spkNameTags.n > 0)
+    if (s_tagModeLocal < 4 && g_spkNameTags.n > 0)
       DrawNameTags(s_tagModeLocal, s_tagNamesLocal);
     DrawModeNotice(w, h);
     if (!hud)
@@ -2537,7 +2527,20 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
                  ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_AlwaysAutoResize |
                  ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoSavedSettings);
     const ImVec4 head(0.55f, 0.85f, 1.0f, 1.0f), val(1.0f, 1.0f, 1.0f, 1.0f), dim(0.7f, 0.7f, 0.7f, 1.0f);
-    ImGui::TextColored(head, "NETLINK  slot %d  node %d%s", st.slot, st.node, st.session ? "" : "  (home test)");
+    if (st.on)
+      ImGui::TextColored(head, "NETLINK  slot %d  node %d%s", st.slot, st.node, st.session ? "" : "  (home test)");
+    const char *gap = st.on ? "                " : "";   // (alone: short, beside the game's own icon)
+    if (s_fps > 0.0)
+      ImGui::TextColored(val, "FPS: %s%.3f", gap, s_fps);
+    else
+      ImGui::TextColored(dim, "FPS: %s-", gap);
+    if (!st.on)
+    {
+      ImGui::End();
+      ImGui::Render();
+      ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+      return;
+    }
     if (st.rttMs >= 0)
       ImGui::TextColored(val, "Round trip (ping):   %d ms", st.rttMs);
     else
@@ -2564,7 +2567,7 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
     bool hasBitrate = false;   // 11/24: the bitrate notice is the client's now (PushBitrateNotify sends a NOTICE)
     (void) now;
     // 12/05 (owner): the name tags in the stream picture (the stream client's F4 turns them off / on)
-    const bool tags = s_tagModeStream != TagsOff && g_spkNameTags.n > 0 && superAA->IsStreamingEnabled() && superAA->IsEncodeOn();
+    const bool tags = s_tagModeStream < 4 && g_spkNameTags.n > 0 && superAA->IsStreamingEnabled() && superAA->IsEncodeOn();
     bool needDraw   = s_debugPanelVisible || hasBitrate || tags;
     if (!needDraw) return;
 
@@ -2684,7 +2687,7 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
     cb.onMetaKeys = [](uint8_t risen) {
       if (risen & StreamProto::META_NAMES)   // 12/05 (owner): the stream client's F4
       {
-        s_tagModeStream = (s_tagModeStream + 1) % kStreamTagModeCount;
+        s_tagModeStream = (s_tagModeStream + 1) % 5;
         printf("[NameTags] In the stream picture: %s\n", kTagModeName[s_tagModeStream]);
       }
       // Bitrate ceiling up/down from the client's arrow keys (SV-15, same as the old XInput meta keys)
@@ -3436,10 +3439,10 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
         printf("[Debug] Panel %s (local Alt+D)\n", s_debugPanelVisible ? "ON" : "OFF");
       }
       altD_prev = altD_now;
-      // 11/23 netlink client: F3 = the latency display
+      // 11/23: F3 = the latency display; 12/29 (owner): with the frame rate, in every mode
       static bool f3_prev = false;
       bool f3_now = ks[SDL_SCANCODE_F3] != 0;
-      if (f3_now && !f3_prev && (NetlinkClientOn() || Netplay::ClientOn() || Netplay::HostOn()))
+      if (f3_now && !f3_prev)
         s_netlinkHud = !s_netlinkHud;
       f3_prev = f3_now;
       // 12/05 (owner): the satellite - cursor left / right = the target, up = lock it, down = let go (Model3.cpp)
@@ -3463,29 +3466,19 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
         printf("[NameTags] names %s\n", s_tagNamesLocal ? "on" : "off");
       }
       tab_prev = tab_now;
-      // 12/27 (owner): F2 = off -> all -> shadows + corners -> each effect alone -> off
+      // 12/27 (owner): F2 = all the effects on / demo (the left half with them, the right half without) / off
       static bool f2_prev = false;
       const bool f2_now = ks[SDL_SCANCODE_F2] != 0;
       if (f2_now && !f2_prev)
       {
-        static const struct { bool *on; const char *name; } kFx[] = {
-          { &g_r3dEffects.shadows, "影 / SHADOWS" }, { &g_r3dEffects.ao, "すみ / CORNERS" }, { &g_r3dEffects.bloom, "にじみ / GLOW" },
-          { &g_r3dEffects.water, "水の反射 / WATER" }, { &g_r3dEffects.lights, "炎と必殺技の光 / FIRE LIGHT" }, { &g_r3dEffects.colour, "色味 / COLOURS" },
-          { &g_r3dEffects.wet, "濡れた床 / WET FLOOR" }, { &g_r3dEffects.shafts, "光の筋 / LIGHT SHAFTS" }, { &g_r3dEffects.haze, "熱のゆらぎ / HEAT HAZE" },
-          { &g_r3dEffects.rim, "輪郭の光 / RIM LIGHT" }, { &g_r3dEffects.blur, "遠くのぼかし / DISTANCE BLUR" } };
-        static const int kN = (int) (sizeof(kFx) / sizeof(kFx[0])), kAll = (1 << kN) - 1;
-        int now = 0;
-        for (int i = 0; i < kN; i++)
-          if (*kFx[i].on) now |= 1 << i;
-        int mode = kAll;                                        // (from off, or a mix set in the ini)
-        std::string name = "全部 / ALL EFFECTS";
-        if (now == kAll) { mode = 3; name = "影＋すみ / SHADOWS + CORNERS"; }
-        else if (now == 3) { mode = 1; name = kFx[0].name; }
-        else
-          for (int i = 0; i < kN; i++)
-            if (now == 1 << i) { mode = i + 1 < kN ? 1 << (i + 1) : 0; name = i + 1 < kN ? kFx[i + 1].name : "効果なし / EFFECTS OFF"; }
-        for (int i = 0; i < kN; i++)
-          *kFx[i].on = (mode >> i & 1) != 0;
+        bool *const kFx[] = { &g_r3dEffects.shadows, &g_r3dEffects.ao, &g_r3dEffects.bloom, &g_r3dEffects.water, &g_r3dEffects.lights, &g_r3dEffects.colour,
+                              &g_r3dEffects.wet, &g_r3dEffects.shafts, &g_r3dEffects.haze, &g_r3dEffects.rim, &g_r3dEffects.blur };
+        bool all = true;
+        for (const bool *fx : kFx) all = all && *fx;            // (some of them, by the ini: all)
+        const bool demo = all && !g_r3dEffects.demo, off = all && !demo;
+        for (bool *fx : kFx) *fx = !off;
+        g_r3dEffects.demo = demo;
+        const std::string name = demo ? "比較：左 あり・右 なし / DEMO: LEFT ON, RIGHT OFF" : off ? "効果なし / EFFECTS OFF" : "全部 / ALL EFFECTS";
         ShowModeNotice("F2  " + name);
         printf("[Effects] %s\n", name.c_str());
       }
@@ -3495,10 +3488,9 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
       const bool f4_now = ks[SDL_SCANCODE_F4] != 0;
       if (f4_now && !f4_prev)
       {
-        s_tagModeLocal = (s_tagModeLocal + 1) % TagModeCount;
-        static const char *const kTagNotice[TagModeCount] = { "名札：全員＋ボス＋ザコ / TAGS: EVERYONE + BOSSES + ENEMIES", "名札：自分以外＋ボス＋ザコ / TAGS: ALL BUT YOU + BOSSES + ENEMIES",
-                                                   "名札：ボス＋ザコ / TAGS: BOSSES + ENEMIES", "名札：ボスだけ / TAGS: BOSSES", "名札：なし / TAGS OFF",
-                                                   "名札：プレイヤーだけ / TAGS: PLAYERS ONLY" };
+        s_tagModeLocal = (s_tagModeLocal + 1) % 5;
+        static const char *const kTagNotice[5] = { "名札：全員＋ボス＋ザコ / TAGS: EVERYONE + BOSSES + ENEMIES", "名札：自分以外＋ボス＋ザコ / TAGS: ALL BUT YOU + BOSSES + ENEMIES",
+                                                   "名札：ボス＋ザコ / TAGS: BOSSES + ENEMIES", "名札：ボスだけ / TAGS: BOSSES", "名札：なし / TAGS OFF" };
         ShowModeNotice(std::string("F4  ") + kTagNotice[s_tagModeLocal]);
         printf("[NameTags] %s\n", kTagModeName[s_tagModeLocal]);
       }
@@ -3588,15 +3580,18 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
 
     // Measure frame rate
     uint64_t currentFPSTicks = SDL_GetPerformanceCounter();
-    if (s_runtime_config["ShowFrameRate"].ValueAs<bool>())
     {
       fpsFramesElapsed += 1;
       uint64_t measurementTicks = currentFPSTicks - prevFPSTicks;
       if (measurementTicks >= s_perfCounterFrequency) // update FPS every 1 second (s_perfCounterFrequency is how many perf ticks in one second)
       {
         double fps = double(fpsFramesElapsed) / (double(measurementTicks) / double(s_perfCounterFrequency));
-        snprintf(titleStr, sizeof(titleStr), "%s - %1.3f FPS%s", baseTitleStr, fps, paused ? " (Paused)" : "");
-        SDL_SetWindowTitle(s_window, titleStr);
+        s_fps = fps;                    // F3
+        if (s_runtime_config["ShowFrameRate"].ValueAs<bool>())
+        {
+          snprintf(titleStr, sizeof(titleStr), "%s - %1.3f FPS%s", baseTitleStr, fps, paused ? " (Paused)" : "");
+          SDL_SetWindowTitle(s_window, titleStr);
+        }
         prevFPSTicks = currentFPSTicks; // reset tick count
         fpsFramesElapsed = 0;           // reset frame count
       }
@@ -3747,7 +3742,7 @@ static const OwnSetting s_ownSettings[] =
   { "HandshakePort", "55001", nullptr },
   { "VideoPort", "55002", nullptr },
   { "AudioPort", "55003", nullptr },
-  { "NetlinkHud", "false", "NETLINK: latency display at the start (F3), frames kept in hand (0-2)" },
+  { "NetlinkHud", "false", "NETLINK: frame rate and latency display at the start (F3), frames kept in hand (0-2)" },
   { "NetlinkBuffer", "1", nullptr },
   { "PlayerName", "\"\"", "Name tags" },
   { "NameTags", "true", nullptr },
@@ -3784,7 +3779,7 @@ static const OwnSetting s_ownSettings[] =
   { "SBChars", "true", nullptr },
   { "SoloLink", "0", "One-cabinet link: 2-8 = P1 is you, P2-P8 are bots that join by themselves (0 = off)" },
   { "SoloContinue", "true", "A beaten bot continues (1) or leaves the game (0)" },
-  { "SoloChar2", "\"\"", "spike white linda tenshin gorn alberto hikaru fengli rudolf raphael kitty shenlong champ tsuka bullet clay, empty = random" },
+  { "SoloChar2", "\"\"", "spike white linda tenshin gorn alberto hikaru fengli rudolf raphael kitty shenlong champ tsuka bullet clay junior akemi, empty = random" },
   { "SoloChar3", "\"\"", nullptr },
   { "SoloChar4", "\"\"", nullptr },
   { "SoloChar5", "\"\"", nullptr },

@@ -1227,11 +1227,13 @@ StreamClientExit RunStreamClient(const StreamConnectRequest &req, std::string &m
         ImGui::SetNextWindowBgAlpha(0.55f);
         ImGui::Begin("##stats", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
                                          ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoSavedSettings);
+        if (fps > 0.0f) ImGui::Text("FPS: %.3f", fps);
+        else            ImGui::Text("FPS: -");
         int rtt = c->rttUs.load();
         if (rtt >= 0) ImGui::Text("Latency (round trip): %.1f ms", rtt / 1000.0f);
         else          ImGui::Text("Latency (round trip): ---");
         uint32_t rcv = c->pktReceived.load(), lost = c->pktLost.load();
-        ImGui::Text("Video: %.0f fps  %.0f kbps  %s %dx%d", fps, kbps, c->h265 ? "H265" : "H264", texW, texH);
+        ImGui::Text("Video: %.0f kbps  %s %dx%d", kbps, c->h265 ? "H265" : "H264", texW, texH);
         ImGui::Text("Lost packets: %u / %u", lost, rcv + lost);
         ImGui::Text("Slot %d", c->slot);
         ImGui::End();

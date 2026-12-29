@@ -157,7 +157,7 @@ bool R3DShader::LoadShader(const char* vertexShader, const char* fragmentShader)
 	m_locTextureBank[7]		= glGetUniformLocation(m_shaderProgram, "textureBank[7]");
 	m_locTextureBank[8]		= glGetUniformLocation(m_shaderProgram, "textureBank[8]");
 	m_locTextureBank[9]		= glGetUniformLocation(m_shaderProgram, "textureBank[9]");
-	for (int i = 10; i < 14; i++) m_locTextureBank[i] = glGetUniformLocation(m_shaderProgram, ("textureBank[" + std::to_string(i) + "]").c_str());	// 12/22 the third set's clothes
+	for (int i = 10; i < 18; i++) m_locTextureBank[i] = glGetUniformLocation(m_shaderProgram, ("textureBank[" + std::to_string(i) + "]").c_str());	// 12/22 the third set's clothes
 	m_locTexturePage		= glGetUniformLocation(m_shaderProgram, "texturePage");
 	m_locTexture1Enabled	= glGetUniformLocation(m_shaderProgram, "textureEnabled");
 	m_locTexture2Enabled	= glGetUniformLocation(m_shaderProgram, "microTexture");
@@ -211,6 +211,10 @@ bool R3DShader::LoadShader(const char* vertexShader, const char* fragmentShader)
 	m_locWaterMark			= glGetUniformLocation(m_shaderProgram, "waterMark");
 	m_locWaterFlow			= glGetUniformLocation(m_shaderProgram, "waterFlow");
 	m_locShadowStrength		= glGetUniformLocation(m_shaderProgram, "shadowStrength");
+	m_locRoofMat			= glGetUniformLocation(m_shaderProgram, "roofMat");
+	m_locRoofUp				= glGetUniformLocation(m_shaderProgram, "roofUp");
+	m_locRoofShade			= glGetUniformLocation(m_shaderProgram, "roofShade");
+	m_locOvalShadow			= glGetUniformLocation(m_shaderProgram, "ovalShadow");
 
 	// always its own unit: two kinds of samplers on one unit make every draw call fail, even with the shadows off
 	glUseProgram(m_shaderProgram);
@@ -281,7 +285,7 @@ void R3DShader::SetMeshUniforms(const Mesh* m)
 		glUniform1i(m_locTextureBank[3], 3);
 		glUniform1i(m_locTextureBank[4], 4);
 		glUniform1i(m_locTextureBank[5], 5);
-		for (int i = 6; i < 14; i++) glUniform1i(m_locTextureBank[i], i);
+		for (int i = 6; i < 18; i++) glUniform1i(m_locTextureBank[i], i);
 	}
 
 	if (m_dirtyMesh || m->textured != m_textured1) {
@@ -300,7 +304,7 @@ void R3DShader::SetMeshUniforms(const Mesh* m)
 		int pg = m->page ^ m_transPage;
 		if (g_texGhost && m->textured && (m->x + m_transX) >= 1024 && ((m->y + m_transY) & 1023) >= 512) pg += 2;
 		if (m->page >= 4) pg = m->page;	// 12/20: Spikers Battle textures (partover), no slot offset
-		if (m->page == 6 || m->page == 10) pg += m_modelColour >> 1;	// 12/21: clothes - the player's colour, two 1024x1024 cells a bank
+		if (m->page == 6 || m->page == 10 || m->page == 14) pg += m_modelColour >> 1;	// 12/21: clothes - the player's colour, two 1024x1024 cells a bank
 		if (g_texLog && m->textured) SpikeoutTexLog(m, m->x + m_transX, m->y + m_transY, pg, pg >= 2);
 		if (m_dirtyMesh || pg != m_texturePage) {
 			glUniform1i(m_locTexturePage, pg);
@@ -325,7 +329,7 @@ void R3DShader::SetMeshUniforms(const Mesh* m)
 		m_baseTexInfo[2] = m->width;
 		m_baseTexInfo[3] = m->height;
 
-		if (m->page >= 4) glUniform4i(m_locBaseTexInfo, m->x + (m->page == 6 || m->page == 10 ? (m_modelColour & 1) * 1024 : 0), m->y, m->width, m->height); else
+		if (m->page >= 4) glUniform4i(m_locBaseTexInfo, m->x + (m->page == 6 || m->page == 10 || m->page == 14 ? (m_modelColour & 1) * 1024 : 0), m->y, m->width, m->height); else
 		glUniform4i(m_locBaseTexInfo, (m->x + m_transX), (m->y + m_transY), m->width, m->height);
 	}
 
@@ -471,6 +475,23 @@ void R3DShader::SetShadow(float strength, const float *mat, const float *sun)
 	if (strength > 0.0f) {
 		glUniformMatrix4fv(m_locShadowMat, 1, GL_FALSE, mat);
 		glUniform3fv(m_locShadowSun, 1, sun);
+	}
+}
+
+void R3DShader::SetRoof(float strength, float margin, const float *mat, const float *up)
+{
+	glUniform2f(m_locRoofShade, strength, margin);
+	if (strength > 0.0f) {
+		glUniformMatrix4fv(m_locRoofMat, 1, GL_FALSE, mat);
+		glUniform3fv(m_locRoofUp, 1, up);
+	}
+}
+
+void R3DShader::SetOvalShadow(bool oval)
+{
+	if (m_dirtyMesh || oval != m_ovalShadow) {
+		glUniform1i(m_locOvalShadow, oval);
+		m_ovalShadow = oval;
 	}
 }
 

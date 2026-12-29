@@ -22,7 +22,7 @@
 #define _R3DSHADERTRIANGLES_H_
 
 #ifndef R3D_TEXBANKS
-#define R3D_TEXBANKS "14"	// 12/20 dev: banks 4-5 = Spikers Battle textures for the partover replacement, 6-9 their clothes in 8 colours
+#define R3D_TEXBANKS "18"	// 12/20 dev: banks 4-5 = Spikers Battle textures for the partover replacement, 6-9 their clothes in 8 colours
 #endif
 
 static const char *vertexShaderR3D = R"glsl(
@@ -160,6 +160,7 @@ float Sqr(float a);
 float SqrLength(vec2 a);
 void ComputeSpotlight(vec4 spotEllipse, vec2 spotRange, float viewZ, out float lobeEffect, out float lobeFogEffect);
 float SunShadow(vec3 normal, float alpha);
+vec3 RoofLight(vec3 sun);
 
 void main()
 {
@@ -201,7 +202,7 @@ void main()
 		float  sunFactor;     // sun light projection along vertex normal (0.0 to 1.0)
 
 		// Sun angle
-		sunVector = lighting[0];
+		sunVector = RoofLight(lighting[0]);		// (R3DEffects.h; the sun when off)
 
 		// Compute diffuse factor for sunlight
 		if(fixedShading) {

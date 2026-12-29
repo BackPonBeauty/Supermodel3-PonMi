@@ -355,15 +355,119 @@ void ComputeSpotlight(vec4 spotEllipse, vec2 spotRange, float viewZ,
 // where it is odd), keeping its alpha. R3DFrameBuffers::Draw() blends it with its
 // neighbour, which has what is behind it. Out1 marks the translucent pixels: the
 // alpha alone can't tell them from the fog layer behind everything.
-uniform sampler2DShadow	shadowMap;
+uniform sampler2DShadow	shadowMap;			// below: from the sun; above: from straight above, people (left) and the stage (right)
 uniform mat4			shadowMat;			// view space -> the map (0-1)
 uniform vec3			shadowSun;			// towards the sun, view space
 uniform float			shadowStrength;		// 0 = no shadows
+uniform mat4			roofMat;			// view space -> the maps from above (0-1)
+uniform vec3			roofUp;				// up, view space
+uniform vec2			roofShade;			// under a roof the shadows fall straight down: how strong (0 = no such maps), and the metres above a point where a roof begins, on the map
+uniform bool			ovalShadow;			// the game's own shadow of a person: under a roof ours takes its place
+uniform float			waterMark;			// 1.0 for a water surface
+
+// 0: open sky, 1: under a roof. Looks a little away from a wall, whose own top is no roof
+float Roofed(vec3 pos)
+{
+	vec3 p = (roofMat * vec4(pos, 1.0)).xyz;
+	vec2 edge = abs(p.xy * 2.0 - 1.0);
+	if (max(edge.x, edge.y) > 0.97 || p.z <= roofShade.y || p.z >= 1.0) {
+		return 0.0;
+	}
+	float open = 0.0;
+	for (int i = 0; i < 4; i++) {
+		vec2 uv = p.xy + (vec2(i & 1, i >> 1) - 0.5) * 0.008;		// 0.3 m to each side
+		open += textureLod(shadowMap, vec3(uv.x * 0.5 + 0.5, (4.0 + 2.0 * uv.y) / 8.0, p.z - roofShade.y), 0.0);
+	}
+	return 1.0 - open * 0.25;
+}
+
+// Is the way to the sun blocked by the stage: 1.0 where it is
+float SunBlocked(vec3 p)
+{
+	float open = 0.0;
+	for (int i = 0; i < 4; i++) {
+		vec2 uv = clamp(p.xy + (vec2(i & 1, i >> 1) - 0.5) * 0.008, 0.002, 0.998);
+		open += textureLod(shadowMap, vec3(uv.x * 0.5, (6.0 + 2.0 * uv.y) / 8.0, p.z - 0.004), 0.0);	// 0.7 m
+	}
+	return 1.0 - open * 0.25;
+}
+
+// 1: the sun doesn't get here - by its angle: a wall keeps it out as a ceiling does, and below a roof's edge it still shines in from
+// the side. Without a sun (the opera): below a ceiling
+float Indoors(vec3 pos)
+{
+	if (shadowStrength > 0.0) {
+		vec3 p = (shadowMat * vec4(pos, 1.0)).xyz;
+		vec2 edge = abs(p.xy * 2.0 - 1.0);
+		if (max(edge.x, edge.y) < 0.98 && p.z < 1.0) {
+			return SunBlocked(p);
+		}
+	}
+	return Roofed(pos);
+}
+
+// The sun doesn't shine through a ceiling: people below one are lit from above, and a little from the viewer's side
+vec3 RoofLight(vec3 sun)
+{
+	if (roofShade.x <= 0.0 || waterMark < 0.1 || waterMark > 0.4) {		// people: 0.2, 0.35
+		return sun;
+	}
+	return normalize(mix(sun, normalize(roofUp + vec3(0.0, 0.0, 0.6)), Indoors(fsViewVertex + roofUp * 0.2)) + vec3(1e-6));
+}
+
+// what a person above this point leaves of the light
+float DownShadow(vec3 pos)
+{
+	vec3 p = (roofMat * vec4(pos, 1.0)).xyz;
+	vec2 texel = 1.0 / vec2(textureSize(shadowMap, 0));
+	float lit = 0.0;
+	for (int y = 0; y < 4; y++) {
+		for (int x = 0; x < 4; x++) {
+			vec2 uv = vec2(p.x * 0.5, (4.0 + 2.0 * p.y) / 8.0) + (vec2(x, y) - 1.5) * 1.2 * texel;
+			lit += textureLod(shadowMap, vec3(uv, p.z - 0.0006), 0.0);
+		}
+	}
+	return lit / 16.0;
+}
+
+// The shadow of the stage's walls and buildings (0-1). A room is lit by its lamps, so it fades out in the first metres below a roof
+float WallShadow(vec3 pos, vec3 normal)
+{
+	vec3 p = (shadowMat * vec4(pos + normal * 0.12, 1.0)).xyz;
+	vec2 texel = 1.0 / vec2(textureSize(shadowMap, 0));
+	float lit = 0.0;
+	for (int i = 0; i < 16; i++) {
+		vec2 uv = clamp(p.xy, 0.01, 0.99);
+		lit += textureLod(shadowMap, vec3(vec2(uv.x * 0.5, (6.0 + 2.0 * uv.y) / 8.0) + (vec2(i & 3, i >> 2) - 1.5) * 1.5 * texel, p.z - 0.0008), 0.0);
+	}
+	if (lit > 15.99) {
+		return 0.0;
+	}
+	float roofed = 0.0;
+	if (roofShade.x > 0.0) {
+		vec3 side = normalize(cross(roofUp, abs(roofUp.x) < 0.9 ? vec3(1.0, 0.0, 0.0) : vec3(0.0, 0.0, 1.0)));
+		vec3 other = cross(roofUp, side);
+		for (int i = 0; i < 8; i++) {
+			float a = float(i) * 0.7854;
+			roofed += Roofed(pos + roofUp * 0.2 + (side * cos(a) + other * sin(a)) * (i % 2 == 0 ? 4.0 : 2.0));
+		}
+	}
+	return (1.0 - lit / 16.0) * clamp(2.0 - roofed * 0.25, 0.0, 1.0);
+}
+
+// A building's shadow against a person's: the sky still lights it (12/29, was as dark)
+const float WALL_SHADE = 0.65;
 
 // How much of the light is left at this pixel (R3DEffects.h): 1.0, or less where something is between it and the sun
 float SunShadow(vec3 normal, float alpha)
 {
-	if (shadowStrength <= 0.0 || alpha < 0.999) {
+	if (ovalShadow) {
+		if (roofShade.x > 0.0 && Roofed(fsViewVertex + roofUp * 0.2) > 0.5) {
+			discard;
+		}
+		return 1.0;
+	}
+	if ((shadowStrength <= 0.0 && roofShade.x <= 0.0) || alpha < 0.999) {
 		return 1.0;
 	}
 	float len = length(normal);
@@ -374,36 +478,74 @@ float SunShadow(vec3 normal, float alpha)
 	if (dot(normal, fsViewVertex) > 0.0) {
 		normal = -normal;							// towards the viewer
 	}
-	float facing = smoothstep(0.04, 0.25, dot(normal, shadowSun));	// a side turned away from the sun is already shaded
+	vec3 smoothNormal = normal;
+	bool rounded = false;
 	if (lightEnabled && !fixedShading) {			// a round body: by its smooth normals, or its polygons would show
-		vec3 smoothNormal = normalize(fsViewNormal + vec3(1e-6));
-		if (abs(dot(normal, smoothNormal)) < 0.995) {	// (a flat floor stays as above: the low sun of dawn throws a full shadow on it)
-			facing = smoothstep(-0.05, 0.1, dot(normal, shadowSun)) * smoothstep(0.1, 0.5, dot(smoothNormal, shadowSun));
+		smoothNormal = normalize(fsViewNormal + vec3(1e-6));
+		rounded = abs(dot(normal, smoothNormal)) < 0.995;	// (a flat floor stays as it is: the low sun of dawn throws a full shadow on it)
+	}
+
+	// under a roof: from straight above
+	float open = 1.0, left = 1.0;
+	if (roofShade.x > 0.0) {
+		float roofed = Indoors(fsViewVertex + normal * 0.5);
+		if (roofed > 0.0) {
+			open = 1.0 - roofed;
+			float down = smoothstep(0.1, 0.5, dot(normal, roofUp));
+			if (rounded) {
+				down = smoothstep(-0.05, 0.1, dot(normal, roofUp)) * smoothstep(0.1, 0.6, dot(smoothNormal, roofUp));
+			}
+			if (down > 0.0) {
+				left = 1.0 - roofShade.x * roofed * down * (1.0 - DownShadow(fsViewVertex + normal * 0.03));
+			}
 		}
 	}
-	if (facing <= 0.0) {
-		return 1.0;
+	if (shadowStrength <= 0.0) {
+		return left;
+	}
+
+	float facing = smoothstep(0.04, 0.25, dot(normal, shadowSun));	// a side turned away from the sun is already shaded
+	if (rounded) {
+		facing = smoothstep(-0.05, 0.1, dot(normal, shadowSun)) * smoothstep(0.1, 0.5, dot(smoothNormal, shadowSun));
+	}
+	bool person = waterMark > 0.1 && waterMark < 0.4;				// 0.2, 0.35
+	float wallFacing = person ? 1.0 : facing;						// in a wall's shadow a body is darker all round, whichever side is seen
+	if (wallFacing <= 0.0) {
+		return left;
 	}
 	vec3 p = (shadowMat * vec4(fsViewVertex + normal * 0.03, 1.0)).xyz;
 	vec2 edge = abs(p.xy * 2.0 - 1.0);
 	float inside = 1.0 - smoothstep(0.85, 0.98, max(edge.x, edge.y));
 	if (inside <= 0.0 || p.z >= 1.0) {
-		return 1.0;
+		return left;
+	}
+	float wall = WallShadow(fsViewVertex, normal);
+	if (open <= 0.0) {
+		return left * (1.0 - shadowStrength * WALL_SHADE * wallFacing * inside * wall);
 	}
 	vec2 texel = 1.0 / vec2(textureSize(shadowMap, 0));
 	float lit = 0.0;
 	for (int y = 0; y < 4; y++) {
 		for (int x = 0; x < 4; x++) {
-			lit += textureLod(shadowMap, vec3(p.xy + (vec2(x, y) - 1.5) * 1.5 * texel, p.z - 0.0002), 0.0);
+			lit += textureLod(shadowMap, vec3(vec2(p.x, p.y * 0.5) + (vec2(x, y) - 1.5) * 1.5 * texel, p.z - 0.0002), 0.0);
 		}
 	}
-	return 1.0 - shadowStrength * facing * inside * (1.0 - lit / 16.0);
+	return left * (1.0 - shadowStrength * inside * max(WALL_SHADE * wallFacing * wall, mix(1.0, WALL_SHADE, wall) * facing * open * (1.0 - lit / 16.0)));
 }
 
-uniform float waterMark;		// 1.0 for a water surface
+float Heat(vec3 c) { return smoothstep(0.35, 0.9, c.r) * mix(0.3, 1.0, smoothstep(0.1, 0.45, c.g)) * smoothstep(0.1, 0.4, c.r - c.b); }		// hell's cauldron
 
 void WriteOutputs(vec4 colour)
 {
+	float mark = waterMark;
+	if (waterMark > 0.65 && waterMark < 0.75) {		// a first aid box, a special stock: they shine
+		colour.rgb = min(colour.rgb * 1.35 + 0.06, vec3(1.0));
+	}
+	else if (waterMark > 0.55 && waterMark < 0.65) {	// hell's cauldron: what is hot glows
+		float heat = Heat(colour.rgb);
+		mark = 0.56 + 0.08 * heat;					// the hotter, the less of its own light falls back on it (R3DEffects)
+		colour.rgb = min(colour.rgb * (vec3(1.0) + vec3(0.35, 0.1, 0.1) * heat) + vec3(0.04, 0.0, 0.02) * heat, vec3(1.0));
+	}
 	bool translucent = colour.a < 0.999;
 	if(translucent) {
 		int slot = (int(gl_FragCoord.x) + int(gl_FragCoord.y)) & 1;
@@ -415,7 +557,7 @@ void WriteOutputs(vec4 colour)
 		colour.a = 1.0;
 	}
 	out0 = colour;
-	out1 = vec4(translucent ? 1.0 : 0.0, 0.0, 0.0, waterMark);	// gb: the edge (quads, EdgeInfo()), a: water (R3DEffects.h)
+	out1 = vec4(translucent ? 1.0 : 0.0, 0.0, 0.0, mark);	// gb: the edge (quads, EdgeInfo()), a: water (R3DEffects.h)
 }
 
 )glsl";

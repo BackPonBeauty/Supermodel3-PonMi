@@ -42,6 +42,8 @@ public:
 	void	SetWaterMark(float mark);
 	void	SetWaterFlow(float u, float v);
 	void	SetShadow			(float strength, const float *mat, const float *sun);	// after SetViewportUniforms(); strength 0 = none
+	void	SetRoof				(float strength, float margin, const float *mat, const float *up);	// under a roof (R3DEffects::DrawRoofMap()); strength 0 = none
+	void	SetOvalShadow		(bool oval);
 	void	Start				();
 	void	SetShader			(bool enable = true);
 	GLint	GetVertexAttribPos	(const std::string& attrib);
@@ -61,7 +63,7 @@ private:
 	GLuint m_fragmentShader;
 
 	// mesh uniform locations
-	GLint m_locTextureBank[14];		// 2 banks + 2 Spikeout ghost pages (+ 12/20 dev: Spikers Battle textures)
+	GLint m_locTextureBank[18];		// 2 banks + 2 Spikeout ghost pages (+ 12/20 dev: Spikers Battle textures)
 	GLint m_locTexture1Enabled;		// base texture
 	GLint m_locTexture2Enabled;		// micro texture
 	GLint m_locTexturePage;
@@ -135,6 +137,11 @@ private:
 	GLint m_locWaterFlow	= -1;
 	float m_waterFlow[2]	= {};
 	GLint m_locShadowStrength;
+	GLint m_locRoofMat;
+	GLint m_locRoofUp;
+	GLint m_locRoofShade;
+	GLint m_locOvalShadow	= -1;
+	bool m_ovalShadow		= false;
 
 	// lighting / other
 	GLint m_locLighting;

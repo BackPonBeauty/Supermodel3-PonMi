@@ -1271,7 +1271,7 @@ static void SpkSegName(const char *seg, size_t size, int node, SpkSegNames &out)
 	for (size_t i = 0; i < 25 && found + 0x2DC + i < sz; i++)
 		e.av[i] = at(found + 0x2DC + i);
 	if (((uint32_t)at(found + 0x2F8) << 8 | at(found + 0x2F9)) == 0x5342u)	// 12/20 SBChars: "SB", then 0 / 1
-	{ e.sb = at(found + 0x2FB) & 3; e.body = at(found + 0x2FA) & 7; e.cell = at(found + 0x2FA) >> 3; }	// 12/25 cell: the select screen's cursor + 1 (0 = no select)	// 12/22 (owner: the new four came as the old ones on the others): 2 = the third set
+	{ e.sb = std::min(at(found + 0x2FB) & 7, 4); e.body = at(found + 0x2FA) & 7; e.cell = at(found + 0x2FA) >> 3; }	// 12/25 cell: the select screen's cursor + 1 (0 = no select)	// 12/22 (owner: the new four came as the old ones on the others): 2 = the third set
 	e.link = at(found + 4); e.game = (unsigned short) (at(found + 0x3C) << 8 | at(found + 0x3D));
 }
 static void SpkSegNamesPublish(const SpkSegNames &s)

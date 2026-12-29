@@ -193,11 +193,14 @@ struct Model
 	//node transparency
 	float alpha = 1.0f;
 
+	bool shines = false;	// a first aid box, a special stock (R3DEffects: bloom and light)
+	bool lava = false;		// a piece of hell's cauldron: its hot parts glow
 	bool scenery = false;	// no fire or special move (R3DEffects::FindScenery)
 };
 
 struct Viewport
 {
+	int		half = 0;				// 12/29: the map in play, drawn at half the size (1 whole screen, 2 a viewport of its own)
 	float	vpX;					// these are the original hardware values
 	float	vpY;
 	float	vpWidth;

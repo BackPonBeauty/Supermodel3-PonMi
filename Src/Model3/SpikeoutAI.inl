@@ -776,6 +776,20 @@ static bool SpkDoorWalk(const UINT8 *ram, unsigned id)
 	const unsigned t = d[0x2D ^ 3];
 	return t <= 2 || t == 5;
 }
+// 12/29 (owner: "outside area 75 the walls that can be passed are passed by the enemies only, not by the players"): a wall that does
+// not stop our own Rob, as the player collision (0x50E44) has it: 0x80000000 off, 0x00800000 no player is stopped, the low byte =
+// 0x80 >> n lets the character n through (n = the table 0x106E20 by Rob +0x72; the doors of area 75's start rooms). 0x01000000 is
+// tested for enemies only (Rob +0 bit 0x2) - it counted as open for us before; still so in area 75.
+static inline bool SpkWallOpen(const UINT8 *ram, UINT32 f)
+{
+	if (f & (0x80000000u | 0x00800000u)) return true;
+	if ((f & 0x01000000u) && ram[0x10402D ^ 3] == 75) return true;
+	if (!(f & 0xFFu)) return false;
+	const unsigned node = ram[0x10065B ^ 3];
+	if (node < 1 || node > 8) return false;
+	const unsigned p = ram[(0x1A0000 + (node - 1) * 0x4000 + 0x72) ^ 3], n = p < 8 ? ram[(0x106E20 + p) ^ 3] : 8u;
+	return n < 8 && (f & (0x80u >> n));
+}
 // The same for a wall of the live wall list: is it the leaf of such a door?
 static bool SpkWallIsDoorWalk(const UINT8 *ram, UINT32 wflg)
 {
@@ -947,8 +961,7 @@ static bool SpikeoutAvoidWallOne(const UINT8 *ram, float px, float py, float pz,
 		if (wp < 0x10000 || wp + 0x2C > 0x800000) break;
 		if ((int) wp == skipWp) continue;
 		UINT32 wflg = *(const UINT32 *) &ram[wp + 0x00];
-		// 0x80000000 disabled, 0x01000000 player-passable, 0x00800000 skipped by the player collision (0x050EA8)
-		if (wflg & (0x80000000u | 0x01000000u | 0x00800000u)) continue;
+		if (SpkWallOpen(ram, wflg)) continue;
 		// Skip if this wall belongs to a lit gate door or shutter. Door/shutter walls (flag 0x00010000) carry their
 		// index in the gate wall list *(wh+0x10) in flag bits 8-15; the tag table dw+0x5F00 is indexed by that
 		// (0x05103C), NOT by the position in this full list (wh+0x08).
@@ -1070,7 +1083,7 @@ static bool SpikeoutAvoidWall(const UINT8 *ram, float px, float py, float pz, fl
 // The stage's walls are in RAM for the whole stage (*(0x106168) = 0x480000, built at stage load by 0x050154
 // from the banked CROM; the same data as 8p\wallmap.bin). The full wall list is at header +0x08, records of
 // 0x2C bytes: +00 flags, +0C/10/14 x0/y0/z0, +18/1C/20 x1/y1/z1, +24/+28 wall heights at each end.
-// Flags: 0x80000000 disabled (an open door's wall goes off), 0x01000000 / 0x00800000 not solid for players.
+// Flags: 0x80000000 disabled (an open door's wall goes off), 0x00800000 not solid for players (SpkWallOpen).
 // The walls that stand at the bot's height (same test as SpikeoutAvoidWall: they reach from below
 // y+1.8 to above y+0.25) are drawn into a grid of WN_CELL cells, padded by WN_PAD for the body. A breadth-
 // first search from the goal fills a distance field; the bot steers for the farthest cell down that path it
@@ -1110,7 +1123,7 @@ static UINT32 WnWallList(const UINT8 *ram)
 static bool WnSolidAt(const UINT8 *ram, UINT32 wp, float py)
 {
 	UINT32 f = *(const UINT32 *) &ram[wp];
-	if (f & (0x80000000u | 0x01000000u | 0x00800000u)) return false;
+	if (SpkWallOpen(ram, f)) return false;
 	if (SpkWallIsDoorWalk(ram, f)) return false;   // 12/22: a door that opens for us is no wall
 	float y0 = *(const float *) &ram[wp + 0x10], y1 = *(const float *) &ram[wp + 0x1C];
 	float h0 = *(const float *) &ram[wp + 0x24], h1 = *(const float *) &ram[wp + 0x28];
@@ -1118,8 +1131,7 @@ static bool WnSolidAt(const UINT8 *ram, UINT32 wp, float py)
 	return !(hi < py - 1.15f + 0.6f || lo > py - 1.15f + 1.8f);   // py = Rob y = feet + 1.15: body feet+0.6..feet+1.8 (11/11)
 }
 // A gate's wall gone (11/10): gate walls (0x10000 with the A 0x20000 / B 0x40000 bits) within 2.5 of (x,z): true
-// when there is at least one and none of them is solid for players any more (0x80000000 off, 0x01000000 /
-// 0x00800000 passable).
+// when there is at least one and none of them is solid for players any more (SpkWallOpen).
 static bool SpikeoutGateWallOpen(const UINT8 *ram, float x, float z)
 {
 	UINT32 wt = WnWallList(ram);
@@ -1142,7 +1154,7 @@ static bool SpikeoutGateWallOpen(const UINT8 *ram, float x, float z)
 		float cx = ax + sx * t - x, cz = az + sz * t - z;
 		if (cx * cx + cz * cz > 6.25f) continue;
 		found = true;
-		if (!(f & (0x80000000u | 0x01000000u | 0x00800000u))) return false;   // still standing
+		if (!SpkWallOpen(ram, f)) return false;   // still standing
 	}
 	return found;
 }
@@ -1162,7 +1174,7 @@ static bool SpikeoutStepAhead(const UINT8 *ram, float px, float py, float pz, fl
 		if (wp == 0xFFFFFFFFu) break;
 		wp &= 0x7FFFFF;
 		if (wp < 0x10000 || wp + 0x2C > 0x800000) break;
-		if (*(const UINT32 *) &ram[wp] & (0x80000000u | 0x01000000u | 0x00800000u)) continue;
+		if (SpkWallOpen(ram, *(const UINT32 *) &ram[wp])) continue;
 		float ax = *(const float *) &ram[wp + 0x0C], az = *(const float *) &ram[wp + 0x14];
 		float bx = *(const float *) &ram[wp + 0x18], bz = *(const float *) &ram[wp + 0x20];
 		if (!(ax == ax) || !(az == az) || !(bx == bx) || !(bz == bz)) continue;
@@ -1193,7 +1205,7 @@ static bool WallNavBuild(const UINT8 *ram, float py)
 		if (wp == 0xFFFFFFFFu) break;
 		wp &= 0x7FFFFF;
 		if (wp < 0x10000 || wp + 0x2C > 0x800000) break;
-		hsh = (hsh ^ (*(const UINT32 *) &ram[wp] & 0x81800000u)) * 16777619u;
+		hsh = (hsh ^ (SpkWallOpen(ram, *(const UINT32 *) &ram[wp]) ? 1u : 0u)) * 16777619u;
 	}
 	if (n == 0) { g_wn.ok = false; return false; }
 	bool newStage = (stage != g_wn.stage);
@@ -1488,7 +1500,7 @@ static bool FnSegBlockedIn(const UINT8 *ram, int c, float ax, float az, float bx
 	{
 		UINT32 wp = g_fn.wlist[k];
 		UINT32 f = FnRw(ram, wp);
-		if (f & (0x80000000u | 0x01000000u | 0x00800000u)) continue;     // disabled / passable
+		if (SpkWallOpen(ram, f)) continue;                               // disabled / passable
 		if (SpkWallIsDoorWalk(ram, f)) continue;                         // 12/22: a door that opens for us
 		float y0 = FnRf(ram, wp + 0x10), y1 = FnRf(ram, wp + 0x1C), h0 = FnRf(ram, wp + 0x24), h1 = FnRf(ram, wp + 0x28);
 		float lo = y0 < y1 ? y0 : y1, hi = (y0 + h0 > y1 + h1) ? y0 + h0 : y1 + h1;
@@ -1778,6 +1790,91 @@ static int SpikeoutFloorUnder(const UINT8 *ram, float x, float z, float feet)
 {
 	if (!FloorNavBuild(ram)) return -1;
 	return FnNodeAt(x, z, feet + 0.4f - FN_STEP, false);
+}
+// 12/29 (owner): the floor of the gate at (cx, cz): the nearest shutter / door of the game's tables within 2 of it (lit ones - the
+// current exit - first), its height taken down to the floor there: the highest one at most 0.6 above it and 3.5 below it (the
+// tables have the hinge or the middle of the leaf). NAN = not known.
+static float SpkGateFloor(const UINT8 *ram, float cx, float cz)
+{
+	if (!FloorNavBuild(ram)) return NAN;
+	float bd = 1e30f, by = NAN;
+	auto take = [&](float x, float y, float z, bool lit)
+	{
+		if (!(x == x) || !(y == y) || !(z == z) || (x == 0.0f && z == 0.0f)) return;
+		float d = (x - cx) * (x - cx) + (z - cz) * (z - cz);
+		if (d >= 4.0f) return;
+		if (!lit) d += 100.0f;
+		if (d < bd) { bd = d; by = y; }
+	};
+	const UINT32 sw = *(const UINT32 *) &ram[0x104514] & 0x7FFFFF;
+	if (sw >= 0x10000 && sw < 0x700000)
+	{
+		const unsigned cnt = ram[(sw + 0x10) ^ 3];
+		for (unsigned i = 0; i < cnt && cnt <= 96; i++)
+		{
+			const UINT32 e = sw + 0x18 + i * 0x1C;
+			take(*(const float *) &ram[e + 0x0C], *(const float *) &ram[e + 0x10], *(const float *) &ram[e + 0x14], (*(const UINT32 *) &ram[e] & 0x00020000u) != 0);
+		}
+	}
+	const UINT32 dw = *(const UINT32 *) &ram[0x10411C] & 0x7FFFFF;
+	if (dw >= 0x10000 && dw < 0x700000)
+	{
+		const unsigned cnt = *(const UINT16 *) &ram[(dw + 0x800) ^ 2];
+		for (unsigned i = 1; i <= cnt && cnt <= 128; i++)
+		{
+			const UINT32 e = dw + 0x7EC + i * 0x18, dp = *(const UINT32 *) &ram[e + 4];
+			float x, z, hx, hz, lx, lz;
+			const UINT8 *d = SpikeoutMapPtr(dp, 0x34);
+			if (!d || !SpikeoutDoorGeom(ram, dp, &x, &z, &hx, &hz, &lx, &lz)) continue;
+			take(x, *(const float *) &d[0x0C], z, (*(const UINT32 *) &ram[e] & 0x00800000u) != 0);
+		}
+	}
+	if (!(by == by)) return NAN;
+	const int c0 = FnCellAt(cx, cz);
+	if (c0 < 0) return NAN;
+	float best = NAN;
+	for (int oz = -1; oz <= 1; oz++)
+		for (int ox = -1; ox <= 1; ox++)
+		{
+			const int x = c0 % g_fn.nx + ox, z = c0 / g_fn.nx + oz;
+			if (x < 0 || z < 0 || x >= g_fn.nx || z >= g_fn.nz) continue;
+			const int c = z * g_fn.nx + x;
+			for (int k = 0; k < g_fn.cnt[c]; k++)
+			{
+				const float y = g_fn.y[g_fn.first[c] + k];
+				if (y <= by + 0.6f && y >= by - 3.5f && !(y <= best)) best = y;
+			}
+		}
+	return best;
+}
+// The goal at (gx, gz) on the floor gy: is it more than AI_HEIGHT_GAP above / below our floor and is there a way there on the floor
+// grid (stairs)? True: *ox, *oz = where to go on that floor (the spot itself, or 1 beside it when the closed gate is in the way).
+// st: the caller's own memory (which of the spots; the floor is searched again every 180 frames, or at once for another goal).
+struct SpkOtherFloor { float gx, gz, gy; int k; UINT32 f; };
+static bool SpkGoalOtherFloor(const UINT8 *ram, float px, float py, float pz, float gx, float gz, float gy, float gap, SpkOtherFloor &st, float *ox, float *oz)
+{
+	static const float off[5][2] = { { 0, 0 }, { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 } };
+	if (!(gy == gy) || !FloorNavBuild(ram)) return false;
+	const int s = FnNodeAt(px, pz, py - FN_BODY, false);
+	if (s < 0 || fabsf(g_fn.y[s] - gy) <= gap) return false;
+	if (fabsf(st.gx - gx) > 0.5f || fabsf(st.gz - gz) > 0.5f || fabsf(st.gy - gy) > 0.5f || g_ppcTraceFrame - st.f >= 180u)
+	{
+		st.gx = gx; st.gz = gz; st.gy = gy; st.f = g_ppcTraceFrame; st.k = -1;
+		int g[5];
+		for (int k = 0; k < 5; k++)
+		{
+			g[k] = FnNodeAt(gx + off[k][0], gz + off[k][1], gy, false);
+			if (g[k] >= 0 && fabsf(g_fn.y[g[k]] - gy) > FN_STEP) g[k] = -1;   // that spot has no floor at the gate's height
+		}
+		std::vector<int> way;
+		SpkFnReachAll(ram, px, py, pz, way);
+		int best = 5;
+		for (int n : way) for (int k = 0; k < best; k++) if (g[k] == n) best = k;
+		if (best < 5) st.k = best;
+	}
+	if (st.k < 0) return false;
+	*ox = gx + off[st.k][0]; *oz = gz + off[st.k][1];
+	return true;
 }
 // Stuck pushing toward (tx,tz): the cells just ahead count as blocked for the rest of the stage.
 static void FloorNavMarkBlocked(float px, float pz, float tx, float tz)
@@ -2303,6 +2400,7 @@ static int g_aiBotSt = 0; static UINT32 g_aiBotStF = 0;   // 11/25: the attack s
 static bool g_aiDnKeep = false;    // 11/25: our downed target is kept (no other enemy within 3) - see the target search
 static int g_aiBossDownSlot = -1;   // 11/25: our boss target that is down (kept while it is down / getting up)
 static bool g_aiBossDownWait = false;  // 11/25: waiting for that boss to get up (no other enemy within 2)
+static const bool kBossLure = false;   // 12/29 (owner): a boss first in every stage - no luring it away from the small fry any more (true = back)
 static int g_lureRole = 0, g_lureBoss = -1;      // 12/02 (owner): boss lure - 0 none, 1 taking our boss to the lure point, 2 there (fixed)
 static float g_lureX = 0.0f, g_lureZ = 0.0f;
 static int g_pgMode = 0, g_pgSlot = -1, g_pgPh = 0; static UINT32 g_pgF = 0;   // 12/02: dizzy boss - 1 grab / 2 C charge; phase 0 go, 1 face, 2 hold, 3 let go
@@ -3898,8 +3996,16 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 	// anything but PYTHON while it lives (SpkA75Skip) - the area's own rule.
 	{
 		const float myY = *(const float *) &ram[rob + 0x384];
+		// 12/29 (owner): the floor heights count, by the rule the game's enemies pick a player with (0x53F70, 0x540FC; +0x1ACC = the
+		// floor under a Rob): the floors 1.69 or more apart and further apart than the way there on the ground (d2 = its square) -
+		// (nearly) right above / below, not picked. Bosses are gone for on any floor. ovr[]: those for us, filled in further down.
+		bool ovr[20] = { false };
+		auto overRule = [&](UINT32 pr, UINT32 er, float d2) {
+			if (ram[(er + 0x73) ^ 3] >= 4) return false;
+			const float dy = fabsf(*(const float *) &ram[er + 0x1ACC] - *(const float *) &ram[pr + 0x1ACC]);
+			return dy >= 1.69f && dy * dy > d2; };
 		auto hExcl = [&](int sl) { return sl >= 0 && sl < 20 && (g_a75Walled[sl] || (g_ppcTraceFrame < g_aiHeightExclUntil[sl] &&
-			fabsf(*(const float *) &ram[0x1A0000 + (unsigned) sl * 0x4000 + 0x384] - myY) > AI_HEIGHT_GAP)); };   // 11/11: came down -> fair game again
+			fabsf(*(const float *) &ram[0x1A0000 + (unsigned) sl * 0x4000 + 0x384] - myY) > AI_HEIGHT_GAP) || ovr[sl]); };   // 11/11: came down -> fair game again
 		// 11/25 (owner, 4th): the pairing from before today back. Every cabinet sees the same game state, so each works out the
 		// same player <-> enemy pairs for EVERYONE: the closest free player and free enemy are paired, again and again (last
 		// frame's pairs count at a quarter of the distance, so they don't flip); players left over take the enemy nearest to
@@ -3925,13 +4031,25 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 		// 11/25 (owner): no pair with an enemy 8 or more further than that player's nearest enemy (log, area 86: two bots were
 		// paired with enemies 22-24 away while one stood 2-4 from them). Such a player is left over (-> its nearest enemy).
 		float pNear[8];
+		bool over[8][16] = { { false } };                      // 12/29: [player][enemy] right above / below (none when all of them are)
+		for (int i = 0; i < np; i++)
+		{
+			bool other = false;
+			for (int j = 0; j < ne; j++)
+			{
+				const float dx = eex[j] - ppx[i], dz = eez[j] - ppz[i];
+				over[i][j] = overRule(0x1A0000 + (unsigned) plist[i] * 0x4000, 0x1A0000 + (unsigned) elist[j] * 0x4000, dx * dx + dz * dz);
+				if (!over[i][j]) other = true;
+			}
+			if (!other) for (int j = 0; j < ne; j++) over[i][j] = false;
+		}
 		for (int i = 0; i < np; i++)
 		{
 			pNear[i] = 1e30f;
 			for (int j = 0; j < ne; j++)
 			{
 				const float dx = eex[j] - ppx[i], dz = eez[j] - ppz[i], d = sqrtf(dx * dx + dz * dz);
-				if (d < pNear[i]) pNear[i] = d;
+				if (d < pNear[i] && !over[i][j]) pNear[i] = d;
 			}
 		}
 		// 12/03 (owner): area 75 - small fry (class under 4) 6 or more from a player are nothing to that player, as long as there is something else
@@ -3956,7 +4074,7 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 				if (pUsed[i]) continue;
 				for (int j = 0; j < ne; j++)
 				{
-					if (eUsed[j] || skip75(i, j)) continue;
+					if (eUsed[j] || skip75(i, j) || over[i][j]) continue;
 					float dx = eex[j] - ppx[i], dz = eez[j] - ppz[i], d = dx * dx + dz * dz;
 					if (sqrtf(d) >= pNear[i] + 8.0f) continue;   // 11/25: too far beyond its nearest
 
@@ -3973,7 +4091,7 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 			float bd2 = 1e30f; int be = -1;
 			for (int j = 0; j < ne; j++)
 			{
-				if (skip75(i, j)) continue;
+				if (skip75(i, j) || over[i][j]) continue;
 				float dx = eex[j] - ppx[i], dz = eez[j] - ppz[i], d = dx * dx + dz * dz;
 				if (prevAssign[plist[i]] == elist[j]) d *= 0.25f;
 				if (d < bd2) { bd2 = d; be = j; }
@@ -4002,6 +4120,19 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 		auto distOf = [&](int sl) { const UINT32 er = 0x1A0000 + (unsigned) sl * 0x4000;
 			const float qx = *(const float *) &ram[er + 0x380] - px, qz = *(const float *) &ram[er + 0x388] - pz; return qx * qx + qz * qz; };
 		auto usable = [&](int sl) { return !SpkFlameOn(ram, 0x1A0000 + (unsigned) sl * 0x4000) && !SpkA75Skip(ram, estart, sl) && !hExcl(sl) && !locked(sl); };
+		// 12/29: those right above / below us are off our list while there is another one we can go for (at low HP: other than a
+		// boss); else they stay on it and the floor path takes us up / down the stairs to them.
+		{
+			const bool lowMe = (short) *(const UINT16 *) &ram[(rob + 0x3F02) ^ 2] <= kLowHp;
+			bool r[20] = { false }, other = false;
+			for (int j = 0; j < ne; j++)
+			{
+				const int sl = elist[j]; const UINT32 er = 0x1A0000 + (unsigned) sl * 0x4000;
+				if (overRule(rob, er, distOf(sl))) r[sl] = true;
+				else if (usable(sl) && !(lowMe && ram[(er + 0x73) ^ 3] >= 4)) other = true;
+			}
+			if (other) memcpy(ovr, r, sizeof(ovr));
+		}
 		int mine = -1; float bd = 1e30f; bool anyHigh = false;
 		const int paired = assign[node - 1];
 		if (paired >= 0 && usable(paired)) { mine = paired; bd = distOf(paired); }
@@ -4050,7 +4181,7 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 				const bool alive = SpkEnemyLive(ram, dr);
 				const UINT32 dk = *(const UINT32 *) &ram[dr + 0x44];
 				bool other3 = false;
-				for (int j = 0; j < ne && !other3; j++) if (elist[j] != dnPrev && distOf(elist[j]) < 9.0f) other3 = true;
+				for (int j = 0; j < ne && !other3; j++) if (elist[j] != dnPrev && !ovr[elist[j]] && distOf(elist[j]) < 9.0f) other3 = true;
 				if (alive && (dk & 0x00038000u) && !other3) { mine = dnPrev; bd = distOf(dnPrev); g_aiDnKeep = true; }
 			}
 			dnPrev = mine;
@@ -4071,7 +4202,7 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 			g_aiBossDownWait = false;
 			if (g_aiBossDownSlot >= 0)
 			{
-				int fry = -1; float fd = 4.0f;
+				int fry = -1; float fd = 1e30f;   // 12/29 (owner): any we can go for, however far (was: within 2)
 				for (int j = 0; j < ne; j++)
 				{
 					const int sl = elist[j];
@@ -4108,7 +4239,7 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 		// (one we can go for). The nearest such ally first.
 		{
 			bool mineNear = false;
-			for (int j = 0; j < ne && !mineNear; j++) if (distOf(elist[j]) < 9.0f) mineNear = true;
+			for (int j = 0; j < ne && !mineNear; j++) if (!ovr[elist[j]] && distOf(elist[j]) < 9.0f) mineNear = true;
 			if (!mineNear)
 			{
 				int hs = -1; float hAllyD = 100.0f, hd = 1e30f;
@@ -4185,7 +4316,7 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 				SpikeoutGateNote(g_ppcTraceFrame, "[LURE] node %u: area %u - %u fry spawn points\n", node, curA, nSp);
 			}
 			auto isBoss = [&](int sl) { return sl >= (int) estart && sl < 20 && ram[(0x1A0000 + (unsigned) sl * 0x4000 + 0x73) ^ 3] >= 4; };
-			const bool lureOn = nSp > 0 && !SpikeoutA75BossOnly(ram) && (*(const UINT32 *) &ram[rob] & 1) && ram[0x10402C ^ 3] != 7;   // 12/02 (owner, 16th): no lure in stage 7
+			const bool lureOn = kBossLure && nSp > 0 && !SpikeoutA75BossOnly(ram) && (*(const UINT32 *) &ram[rob] & 1) && ram[0x10402C ^ 3] != 7;   // 12/02 (owner, 16th): no lure in stage 7
 			const bool lowMe = (short) *(const UINT16 *) &ram[(rob + 0x3F02) ^ 2] <= kLowHp;   // 12/02 (owner, 2nd): HP 150 or less - no boss handler
 			// bosses held by a handler that is there (their link records), us included
 			auto takenByOther = [&](int sl) {
@@ -4545,22 +4676,40 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 		}
 		// 12/02 (owner, 16th): stage 7 - a boss before the small fry: the nearest live boss (class 4+) we can go for is the
 		// target (not at low HP - the low-HP rules below stay as they are).
-		if (ram[0x10402C ^ 3] == 7 && (kA75BossFirst || ram[0x10402D ^ 3] != 75) && (short) *(const UINT16 *) &ram[(rob + 0x3F02) ^ 2] > kLowHp && (pflags & 1))   // 12/03 (owner): not in area 75
+		// 12/29 (owner): in every stage, area 75 too. A boss that is down (or getting up from it) is no such target: another boss
+		// that is up, else the small fry; nobody else to go for - the downed one, we go up to 2 of it (g_aiBossDownWait, the input part).
+		if ((short) *(const UINT16 *) &ram[(rob + 0x3F02) ^ 2] > kLowHp && (pflags & 1))
 		{
-			int bs = -1; float bdd = 1e30f;
+			int bs = -1, ds = -1, fs = -1; float bdd = 1e30f, dd = 1e30f, fd = 1e30f;
 			for (int j = 0; j < ne; j++)
 			{
 				const int sl = elist[j];
-				if (ram[(0x1A0000 + (unsigned) sl * 0x4000 + 0x73) ^ 3] < 4 || !usable(sl) || !SpkEnemyLive(ram, 0x1A0000 + (unsigned) sl * 0x4000)) continue;
+				const UINT32 er = 0x1A0000 + (unsigned) sl * 0x4000;
+				if (!usable(sl) || !SpkEnemyLive(ram, er)) continue;
 				const float d = distOf(sl);
-				if (d < bdd) { bdd = d; bs = sl; }
+				if (ram[(er + 0x73) ^ 3] < 4) { if (d < fd) { fd = d; fs = sl; } continue; }
+				const UINT32 k = *(const UINT32 *) &ram[er + 0x44];
+				const bool down = ((k & 0x00028000u) && !(k & 0x08000000u)) || (sl == g_aiBossDownSlot && (k & 0x00010000u));
+				if (down) { if (d < dd) { dd = d; ds = sl; } }
+				else if (d < bdd) { bdd = d; bs = sl; }
 			}
-			if (bs >= 0 && bs != mine)
+			if (bs >= 0)
 			{
-				mine = bs; bd = bdd; g_aiDnKeep = false; g_aiBossDownWait = false;
+				if (bs != mine) { mine = bs; bd = bdd; g_aiDnKeep = false; }
+				g_aiBossDownWait = false;
 				static int lS7Log = -1;
-				if (lS7Log != bs) SpikeoutGateNote(g_ppcTraceFrame, "[ST7BOSS] node %u: boss E%d first\n", node, bs);
+				if (lS7Log != bs) SpikeoutGateNote(g_ppcTraceFrame, "[BOSS] node %u: boss E%d first\n", node, bs);
 				lS7Log = bs;
+			}
+			else if (ds >= 0)
+			{
+				if (g_aiBossDownSlot < 0 || fs < 0) g_aiBossDownSlot = ds;
+				if (fs < 0) { mine = ds; bd = dd; g_aiDnKeep = false; g_aiBossDownWait = true; }
+				else
+				{
+					if (mine < 0 || ram[(0x1A0000 + (unsigned) mine * 0x4000 + 0x73) ^ 3] >= 4) { mine = fs; bd = fd; g_aiDnKeep = false; }
+					g_aiBossDownWait = false;
+				}
 			}
 		}
 		g_lowTeam = -1; g_veryLow = false; g_lowGather = false; g_vlDash = false;
@@ -4898,7 +5047,7 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 				static unsigned mArea = 0;
 				const unsigned curAm = ram[0x10402D ^ 3];
 				const bool areaChanged = curAm != mArea; mArea = curAm;
-				const bool inA40 = kMarathon && (curAm == 40 || curAm == 27 || curAm == 29 || curAm == 43 || curAm == 6 || curAm == 47 || curAm == 41 || curAm == 38 || curAm == 20 || (curAm == 30 && g_spikeoutAIRoute3 == 1 && !g_a30GatePri)) && (pflags & 1) && !areaChanged;   // 12/06 (owner): + Opera area 30, only with Route3 DIRECT, until its last point
+				const bool inA40 = kMarathon && (curAm == 40 || curAm == 27 || curAm == 29 || curAm == 43 || curAm == 6 || curAm == 20 || (curAm == 30 && g_spikeoutAIRoute3 == 1 && !g_a30GatePri)) && (pflags & 1) && !areaChanged;   // 12/06 (owner): + Opera area 30, only with Route3 DIRECT, until its last point; 12/29 (owner): no longer in RYUJI's areas 38 / 41 / 47
 				if (areaChanged) g_a30GatePri = false;
 				// 12/06 (owner): area 30 with Route3 DIRECT - once the gate is open (arflg 0x40 at fa_scenario +0x284; logs: 0207 -> 0260 when
 				// it opened) the marathon is forced: it starts at once and only death, leaving the area or the last point end it.
@@ -5689,6 +5838,16 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 			if (mgOn && (navKey >> 8) == 15 && g_a15D1Open && (gtx - 9.0f) * (gtx - 9.0f) + (gtz - 23.8f) * (gtz - 23.8f) < 36.0f) mgOn = false;   // area 15: D#1 open -> not D#11/#12
 			if (mgOn && (navKey >> 8) == 15 && (arflg & 0x0800u) && (gtx + 6.375f) * (gtx + 6.375f) + (gtz + 3.45f) * (gtz + 3.45f) < 36.0f) mgOn = false;   // area 15: D#11/#12 open -> not D#1
 			g_aiLogMemGate = mgOn ? mgKind : 0; if (mgOn) { g_aiLogMgX = gtx; g_aiLogMgZ = gtz; }
+			// 12/29 (owner): a gate / exit on another floor: its height goes to the floor path (up / down the stairs), and no pushing,
+			// kicking or door pass from below / above it. (goX, goZ, goY) the table exit, (moX, ..) the gate from game memory.
+			float goX = 1e9f, goZ = 1e9f, goY = NAN, moX = 1e9f, moZ = 1e9f, moY = NAN; bool mgOther = false, teOther = false;
+			if (mgOn)
+			{
+				static SpkOtherFloor st = { 1e9f, 1e9f, 0.0f, -1, 0 };
+				const float gy = SpkGateFloor(ram, gtx, gtz);
+				mgOther = SpkGoalOtherFloor(ram, px, py, pz, gtx, gtz, gy, AI_HEIGHT_GAP, st, &moX, &moZ);
+				if (mgOther) moY = gy;
+			}
 			// Fully autonomous AI (no canwalk.bin or waypoints.txt):
 			// 1. Prologue (area 75) start-room exit & sub-gate handling when no enemies are present
 			// 2. Enemy present & close (bestd < near2): engage & attack
@@ -5817,6 +5976,13 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 			// 12/06 (owner): area 30 after the last marathon point (g_a30GatePri) - the gate comes first, enemies or not
 			const bool a30Pri = g_a30GatePri && (navKey >> 8) == 30;
 			if (teOn && !a30Pri && (teCond == 0 || !g_teLit) && (found || g_ppcTraceFrame - noEnemySince < 60)) teOn = false;
+			if (teOn && !(teDoor == 16 && (navKey >> 8) == 6) && !((navKey >> 8) == 30 && g_a30GatePri))   // 12/29: these two have their own way there
+			{
+				static SpkOtherFloor st = { 1e9f, 1e9f, 0.0f, -1, 0 };
+				const float gy = SpkGateFloor(ram, tex, tez); float qx, qz;
+				teOther = SpkGoalOtherFloor(ram, px, py, pz, tex, tez, gy, AI_HEIGHT_GAP, st, &qx, &qz);
+				if (teOther) { goX = qx; goZ = qz; goY = gy; }
+			}
 			// Doors are gone THROUGH, not into: aiming at the doorway centre turned the bot round as soon as it crossed
 			// it (and dashed it back from 3 units on). The door's own normal (ROM def; else the way it came in, latched
 			// within 6 units) gives the far side: the target is 3 units past the centre. The door is done only when the
@@ -5858,7 +6024,7 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 					for (int k = 0; k < nPassed; k++)
 						if ((passX[k] - tex) * (passX[k] - tex) + (passZ[k] - tez) * (passZ[k] - tez) < 1.0f) teOn = false;
 				}
-				if (teOn && !teShutter)
+				if (teOn && !teShutter && !teOther)
 				{
 					float cdx = tex - px, cdz = tez - pz, cd = sqrtf(cdx * cdx + cdz * cdz);
 					bool sameDoor = (appCX - tex) * (appCX - tex) + (appCZ - tez) * (appCZ - tez) < 1.0f;
@@ -5893,6 +6059,7 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 					}
 				}
 			}
+			if (teOther) { tex = goX; tez = goZ; }
 			if (!teOn && g_passNextArea == (navKey >> 8)) g_passNextOn = true;   // past a hard-coded spot: head on (below)
 			// Stuck at the gate: pushed 10s and the area flags haven't moved (the gate won't open yet - the script still
 			// wants a wave cleared): fight whoever is around for 15s, then try the gate again.
@@ -5900,7 +6067,7 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 			if (teOn)
 			{
 				float sdx = tex - px, sdz = tez - pz;
-				bool atGate = sdx * sdx + sdz * sdz < 9.0f;
+				bool atGate = sdx * sdx + sdz * sdz < 9.0f && !teOther;
 				if (a30Pri) { gStallF = g_ppcTraceFrame; gFightUntil = 0; }   // 12/06: area 30 gate first - no fighting breaks
 				else if (g_ppcTraceFrame < gFightUntil) { gStallF = g_ppcTraceFrame; if (found) teOn = false; }   // fighting a while
 				else if (!atGate || arflg != gStallFlg || navKey != gStallKey) { gStallF = g_ppcTraceFrame; gStallFlg = arflg; gStallKey = navKey; }
@@ -5967,6 +6134,7 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 				}
 				else { tsCheckF = g_ppcTraceFrame; tsX = px; tsZ = pz; }
 				if (a6d16) stallPush = false;
+				if (teOther) { tePush = stallPush = false; tsPushUntil = 0; }   // 12/29: not at it yet - it is on another floor
 				if (stallPush) tePush = true;
 				teStallKick = stallPush;
 				if (!(a75On && g_aiLogA75 >= 2)) g_aiLogA75 = stallPush ? 11 : (tePush ? 10 : 9);   // a75= in ai.txt: 9 going to the table exit, 10 at it, 11 stuck short of it: kicking there
@@ -5982,6 +6150,7 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 				wpkIdx = -1;   // recorded jump-kick spots = where gates are kicked
 				teStallKick = false;   // a door stuck shut is not kicked open either (walking into it still opens it)
 			}
+			bool goTarget = false;                                   // 12/29: on the way to our target to fight it (the dash attack may come)
 			bool enemyWalk = false;                                  // walking up to an enemy (within 4): no random/stuck high jump
 			g_aiLogPy = py;
 			// 11/25 (owner, 2nd): the back grab. Our target is not after us (its Rob +0x32E4 is not ours) and we are not within 90
@@ -6534,7 +6703,7 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 			else if (found)                                          // 2. Enemy is far: approach enemy (wall avoidance detours around obstacles)
 			{
 				mode = 2; if (prevMode != 2) fstate = 0;
-				tx = ex; tz = ez; followMode = 1; dashMode = bestd > 16.0f; enemyWalk = !dashMode;   // more than 4 away: dash at it
+				tx = ex; tz = ez; followMode = 1; dashMode = bestd > 16.0f; enemyWalk = !dashMode; goTarget = !heightChase;   // more than 4 away: dash at it
 			}
 			else if (!found && g_aiOtherLevelOnly && [&]() { for (const SpikeoutWaitSpot &w : s_waitSpots) if (w.area == (navKey >> 8)) return true; return false; }())
 			{                                                        // 11/11: enemies only above/below: wait at the area's spot
@@ -6557,7 +6726,8 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 			{
 				mode = 2; if (prevMode != 2) fstate = 0;
 				float dgx = gtx - px, dgz = gtz - pz, dg = dgx * dgx + dgz * dgz;
-				if (dg < 9.0f)                                       // within 3 units of gate/door: push through (doors), Beat only to break shutters
+				if (mgOther) { tx = moX; tz = moZ; followMode = 1; }  // 12/29: on another floor - up / down to it first
+				else if (dg < 9.0f)                                       // within 3 units of gate/door: push through (doors), Beat only to break shutters
 				{
 					fstate = 0; stucks = 0; gatePush = 1;
 					tx = gwx; tz = gwz; followMode = 1;
@@ -7073,6 +7243,8 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 					float ty = NAN;
 					if (found && tSlot >= 0 && tSlot < 20 && tx == ex && tz == ez) ty = *(const float *) &ram[0x1A0000 + (unsigned) tSlot * 0x4000 + 0x384] - FN_ENEMY_BODY;
 					else if (p1active && tx == p1x && tz == p1z) ty = *(const float *) &ram[p1 + 0x384] - FN_BODY;   // (ty = the goal's feet)
+					else if (teOther && tx == goX && tz == goZ) ty = goY;   // 12/29: a gate / exit on another floor
+					else if (mgOther && tx == moX && tz == moZ) ty = moY;
 					bool fnJump = false;
 					int fn = SpikeoutFloorNav(ram, px, py, pz, tx, ty, tz, &nwx, &nwz, &fnJump);
 					// Path method held for 0.5s once picked (11/08): the floor grid finding / not finding a way flipped
@@ -7311,16 +7483,24 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 				dsX = px; dsZ = pz; dsF = g_ppcTraceFrame;
 				if (attack && !dsPrevAtk && dsV >= 0.095f)
 				{
-					dsRng = dsRng * 1103515245u + 12345u + node;
-					if (!kTestBB && !tgtInvul && !SpikeoutHolding(ram, rob) && ((dsRng >> 16) % 100u) < 20u) dsAtkUntil = g_ppcTraceFrame + 4;   // 12/01 (owner): 20% again (11/30 made it always); else the Shift stop
-					else if (surOn && !kNewEv) dsStopUntil = g_ppcTraceFrame + 4;   // 12/03 (owner): not surrounded - no stop, on to 1.5 and a combo (B at dash speed is the usual first B)
+					if (surOn && !kNewEv) dsStopUntil = g_ppcTraceFrame + 4;   // 12/03 (owner): not surrounded - no stop, on to 1.5 and a combo (B at dash speed is the usual first B)
 					cbPat = -1;
 				}
 				dsPrevAtk = attack != 0;
+				// 12/29 (owner): the dash attack's draw at 3.5 (was at the attack range, 2.5): once as we come within it at dash speed,
+				// 20% (12/01) lever + B+C 4 frames; else on at it.
+				static bool dsPrev35 = false;
+				const bool in35 = found && bestd < 12.25f && (goTarget || attack);
+				if (in35 && !dsPrev35 && dsV >= 0.095f)
+				{
+					dsRng = dsRng * 1103515245u + 12345u + node;
+					if (!kTestBB && !tgtInvul && !SpikeoutHolding(ram, rob) && ((dsRng >> 16) % 100u) < 20u) { dsAtkUntil = g_ppcTraceFrame + 4; cbPat = -1; }
+				}
+				dsPrev35 = in35;
 				// 11/30 (owner): entering 3 at dash speed - decide once: 20% keep dashing at the target (then the dash attack
 				// at 2, above), 80% the lever neutral (the dash ends). Neutral lasts until we have stopped (0.03 a frame) or
 				// 15 frames; keep-dashing until we are in range (2), out of 3 again, or 40 frames.
-				const bool in3 = found && bestd < 9.0f && !heightChase;
+				const bool in3 = found && bestd < 12.25f && !heightChase;   // 12/29 (owner): 3.5 (was 3)
 				if (in3 && !ds3Prev && !attack && dsV >= 0.095f)
 				{
 					dsRng = dsRng * 1103515245u + 12345u + node;
@@ -7331,7 +7511,7 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 				ds3Prev = in3;
 			}
 			const bool dashStop = attack && g_ppcTraceFrame < dsStopUntil && !grabbing && !grabbed;
-			const bool dashAtk = attack && g_ppcTraceFrame < dsAtkUntil && !grabbing && !grabbed;
+			const bool dashAtk = (attack || goTarget) && g_ppcTraceFrame < dsAtkUntil && !grabbing && !grabbed;
 			// 12/02 (owner, 21st): which list now - a boss target: the boss list; 2+ live enemies within 3 of us: the grouped list;
 			// else the fry list (for our character).
 			auto SpkComboPickNow = [&](UINT32 rnd) -> int {
@@ -7759,8 +7939,10 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 					// 11/22 (user, 7th - the human's timing, inputlog 00 16:26): Shift + C 4, the other way 4 (C held), the new dash
 					// release 2 - tap 3 - release 4, run 26 (the 2nd reset on the new dash's frame 35), C let go on the 2nd new
 					// dash's frame 50.
+					// 12/29 (owner): switched off for the time being (true = on again)
+					static const bool kLongDashReset = false;
 					const bool rsSecond = !rsF && rs2F && g_ppcTraceFrame - rs2F >= 35u;
-					if (rsSecond || (!kTestBB && !rsF && !rs2F && found && bestd > 16.0f && de >= 9u + 120u))
+					if (rsSecond || (kLongDashReset && !kTestBB && !rsF && !rs2F && found && bestd > 16.0f && de >= 9u + 120u))
 					{
 						rsF = g_ppcTraceFrame ? g_ppcTraceFrame : 1;
 						rsDir = (UINT8) (((dashDir & UP) ? DOWN : 0) | ((dashDir & DOWN) ? UP : 0) | ((dashDir & LEFT) ? RIGHT : 0) | ((dashDir & RIGHT) ? LEFT : 0));
@@ -8465,17 +8647,21 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 					if ((de >= 3 && de < 6) || de >= 9) bits |= aw;
 					g_aiLogA75 = 143;
 				}
-				else if (g_aiBossDownWait && found && tSlot == g_aiBossDownSlot && !grabbing && !grabbed)
+				else if (g_aiBossDownWait && found && tSlot == g_aiBossDownSlot && !grabbing && !grabbed &&   // 12/29: on our floor; on another one: the usual way to it (floor path, stairs)
+				         fabsf(*(const float *) &ram[0x1A0000 + (unsigned) tSlot * 0x4000 + 0x1ACC] - *(const float *) &ram[rob + 0x1ACC]) <= AI_HEIGHT_GAP)
 				{
 					// 11/25 (owner, 2nd): once each time we start waiting on it: Shift held, the lever once round clockwise (right,
 					// down, left, up, 6 frames each, after 2 frames of Shift alone) + B on the up (its frames 2-5), then Shift let
 					// go (a75 = 144); after that stand (a75 = 142).
-					static int wtSlot = -1; static UINT32 wtF = 0, wtLastF = 0;
-					if (wtSlot != g_aiBossDownSlot || g_ppcTraceFrame - wtLastF > 2u) { wtSlot = g_aiBossDownSlot; wtF = g_ppcTraceFrame; }
+					// 12/29 (owner): not at the start of the wait but once we are there (within 2.3, where the going round starts).
+					static int wtSlot = -1; static UINT32 wtF = 0, wtLastF = 0; static bool wtThere = false;
+					if (wtSlot != g_aiBossDownSlot || g_ppcTraceFrame - wtLastF > 2u) { wtSlot = g_aiBossDownSlot; wtThere = false; }
+					if (!wtThere && (px - ex) * (px - ex) + (pz - ez) * (pz - ez) <= 2.3f * 2.3f) { wtThere = true; wtF = g_ppcTraceFrame; }
 					wtLastF = g_ppcTraceFrame;
 					const unsigned TN = 2u, TD = 3u, TR = TN + 4u * TD;   // 12/02 (owner): 3 frames each (was 6)
 					static const UINT8 RW[4] = { 0x40 /*RIGHT*/, 0x10 /*DOWN*/, 0x80 /*LEFT*/, 0x20 /*UP*/ };
-					const unsigned e = g_ppcTraceFrame - wtF;
+					const unsigned e = wtThere ? g_ppcTraceFrame - wtF : TR;
+					const UINT8 ownWay = bits & DIRS;   // 12/29: the AI's own way to it (round walls)
 					bits &= ~(DIRS | 0x0F); cbPat = -1;
 					if (e < TR)
 					{
@@ -8490,17 +8676,17 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 					}
 					else
 					{
-						// 12/03 (owner: it just stood there): not standing any more - further than 2.8: walk up to it; nearer: Shift round it,
-						// 2.3 away (nothing hits it while it lies). The other way round at a wall or a drop; both shut: away from it. a75 = 208.
+						// 12/03 (owner: it just stood there): not standing any more - further than 2.3 (12/29; was 2.8): walk up to it; nearer: Shift round it,
+						// 2 away (12/29 the owner; was 2.3 - nothing hits it while it lies). The other way round at a wall or a drop; both shut: away from it. a75 = 208.
 						static float wSd = 1.0f;
 						const float ox = px - ex, oz = pz - ez, d = sqrtf(ox * ox + oz * oz) + 1e-4f;
 						const bool wFn = FloorNavBuild(ram); const float wFeet = py - FN_BODY;
-						const float w = d < 2.1f ? 0.5f : d > 2.5f ? -0.5f : 0.0f;
+						const float w = d < 1.9f ? 0.5f : d > 2.1f ? -0.5f : 0.0f;
 						bool go = false; float vx = 0.0f, vz = 0.0f;
 						for (int k = 0; k < 2 && !go; k++)
 						{
 							const float sd = k ? -wSd : wSd;
-							vx = d > 2.8f ? -ox / d : (-oz * sd + ox * w) / d; vz = d > 2.8f ? -oz / d : (ox * sd + oz * w) / d;
+							vx = d > 2.3f ? -ox / d : (-oz * sd + ox * w) / d; vz = d > 2.3f ? -oz / d : (ox * sd + oz * w) / d;
 							go = true;
 							if (wFn)
 							{
@@ -8509,12 +8695,15 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 							}
 							if (go) wSd = sd;
 						}
+						const bool own = !go && d > 2.3f && ownWay;                  // 12/29: a wall on the straight way to it - the AI's own way there
 						if (!go) { vx = ox / d; vz = oz / d; }                       // both ways shut: away from it, no standing
+						if (own) bits |= ownWay;
+						else
 						{
 							const float tf = vx * fx + vz * fz, tr = vx * (-fz) + vz * fx, th = 0.38f * sqrtf(vx * vx + vz * vz);
 							if (tf > th) bits |= UP; else if (tf < -th) bits |= DOWN;
 							if (tr > th) bits |= RIGHT; else if (tr < -th) bits |= LEFT;
-							if (d <= 2.8f) bits |= SHIFT;
+							if (d <= 2.3f) bits |= SHIFT;
 						}
 						g_aiLogA75 = 208;
 					}
@@ -8646,10 +8835,18 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 						// the back hold (749), made a different move (0800 02FB, motion 763) - the J never came. While going
 						// round: nothing pressed, and the count held just after the C so it does not start again.
 						const UINT32 gkAct = *(const UINT32 *) &ram[rob + 0x38];
+						const int gkCh = SBSetIdx((rob - 0x1A0000) >> 14, ram[(rob + 0x3F00) ^ 3]);
+						const bool gkBBB = gkCh == 7 || gkCh == 15;
 						const bool gkRound = gkAct == 0x0800046Bu || gkAct == 0x08000215u || gkAct == 0x08000211u;
 						if (gkMot == 749) { gkPh = 2; gkPhF = g_ppcTraceFrame; pe = 0; }
 						else if (gkRound) { pe = gkSide ? 4 : 28; gkPhF = g_ppcTraceFrame - pe; }   // hands off (a75 74 / 80 stays)
 						else if (gkSide) { if (pe < 4) bits |= CHG; else if (pe >= 24) { gkPhF = g_ppcTraceFrame; pe = 0; } }
+						else if (gkBBB)
+						{
+							// 12/29 (owner): Shenlong and Akemi: B, B, B - 12 frames apart, 4 frames each - and that is all: no C, not again
+							if (pe < 28 && (pe % 12) < 4) bits |= BEAT;
+							else if (pe >= 28 && !grabbing && (gkAct >> 24) != 0x08) { gkPh = 0; gkLast = 0; }   // out of the hold: the usual moves at once
+						}
 						else if (pe < 4 || (pe >= 12 && pe < 16)) bits |= BEAT;
 						else if (pe >= 24 && pe < 28) bits |= CHG;
 						else if (pe >= 48) { gkPhF = g_ppcTraceFrame; pe = 0; }   // B, B, C again
@@ -9370,7 +9567,7 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 				if (qx * qx + qz * qz > 225.0f) continue;
 				const float top = (y0 + h0 > y1 + h1) ? y0 + h0 : y1 + h1, bot = y0 < y1 ? y0 : y1;
 				if (top < feet - 1.0f || bot > feet + 3.0f) continue;          // another level
-				const bool pass = (wflg & (0x01000000u | 0x00800000u)) != 0 || top - feet <= 2.3f;
+				const bool pass = SpkWallOpen(ram, wflg) || top - feet <= 2.3f;
 				wb.insert(wb.end(), { x0, y0, z0, x1, y1, z1, y0 + h0, y1 + h1, pass ? 1.0f : 0.0f });
 			}
 		}

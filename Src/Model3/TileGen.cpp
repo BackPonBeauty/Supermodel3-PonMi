@@ -57,6 +57,7 @@
 #include "Model3/SBPack.h"
 #include "DevEnv.h"
 #include "TileGen.h"
+#include "Graphics/AllyList.h"
 
 #include <cstring>
 #include <algorithm>
@@ -758,6 +759,7 @@ int SBHudNameTile(int body, int tile)
 }
 volatile bool g_sbListOn = false;	// 12/22: the own cabinet is in a game (Model3.cpp); the list's and gauge's tiles stand in layer 0 then only - other screens have pictures of their own under these numbers (GAME SELECT)
 static bool s_listLayer = false;
+extern volatile int g_sbListChr[8];	// 12/29 (Model3.cpp)
 static const UINT32 *SBHudRow(int tile, int vFine)
 {
 	// 12/22 (owner: the link list bottom right, the new four too): the list's own tile numbers - 0x3E00 + n x 0x40 (n 0-3: name
@@ -765,8 +767,8 @@ static const UINT32 *SBHudRow(int tile, int vFine)
 	// 12/22 (12 characters): 0x3E00 + n x 0x26, name 0..0x11, face 0x12..0x25; 0x3FC8-0x3FFF the game's letters
 	const bool list = s_listLayer && tile >= 0x3E00 && tile < 0x3FC8;
 	const int lo = !list ? 0 : (tile - 0x3E00) % 0x26, lf = 0x12;
-	const int n = !list ? (int) g_sbHudChar : (tile - 0x3E00) / 0x26;	// 12/22 (owner: the new four's names on the HUD): 4-7 = the third set (partover/hud_*_4..7), body n & 3
-	if (n < 0 || n > 11 || !g_sbListOn)	// (the own HUD too: in a game only, GAME SELECT had bits of it at the top)
+	const int n = !list ? (int) g_sbHudChar : (tile - 0x3E00) / 0x26 < 8 ? (int) g_sbListChr[(tile - 0x3E00) / 0x26] : -1;	// 12/22 (owner: the new four's names on the HUD): 4-7 = the third set (partover/hud_*_4..7), body n & 3
+	if (n < 0 || n > 15 || !g_sbListOn)	// (the own HUD too: in a game only, GAME SELECT had bits of it at the top)
 		return nullptr;
 	const int bd = n & 3, nw = bd == 3 ? 9 : 7;
 	const int fb = g_sbHudFaceBase + bd * 4, let = tile - g_sbHudNameBase;
@@ -782,8 +784,8 @@ static const UINT32 *SBHudRow(int tile, int vFine)
 				if (kName[bd][r][c] == 0x3500 + let) { nr = r; nc = c; break; }
 	if (!face && !lface && nr < 0)
 		return nullptr;
-	static UINT32 s_face[12][32 * 40], s_name[12][72 * 16];
-	static int s_state[12] = {};
+	static UINT32 s_face[16][32 * 40], s_name[16][72 * 16];
+	static int s_state[16] = {};
 	if (s_state[n] == 0)
 	{
 		char fn[64];
@@ -897,7 +899,7 @@ static void SBSelRow(const UINT32 *vram, int y, int offR, int offG, int offB, UI
 // 3 faces of 14 x 13 tiles on the right; every cabinet of that game shows it) and GAME SELECT (layer 0: 3 x 3 tile faces of who plays).
 // Both are found by their tiles. partover/team_body_N.rgb (296 x 384), team_face_N.rgb (112 x 104), team_small_N.rgb (24 x 24), N = body
 SBTeamInfo g_sbTeam = {};
-static std::vector<UINT8> s_teamPic[5][12]; static bool s_teamOk = false;	// 12/22: N 4-7 = the third set (body + 4; spkrbtl_work/team_gen2.py)
+static std::vector<UINT8> s_teamPic[5][16]; static bool s_teamOk = false;	// 12/22: N 4-7 = the third set (body + 4; spkrbtl_work/team_gen2.py)
 static const UINT8 *SBTeamPic(int k, int body, int sb) { const int n = body + (sb > 1 ? (sb - 1) * 4 : 0); return body >= 0 && body < 4 && sb && !s_teamPic[k][n].empty() ? s_teamPic[k][n].data() : nullptr; }
 static bool SBTeamReady()
 {
@@ -906,7 +908,7 @@ static bool SBTeamReady()
 	{
 		static const char *nm[5] = { "body", "face", "small", "big", "mid" }; static const size_t sz[5] = { 296 * 384 * 3, 112 * 104 * 3, 24 * 24 * 3, 208 * 264 * 3, 128 * 160 * 3 };
 		s = 1;
-		for (int k = 0; k < 5; k++) for (int n = 0; n < 12; n++)
+		for (int k = 0; k < 5; k++) for (int n = 0; n < 16; n++)
 		{
 			char fn[64]; snprintf(fn, sizeof(fn), "partover/team_%s_%d.rgb", nm[k], n); s_teamPic[k][n].resize(sz[k]);
 			FILE *f = SBFile(fn); if (!f || fread(s_teamPic[k][n].data(), 1, sz[k], f) != sz[k]) { if (n < 4) s = -1; else s_teamPic[k][n].clear(); } if (f) fclose(f);
@@ -1120,9 +1122,65 @@ void CTileGen::RecomputePalettes(int layer)
 	}
 }
 
+// 12/29 (owner): the HUD at half the size. Its parts on layer 0 are found by the order of their tiles; DrawLine then draws them
+// into a picture of their own (m_miniPx) for Render2D and leaves them out of the layer. The parts: the others' bars (8 x 2
+// tiles, the name's 9 x 2 left of each, which Render2D writes itself), the gold frame round the map (20 x 20 tiles, at
+// 42,28), our own face / name / score / bar / specials, TIME, the bars of those we hit and K.O.
+void CTileGen::MiniScan(void)
+{
+	memset(m_miniSkip, 0, sizeof(m_miniSkip)); memset(m_miniTake, 0, sizeof(m_miniTake));
+	m_miniN = m_miniParts = 0;
+	if (!g_allyList.on || !IsEnabled(0) || !Above3D(0) || Is4Bit(0) || GetXScroll(0) != 0 || GetYScroll(0) != 0) return;
+	auto tile = [&](int c, int r) { return (int) ((m_vramP[(0xF8000 + r * 128 + (c & ~1) * 2) / 4] >> (c & 1 ? 0 : 16)) & 0x3FFF); };
+	auto take = [&](int part, int c, int r, int w, int h)
+	{
+		m_miniParts |= part;
+		for (int y = r; y < r + h; y++) { const UINT64 m = ((1ull << w) - 1) << c; m_miniTake[y] |= m; m_miniSkip[y] |= m; }
+	};
+	auto barEnd = [&](int c, int r) { const int b = tile(c, r) - 13; return b > 0 && !(b & 0x7F) && tile(c, r + 1) == b + 27; };	// a bar's 14 x 2 tiles: the right end is always the last one
+	// the others, in the list's order: the right column down, then the left one
+	for (int c : { 52, 33 })
+		for (int r = 26; r < 47 && m_miniN < 8; r++)
+		{
+			bool ok = barEnd(c + 7, r); const int b = tile(c + 7, r) - 13;
+			for (int k = 0; k < 7 && ok; k++) { const int t = tile(c + k, r) - b; const int u = tile(c + k, r + 1) - b; ok = t >= 0 && t < 0x40 && u >= 14 && u < 0x40; }	// (little HP: the red tiles come after the bar's 28)
+			if (!ok) continue;
+			take(MINI_LIST, c, r, 8, 2);
+			for (int k = 1; k <= 9; k++) { m_miniSkip[r] |= 1ull << (c - k); m_miniSkip[r + 1] |= 1ull << (c - k); }
+			m_miniAt[m_miniN][0] = c * 8; m_miniAt[m_miniN++][1] = r * 8; r++;
+		}
+	const int f = tile(42, 28); bool fr = f && !(f & 0x7F) && tile(42, 29) == f + 20;
+	for (int k = 1; k < 20 && fr; k++) fr = tile(42 + k, 28) == f + k;
+	if (fr)
+	{
+		take(MINI_FRAME, 42, 28, 20, 2); take(MINI_FRAME, 42, 47, 20, 1); take(MINI_FRAME, 42, 30, 1, 17); take(MINI_FRAME, 60, 30, 2, 17);
+		for (int r = 30; r < 47; r++) if (!(m_miniSkip[r] & (1ull << 43))) take(MINI_FRAME, 43, r, 1, 1);
+	}
+	if (barEnd(27, 3))
+	{
+		// face, name, score and bar; below them only the tiles of SPECIAL ATTACK and its marks: the big texts (CHARGE, ENERGY BONUS
+		// at the end of an area) come down to here too and stay as they are
+		take(MINI_SELF, 1, 1, 27, 4); take(MINI_SELF, 1, 5, 4, 2); take(MINI_PLAY, 44, 1, 18, 1);
+		const int l = tile(6, 6), base = l && !(l & 0x7F) && tile(6, 7) == l + 15 ? l : tile(7, 8) & ~0x7F;
+		for (int k = 0; k < 14 && base; k++) { if (tile(6 + k, 6) == base + k) take(MINI_SELF, 6 + k, 6, 1, 1); if (tile(6 + k, 7) == base + 15 + k) take(MINI_SELF, 6 + k, 7, 1, 1); }
+		for (int r = 0; r < 3 && base; r++)
+			for (int c = 7; c < 28; c++) { const int t = tile(c, 8 + r) - base - 0x26 - 15 * r; if (t >= 0 && t < 6) take(MINI_SELF, c, 8 + r, 1, 1); }
+	}
+	{
+		const int t = tile(28, 2); bool ok = (t & 0x7F) == 0x4A;
+		for (int k = 1; k < 6 && ok; k++) ok = tile(28 + k, 2) == t + k;
+		if (ok) take(MINI_TIME, 28, 2, 6, 5);
+	}
+	for (int r = 3; r <= 13; r += 5)
+		if (barEnd(56, r)) { take(MINI_ENEMY, 34, r, 23, 2); take(MINI_ENEMY, 57, r - 1, 4, 4); take(MINI_ENEMY, 36, r + 3, 26, 1); }
+	{ const int b = tile(2, 46); if (b && !(b & 0x7F) && tile(3, 39) == b + 0x37 && tile(4, 39) == b + 0x38) take(MINI_KO, 1, 39, 12, 8); }
+	if (m_miniParts) m_miniPx.assign(496 * 384, 0);
+}
+
 void CTileGen::DrawLine(int line)
 {
 	if (line == 0) m_aiRows = 0;
+	if (line == 0) MiniScan();
 	for (int i = 2; i-- > 0;) {
 
 		const int primaryIndex	= i * 2;
@@ -1164,9 +1222,22 @@ void CTileGen::DrawLine(int line)
 				else {
 					const int x0 = x; UINT32 under[40]; const int cont8 = index == 0 ? ((int) (line + scrollY[layer]) & 511) - (g_cont8Row - 1) * 8 : -1;	// 12/22: the continue's 4 faces and the frame are left out
 					const bool skip8 = g_cont8Row >= 0 && cont8 >= 0 && cont8 < 96; if (skip8) memcpy(under, drawLayers[layer] + x0, std::min(32, 496 - x0) * 4);
+					const UINT64 mini = index == 0 ? m_miniSkip[(line >> 3) & 63] : 0;	// (no scroll then)
+					if (mini)
+					{
+						memcpy(under, drawLayers[layer] + x0, std::min(32, 496 - x0) * 4);
+						for (int q = x0; q < 496 && q < x0 + 16; q++) if (mini & (1ull << (q >> 3))) drawLayers[layer][q] = 0;
+					}
 					s_listLayer = index == 0 && g_sbListOn;
 					Draw8BitTilePair(tileData, hStart, hEnd, vFine, drawLayers[layer], m_pal[index / 2], x);
 					if (skip8) for (int q = x0; q < x && q < 496 && q < x0 + 32; q++) { const int u = (q + scrollX[layer]) & 511; if (u >= 56 && u < 448) drawLayers[layer][q] = under[q - x0]; }
+					if (mini)
+						for (int q = x0; q < 496 && q < x0 + 16; q++)
+							if (mini & (1ull << (q >> 3)))
+							{
+								if ((m_miniTake[line >> 3] & (1ull << (q >> 3))) && drawLayers[layer][q] >= 0x1000000) m_miniPx[line * 496 + q] = drawLayers[layer][q] | 0xFF000000u;
+								drawLayers[layer][q] = under[q - x0];
+							}
 					if (index == 0 && g_sbContFace >= 0) SBContRow(g_sbContFace, x0, x, scrollX[layer], (line + scrollY[layer]) & 511, drawLayers[layer]);
 				}
 			}
@@ -1205,6 +1276,7 @@ void CTileGen::DrawLine(int line)
 	}
 	if (line == 383)
 	{
+		Render2D->SetMini(m_miniParts, m_miniPx.data(), m_miniAt, m_miniN, m_colourOffsetRegs[0].r / 255.0f, m_colourOffsetRegs[0].g / 255.0f, m_colourOffsetRegs[0].b / 255.0f);
 		int want = 0; for (int q = 0; q < m_aiHoles; q++) want += m_aiHole[q].h;
 		Render2D->SetAiTeamShown(m_aiHoles && m_aiRows == want);
 	}
@@ -1277,7 +1349,8 @@ void CTileGen::SetCharSel(bool on)
 		{
 			auto add = [&](int set, int body, bool whole, int x, int y, int w, int h)
 			{
-				if (body < 0 || body > 3 || set < 0 || set > 3) return;
+				if (body < 0 || body > 3 || set < 0 || set > 4) return;
+				if (SB12Cell(set, body) >= 16 && Render2D->AiTeamCols() < 9) return;	// 12/29: no picture of that one there
 				for (int r = y; r < y + h; r++) { const int m = GetLineMask(2, r); for (int c = x / 32; c <= (x + w - 1) / 32; c++) if (!(m & (1 << (15 - c)))) return; }	// (the layer is turned off there)
 				ap[m_aiHoles] = { SB12Cell(set, body), whole, (float) x, (float) y, (float) w, (float) h };
 				m_aiHole[m_aiHoles++] = { x, y, w, h };

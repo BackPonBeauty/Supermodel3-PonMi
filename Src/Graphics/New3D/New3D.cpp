@@ -44,6 +44,7 @@
 #define BYTE_TO_FLOAT(B)	((2.0f * (B) + 1.0f) * (float)(1.0/255.0))
 
 #define NEAR_PLANE 1e-3f
+#include "Graphics/AllyList.h"
 
 extern bool g_texLog;   // R3DShader.cpp (11/15 TexLog)
 
@@ -55,6 +56,7 @@ extern volatile int g_sbSelect; extern unsigned g_ppcTraceFrame; extern volatile
 extern int g_spkSlotTex[8][3];
 
 namespace New3D {
+static bool s_beside = false;			// 12/28: the node is beside the picture, only wanted for the roof map
 static bool s_worldVp = false;			// 12/23 Arena: inside the main 3D world's viewport
 static int s_worldNode = -1;			// its place in m_nodes, once its camera is known
 static const float *s_arenaCut = nullptr;	// while caching a scenery piece: its place in the world (polygons inside the box are left out)
@@ -496,8 +498,8 @@ bool CNew3D::RenderScene(int priority, bool renderOverlay)
 	m_textureBank[4].Bind();
 	glActiveTexture(GL_TEXTURE5);
 	m_textureBank[5].Bind();
-	for (int i = 6; i < 14; i++) { glActiveTexture(GL_TEXTURE0 + i); m_textureBank[i].Bind(); }
-	if (m_shadowMapDrawn) {
+	for (int i = 6; i < 18; i++) { glActiveTexture(GL_TEXTURE0 + i); m_textureBank[i].Bind(); }
+	if (m_shadowMapDrawn || m_roofShadows) {
 		glActiveTexture(GL_TEXTURE0 + R3DEffects::SHADOW_TEX_UNIT);
 		glBindTexture(GL_TEXTURE_2D, m_effects.ShadowTexture());
 	}
@@ -515,8 +517,10 @@ bool CNew3D::RenderScene(int priority, bool renderOverlay)
 		glViewport(n.viewport.x, n.viewport.y, n.viewport.width, n.viewport.height);
 
 		m_r3dShader.SetViewportUniforms(&n.viewport);
-		const bool shadowed = m_shadowMapDrawn && !renderOverlay && R3DEffects::IsWorldViewport(n.viewport);
-		m_r3dShader.SetShadow(shadowed ? g_r3dEffects.shadowStrength * (1.0f - 0.6f * m_effects.Mist()) : 0.0f, m_effects.ShadowMatrix(), m_effects.SunView());
+		const bool shadowed = m_shadowMapDrawn && !renderOverlay && m_effects.Sun() > 0.0f && R3DEffects::IsWorldViewport(n.viewport);
+		m_r3dShader.SetShadow(shadowed ? g_r3dEffects.shadowStrength * (1.0f - 0.6f * m_effects.Mist()) * m_effects.Sun() : 0.0f, m_effects.ShadowMatrix(), m_effects.SunView());
+		const bool roofed = m_roofShadows && !renderOverlay && R3DEffects::IsWorldViewport(n.viewport);
+		m_r3dShader.SetRoof(roofed ? g_r3dEffects.shadowStrength : 0.0f, R3DEffects::RoofMargin(), m_effects.RoofMatrix(), m_effects.UpView());
 
 		// PRO-1000: layered polygons (decals) go after all non-layered geometry in the viewport, so they are
 		// tested against the surface they sit on
@@ -530,7 +534,7 @@ bool CNew3D::RenderScene(int priority, bool renderOverlay)
 					continue;
 				}
 
-				const bool person = (g_r3dEffects.Finish() || g_r3dEffects.wet) && g_spkEyeMat[16] != 0 && R3DEffects::IsPerson(m, g_spkEyeMat);
+				const bool person = (g_r3dEffects.Finish() || g_r3dEffects.wet || roofed) && g_spkEyeMat[16] != 0 && R3DEffects::IsPerson(m, g_spkEyeMat);
 
 				for (auto& mesh : *m.meshes) {
 
@@ -547,7 +551,8 @@ bool CNew3D::RenderScene(int priority, bool renderOverlay)
 						matrixLoaded = true;		// do this here to stop loading matrices we don't need. Ie when rendering non transparent etc
 					}
 
-					m_r3dShader.SetWaterMark(mesh.water ? 1.0f : person ? (m.scenery ? 0.35f : 0.2f) : m.scenery ? 0.5f : 0.0f);
+					m_r3dShader.SetOvalShadow(mesh.ovalShadow && roofed);
+					m_r3dShader.SetWaterMark(mesh.water ? 1.0f : m.shines ? 0.7f : m.lava ? 0.6f : person ? (m.scenery ? 0.35f : 0.2f) : m.scenery ? 0.5f : 0.0f);
 					const bool slowed = mesh.flowing && g_r3dEffects.water;
 					m_r3dShader.SetWaterFlow(slowed ? m_effects.FlowUV()[0] : 0.0f, slowed ? m_effects.FlowUV()[1] : 0.0f);
 					m_r3dShader.SetMeshUniforms(&mesh);
@@ -624,6 +629,8 @@ static bool s_sbPageUploaded = false;
 // 12/21 (owner: the new characters' clothes in the 8 colours too): partover/cpage.bin = 4 sheets (banks 6-9) of two 1024x1024
 // cells, cell c = colour c; cinfo.bin = which textures are clothes and their place in a cell (spkrbtl_work/cos_build.py).
 // The cell is chosen at draw time (Model::colour, R3DShader::SetMeshUniforms), so the cached meshes serve every player.
+static std::vector<UINT16> s_sbClothes3;	// 12/29: Akemi's own model's textures, all of them, in the 8 colours (banks 14-17)
+static int s_skinTexBase = -1;	// their first place in s_sbTexInfo
 static std::vector<UINT16> s_sbClothes, s_sbClothes2;	// 12/22: 2 = the third set's own four sheets (banks 10-13): cpage2.bin, cinfo2.bin
 static std::unordered_map<int, std::pair<int, int>> s_sbClothesAt;	// texture index -> x, y in a cell
 static bool s_mapIconsOk = false;
@@ -642,12 +649,12 @@ static void LoadSBTextures()
 		fclose(f);
 		if (FILE *g = s_sbPage.empty() ? nullptr : SBFile("partover/mapicon.bin"))	// 12/22
 		{
-			std::vector<UINT16> ic(12 * 32 * 32);	// 12/22: 8 (4-7 the third set); an older file's 4 still serve
+			std::vector<UINT16> ic(16 * 32 * 32);	// 12/22: 8 (4-7 the third set); an older file's 4 still serve
 			const size_t got = fread(ic.data(), 2, ic.size(), g);
 			if (got >= 4 * 32 * 32)
 			{
 				s_mapIcons = (int) (got / (32 * 32));
-				for (int b = 0; b < s_mapIcons && b < 12; b++) for (int j = 0; j < 32; j++) memcpy(&s_sbPage[(size_t) (1984 + j) * 2048 + b * 32], &ic[(size_t) (b * 32 + j) * 32], 64);
+				for (int b = 0; b < s_mapIcons && b < 16; b++) for (int j = 0; j < 32; j++) memcpy(&s_sbPage[(size_t) (1984 + j) * 2048 + b * 32], &ic[(size_t) (b * 32 + j) * 32], 64);
 				s_mapIconsOk = true;
 			}
 			fclose(g);
@@ -689,6 +696,20 @@ static void LoadSBTextures()
 			for (unsigned i = 0; i < n && i < 256 && fread(e, 4, 3, f) == 3; i++) s_sbClothesAt[e[0]] = { e[1], e[2] + 1024 };	// y >= 1024: the second group
 		fclose(f);
 	}
+	if (FILE *f = SBFile("partover/cpage3.bin"))	// 12/29: u32 n, n x i32 x y w h in a cell; the four sheets
+	{
+		UINT32 n = 0; int e[4];
+		std::vector<std::array<int, 4>> at;
+		if (fread(&n, 4, 1, f) == 1 && n <= 64) for (UINT32 i = 0; i < n && fread(e, 4, 4, f) == 4; i++) at.push_back({ e[0], e[1], e[2], e[3] });
+		s_sbClothes3.resize(2048 * 4096);
+		if (at.size() != n || !n || fread(s_sbClothes3.data(), 2, s_sbClothes3.size(), f) != s_sbClothes3.size()) s_sbClothes3.clear();
+		else
+		{
+			s_skinTexBase = (int) (s_sbTexInfo.size() / 5);
+			for (const auto &a : at) { s_sbClothesAt[(int) (s_sbTexInfo.size() / 5)] = { a[0], a[1] + 2048 }; for (int v : { a[0], a[1], a[2], a[3], 0 }) s_sbTexInfo.push_back(v); }
+		}
+		fclose(f);
+	}
 	if (g_arena.ok)	// 12/23: the arena's textures in the free part of the sheet (y 1728-1983)
 	{
 		if (s_sbPage.empty()) s_sbPage.assign(2048 * 2048, 0);
@@ -717,10 +738,10 @@ static int MapIconSlot(int body)
 }
 // 12/22 (owner: 6 x 2, four more): the sets - 0 partover/base (the bodies' own), 1 partover (the second four), 2 partover/v2 (Shenlong Rudolf Raphael Kitty)
 // 3 partover/v3 (12/22: Champ Tsuka Bullet Clay)
-static int SBV(int v) { return v == 3 ? 3 : v == 2 ? 2 : v ? 1 : 0; }
-static const char *SBDirOf(int v) { return v == 3 ? "partover/v3/" : v == 2 ? "partover/v2/" : v ? "partover/" : "partover/base/"; }
+static int SBV(int v) { return v == 4 ? 4 : v == 3 ? 3 : v == 2 ? 2 : v ? 1 : 0; }
+static const char *SBDirOf(int v) { return v == 4 ? "partover/v4/" : v == 3 ? "partover/v3/" : v == 2 ? "partover/v2/" : v ? "partover/" : "partover/base/"; }
 static std::string SBPath(int v, const char *f) { return std::string(SBDirOf(v)) + f; }
-static UINT32 SBKey(UINT32 addr, int v) { return addr | (v == 3 ? 0xC0000000u : v == 2 ? 0x80000000u : v ? 0u : 0x40000000u); }
+static UINT32 SBKey(UINT32 addr, int v) { return addr | (v == 4 ? 0x20000000u : v == 3 ? 0xC0000000u : v == 2 ? 0x80000000u : v ? 0u : 0x40000000u); }
 // 12/20 (owner: 8 characters, link play too): the override is drawn only for a player whose slot chose Spikers Battle
 // (Model3.cpp g_sbSlot; on the select screen g_sbSelect for every character there). The slot is told by the node's
 // texture offset: slot s's costume place minus slot 0's (Real3D.cpp g_spkSlotTex; the page as a toggle).
@@ -751,7 +772,7 @@ static const std::vector<float> *FindPartOver(UINT32 addr, int variant = 1);
 // u32 n, then per triangle vertex of XXXXXX.bin its Spikers Battle vertex (byte offset in the part, -1 none).
 struct SBWeldRec { int body = 0, a = 0, b = 0; std::vector<UINT32> src, dst; };
 struct SBWeldSet { bool loaded = false; std::unordered_map<UINT32, UINT32> part; std::vector<SBWeldRec> recs; };
-static SBWeldSet s_sbWeld[4];
+static SBWeldSet s_sbWeld[5];
 static const SBWeldSet &SBWeldData(int variant)
 {
 	SBWeldSet &w = s_sbWeld[SBV(variant)];
@@ -895,123 +916,8 @@ static bool NodeLogSlotOffset(int tx, int ty, int page)
 #endif
 }
 
-void CNew3D::RenderFrame(void)
+void CNew3D::DrawFrame(bool los)
 {
-	{
-
-		s_nodeLogFrame++;
-#ifdef PONMI_DEV
-		s_nodeLogOn = ::g_texLog && s_nodeLogDone < 200 && (s_nodeLogFrame % 120) == 60;	// 12/20: more frames for the part dump
-#else
-		s_nodeLogOn = ::g_texLog && s_nodeLogDone < 6 && (s_nodeLogFrame % 600) == 300;
-#endif
-		if (s_nodeLogOn)
-		{
-			if (!s_nodeLog) s_nodeLog = fopen("nodelog.txt", "w");
-			if (!s_nodeLog) s_nodeLogOn = false;
-			else { fprintf(s_nodeLog, "=== frame %u\n", s_nodeLogFrame); s_nodeLogDone++; }
-		}
-		s_nodeDepth = 0;
-	}
-	{
-		std::lock_guard<std::mutex> guard(m_losMutex);
-		std::swap(m_losBack, m_losFront);
-		for (int i = 0; i < 4; i++) {
-			m_losBack->value[i] = 0;
-		}
-	}
-
-	// release any resources from last frame
-	m_polyBufferRam.clear();		// clear dynamic model memory buffer
-	m_nodes.clear();				// memory will grow during the object life time, that's fine, no need to shrink to fit
-	s_pendingDyn.clear();
-	s_sbDrawn.clear();
-	s_worldNode = -1;
-	m_modelMat.Release();			// would hope we wouldn't need this but no harm in checking
-	m_nodeAttribs.Reset();
-
-	if (m_blockCulling && !m_noWhiteFlash)		// block culling disables 3D rendering
-	{
-		if (m_aaTarget) {
-			glBindFramebuffer(GL_FRAMEBUFFER, m_aaTarget);		// if we have an AA target draw to it instead of the default back buffer
-		}
-
-		// clear screen to white
-		glClearColor(1.0f, 1.0f, 1.0f, 1.0f);
-		glClear(GL_COLOR_BUFFER_BIT);
-		
-		if (m_aaTarget) {
-			glBindFramebuffer(GL_FRAMEBUFFER, 0);
-		}
-
-		return;
-	}
-
-	RenderViewport(0x800000);						// build model structure
-	SBWeldPass();
-	ArenaPass();
-	if (g_satView.on && g_satView.vpLog)		// 11/20 satellite: which viewport is which (satvp.txt)
-	{
-		static FILE* f = fopen("satvp.txt", "w");
-		static unsigned frame = 0;
-		if (f && (++frame % 300) == 0)
-		{
-			fprintf(f, "=== frame %u inGame=%d\n", frame, (int)g_satView.inGame);
-			for (const auto& n : m_nodes)
-			{
-				const Viewport& v = n.viewport;
-				fprintf(f, "  vp#%u pri%d sel%d  x%.0f y%.0f w%.0f h%.0f  models=%u  L%.3f R%.3f B%.3f T%.3f\n", (unsigned)v.number, v.priority, v.select,
-					v.vpX, v.vpY, v.vpWidth, v.vpHeight, (unsigned)n.models.size(), v.angle_left, v.angle_right, v.angle_bottom, v.angle_top);
-			}
-			fflush(f);
-		}
-	}
-	
-	m_vbo.Bind(true);
-	m_vbo.BufferSubData(MAX_ROM_VERTS*sizeof(FVertex), m_polyBufferRam.size()*sizeof(FVertex), m_polyBufferRam.data());	// upload all the dynamic data to GPU in one go
-
-	if (!m_polyBufferRom.empty()) {
-
-		// sync rom memory with vbo
-		int romBytes	= (int)(m_polyBufferRom.size() * sizeof(FVertex));
-		int vboBytes	= m_vbo.GetSize();
-		int size		= romBytes - vboBytes;
-
-		if (size) {
-			//check we haven't blown up the memory buffers
-			//we will lose rom models for 1 frame if this happens, not the end of the world, as probably won't ever happen anyway
-			if (m_polyBufferRom.size() >= MAX_ROM_VERTS) {
-				m_polyBufferRom.clear();
-				m_romMap.clear();
-				m_vbo.Reset();
-			}
-			else {
-				m_vbo.AppendData(size, &m_polyBufferRom[vboBytes / sizeof(FVertex)]);
-			}
-		}
-	}
-
-	m_effectFrame++;
-
-	// the sun's shadows (R3DEffects.h): the map, before the scene that looks into it
-	m_shadowMapDrawn = false;
-	m_effects.UpdateMist(m_nodes, g_spkEyeMat[16] != 0 && IsRaining());
-	if (g_r3dEffects.shadows && g_r3dEffects.shadowStrength > 0.0f && g_spkEyeMat[16] != 0 && !R3DEffects::IsNight()) {
-		m_vbo.Bind(true);
-		m_shadowMapDrawn = m_effects.DrawShadowMap(m_nodes, s_worldNode, g_spkEyeMat, m_numPolyVerts == 4);
-	}
-
-	if (g_r3dEffects.wet && g_spkEyeMat[16] != 0 && R3DEffects::HasWetFloor()) {
-		m_vbo.Bind(true);
-		m_effects.DrawRoofMap(m_nodes, g_spkEyeMat, m_numPolyVerts == 4);
-	}
-	if (g_r3dEffects.water && g_spkEyeMat[16] != 0) {
-		m_effects.UpdateFlow(m_nodes, g_spkEyeMat, m_effectFrame);
-	}
-	if ((g_r3dEffects.lights || g_r3dEffects.haze) && g_spkEyeMat[16] != 0) {
-		m_effects.FindScenery(m_nodes, g_spkEyeMat, m_effectFrame);
-	}
-
 	// Our frame: cleared (with the translucent marker), then the fog layers if any, which only write the colour
 	m_r3dFrameBuffers.Bind(true);
 	glClear(GL_COLOR_BUFFER_BIT);
@@ -1039,7 +945,7 @@ void CNew3D::RenderFrame(void)
 
 			bool hasOverlay = RenderScene(pri, renderOverlay);
 
-			if (!renderOverlay) {
+			if (!renderOverlay && los) {
 				ProcessLos(pri);
 			}
 
@@ -1095,6 +1001,161 @@ void CNew3D::RenderFrame(void)
 			if (!hasOverlay) break;								// no high priority polys
 		}
 	}
+}
+
+void CNew3D::RenderFrame(void)
+{
+	{
+
+		s_nodeLogFrame++;
+#ifdef PONMI_DEV
+		s_nodeLogOn = ::g_texLog && s_nodeLogDone < 200 && (s_nodeLogFrame % 120) == 60;	// 12/20: more frames for the part dump
+#else
+		s_nodeLogOn = ::g_texLog && s_nodeLogDone < 6 && (s_nodeLogFrame % 600) == 300;
+#endif
+		if (s_nodeLogOn)
+		{
+			if (!s_nodeLog) s_nodeLog = fopen("nodelog.txt", "w");
+			if (!s_nodeLog) s_nodeLogOn = false;
+			else { fprintf(s_nodeLog, "=== frame %u\n", s_nodeLogFrame); s_nodeLogDone++; }
+		}
+		s_nodeDepth = 0;
+	}
+	{
+		std::lock_guard<std::mutex> guard(m_losMutex);
+		std::swap(m_losBack, m_losFront);
+		for (int i = 0; i < 4; i++) {
+			m_losBack->value[i] = 0;
+		}
+	}
+
+	// release any resources from last frame
+	m_polyBufferRam.clear();		// clear dynamic model memory buffer
+	m_roofModels.clear();
+	s_beside = false;
+	m_nodes.clear();				// memory will grow during the object life time, that's fine, no need to shrink to fit
+	s_pendingDyn.clear();
+	s_sbDrawn.clear();
+	s_worldNode = -1;
+	m_modelMat.Release();			// would hope we wouldn't need this but no harm in checking
+	m_nodeAttribs.Reset();
+
+	if (m_blockCulling && !m_noWhiteFlash)		// block culling disables 3D rendering
+	{
+		if (m_aaTarget) {
+			glBindFramebuffer(GL_FRAMEBUFFER, m_aaTarget);		// if we have an AA target draw to it instead of the default back buffer
+		}
+
+		// clear screen to white
+		glClearColor(1.0f, 1.0f, 1.0f, 1.0f);
+		glClear(GL_COLOR_BUFFER_BIT);
+		
+		if (m_aaTarget) {
+			glBindFramebuffer(GL_FRAMEBUFFER, 0);
+		}
+
+		return;
+	}
+
+	RenderViewport(0x800000);						// build model structure
+	SBWeldPass();
+	ArenaPass();
+	HalveMap();
+	if (g_satView.on && g_satView.vpLog)		// 11/20 satellite: which viewport is which (satvp.txt)
+	{
+		static FILE* f = fopen("satvp.txt", "w");
+		static unsigned frame = 0;
+		if (f && (++frame % 300) == 0)
+		{
+			fprintf(f, "=== frame %u inGame=%d\n", frame, (int)g_satView.inGame);
+			for (const auto& n : m_nodes)
+			{
+				const Viewport& v = n.viewport;
+				fprintf(f, "  vp#%u pri%d sel%d  x%.0f y%.0f w%.0f h%.0f  models=%u  L%.3f R%.3f B%.3f T%.3f\n", (unsigned)v.number, v.priority, v.select,
+					v.vpX, v.vpY, v.vpWidth, v.vpHeight, (unsigned)n.models.size(), v.angle_left, v.angle_right, v.angle_bottom, v.angle_top);
+			}
+			fflush(f);
+		}
+	}
+	
+	const bool effects = g_r3dEffects.shadows || g_r3dEffects.ao || g_r3dEffects.bloom || g_r3dEffects.water || g_r3dEffects.lights || g_r3dEffects.wet || g_r3dEffects.Finish();
+	if (effects) {
+		m_effects.BeginFrame();
+	}
+
+	m_vbo.Bind(true);
+	m_vbo.BufferSubData(MAX_ROM_VERTS*sizeof(FVertex), m_polyBufferRam.size()*sizeof(FVertex), m_polyBufferRam.data());	// upload all the dynamic data to GPU in one go
+
+	if (!m_polyBufferRom.empty()) {
+
+		// sync rom memory with vbo
+		int romBytes	= (int)(m_polyBufferRom.size() * sizeof(FVertex));
+		int vboBytes	= m_vbo.GetSize();
+		int size		= romBytes - vboBytes;
+
+		if (size) {
+			//check we haven't blown up the memory buffers
+			//we will lose rom models for 1 frame if this happens, not the end of the world, as probably won't ever happen anyway
+			if (m_polyBufferRom.size() >= MAX_ROM_VERTS) {
+				m_polyBufferRom.clear();
+				m_romMap.clear();
+				m_vbo.Reset();
+			}
+			else {
+				m_vbo.AppendData(size, &m_polyBufferRom[vboBytes / sizeof(FVertex)]);
+			}
+		}
+	}
+
+	m_effectFrame++;
+
+	// the sun's shadows (R3DEffects.h): the map, before the scene that looks into it
+	m_shadowMapDrawn = false;
+	if (g_r3dEffects.shadows || g_r3dEffects.Finish()) {
+		m_effects.UpdateMist(m_nodes, g_spkEyeMat[16] != 0 && IsRaining());
+	}
+	if (g_r3dEffects.shadows && g_r3dEffects.shadowStrength > 0.0f && g_spkEyeMat[16] != 0 && !R3DEffects::IsNight()) {
+		m_vbo.Bind(true);
+		m_shadowMapDrawn = m_effects.DrawShadowMap(m_nodes, m_roofModels, s_worldNode, g_spkEyeMat, m_numPolyVerts == 4);
+	}
+
+	m_roofShadows = false;
+	if (g_spkEyeMat[16] != 0 && s_worldNode >= 0 && R3DEffects::NeedsRoofMap()) {
+		const bool below = g_r3dEffects.shadows && g_r3dEffects.shadowStrength > 0.0f;
+		m_vbo.Bind(true);
+		m_effects.DrawRoofMap(m_nodes, m_roofModels, g_spkEyeMat, m_numPolyVerts == 4, below);
+		m_roofShadows = below && m_effects.RoofShadows();
+	}
+	if (g_r3dEffects.water && g_spkEyeMat[16] != 0) {
+		m_effects.UpdateFlow(m_nodes, g_spkEyeMat, m_effectFrame);
+	}
+	if ((g_r3dEffects.lights || g_r3dEffects.haze) && g_spkEyeMat[16] != 0) {
+		m_effects.FindScenery(m_nodes, g_spkEyeMat, m_effectFrame);
+	}
+
+	const bool demo = effects && g_r3dEffects.demo;
+	if (demo) {
+		// the right half of the picture, without the effects
+		const R3DEffectSettings settings = g_r3dEffects;
+		const bool shadowMap = m_shadowMapDrawn, roofShadows = m_roofShadows;
+		R3DEffectSettings none;
+		none.stage = settings.stage;
+		none.area = settings.area;
+		g_r3dEffects = none;
+		m_shadowMapDrawn = m_roofShadows = false;
+		DrawFrame(false);
+		m_effects.SaveHalf(m_r3dFrameBuffers.ColourTexture(), m_r3dFrameBuffers.MarkTexture(), m_aaTarget, m_r3dFrameBuffers.Width(), m_r3dFrameBuffers.Height());
+		glDisable(GL_DEPTH_TEST);
+		g_r3dEffects = settings;
+		m_shadowMapDrawn = shadowMap;
+		m_roofShadows = roofShadows;
+	}
+
+	DrawFrame(true);
+
+	if (demo) {
+		m_effects.RestoreHalf(m_r3dFrameBuffers.ColourTexture(), m_r3dFrameBuffers.MarkTexture(), m_aaTarget, m_r3dFrameBuffers.Width(), m_r3dFrameBuffers.Height());
+	}
 
 	m_r3dFrameBuffers.Unbind();
 
@@ -1103,6 +1164,9 @@ void CNew3D::RenderFrame(void)
 	}
 
 	m_r3dFrameBuffers.Draw();
+	if (demo) {
+		m_effects.DrawDivider(m_r3dFrameBuffers.Width(), m_r3dFrameBuffers.Height());
+	}
 
 	if (m_aaTarget) {
 		glBindFramebuffer(GL_FRAMEBUFFER, 0);
@@ -1233,6 +1297,14 @@ void CNew3D::UploadSBTextures()
 			m_textureBank[10 + b].UploadTextures(0, 0, 0, 2048, 1024);
 			m_textureBank[10 + b].UploadMipsFromLevel0();
 		}
+		for (int b = 0; b < 4 && !s_sbClothes3.empty(); b++)
+		{
+			const UINT16 *sheet = s_sbClothes3.data() + b * 2048 * 1024;
+			m_textureBank[14 + b].AttachMemory(sheet);
+			m_textureBank[14 + b].AttachMipMemory(sheet);
+			m_textureBank[14 + b].UploadTextures(0, 0, 0, 2048, 1024);
+			m_textureBank[14 + b].UploadMipsFromLevel0();
+		}
 	}
 }
 
@@ -1309,8 +1381,41 @@ void CNew3D::ArenaPass()
 	m_nodes[s_worldNode].models.push_back(m);
 }
 
+// a piece of the stage beside the picture, for the roof map only
+void CNew3D::DrawRoofModel(UINT32 modelAddr)
+{
+	const float *c = m_modelMat.currentMatrix;
+	for (int i = 0; i < 11; i++) if ((i & 3) != 3 && std::fabs(c[i] - g_spkEyeMat[i]) > 1e-3f) return;	// turned otherwise than the world
+	const UINT32* const data = IsVROMModel(modelAddr) ? TranslateModelAddress(modelAddr) : nullptr;
+	if (!data || IsDynamicModel((UINT32*)data)) return;
+	Model m;
+	m.dynamic = false;
+	memcpy(m.modelMat, c, sizeof(m.modelMat));
+	m.scale = m_nodeAttribs.currentModelScale;
+	m.alpha = m_nodeAttribs.currentModelAlpha;
+	auto& cached = m_romMap[modelAddr];
+	if (!cached) {
+		cached = std::make_shared<std::vector<Mesh>>();
+		m.meshes = cached;
+		CacheModel(&m, data);
+	}
+	m.meshes = m_romMap[modelAddr];
+	m_roofModels.push_back(m);
+}
+
+// 12/28 (owner): the first aid boxes and the special stocks shine
+static bool IsShiningItem(UINT32 a) { return a == 0x63DA89 || a == 0x63D55C /* the red one */ || a == 0x5AAEE8 || a == 0x5AB62B; }
+
+// 12/29 (owner: "make hell's cauldron glow"): the opera's hell, the pool, its bowl and the ring of flames (the red rock among them is
+// not hot, the shader goes by the colour)
+static bool IsLava(UINT32 a) { return a >= 0x5D8ED8 && a <= 0x5DABC6; }
+
+// 12/28 (owner: "the punching bag hangs too high"): the hall's bag is drawn this much lower in the arena, as its gallows (make_arena.py BAG)
+static const float ARENA_BAG_DOWN = 1.4f;
+
 bool CNew3D::DrawModel(UINT32 modelAddr)
 {
+	if (s_beside) { DrawRoofModel(modelAddr); return true; }
 	if (g_sel8On && modelAddr == 0x4B2785) return true;	// 12/22: the game's own select frame (our 8 faces have Spikers Battle's red one)
 	if (g_modelColorLog) ModelColorLog(modelAddr & 0xFFFFFF, TranslateModelAddress(modelAddr), m_polyRAM, m_colorTableAddr, m_nodeAttribs.currentTexOffsetX, m_nodeAttribs.currentTexOffsetY, m_nodeAttribs.currentPage);
 	bool cached = false;
@@ -1372,6 +1477,11 @@ bool CNew3D::DrawModel(UINT32 modelAddr)
 		m_nodes.back().models.pop_back();
 		return true;
 	}
+	if (g_arenaNow && s_worldVp && (modelAddr == 0x6E79F2 || modelAddr == 0x6E7A09))	// 12/28 (owner): the pendulum of the clock that went with the hall
+	{
+		m_nodes.back().models.pop_back();
+		return true;
+	}
 	if (g_arenaNow && s_worldVp && !g_spkEyeCap && modelAddr >= 0x6E2000 && modelAddr < 0x6E5000 && arenaOff[0] > g_arena.cut[0] && arenaOff[0] < g_arena.cut[3]
 	    && arenaOff[2] > g_arena.cut[2] && arenaOff[2] < g_arena.cut[5])	// the four rooms' doors
 	{
@@ -1388,7 +1498,7 @@ bool CNew3D::DrawModel(UINT32 modelAddr)
 			if (modelAddr == a) { m_nodes.back().models.pop_back(); return true; }
 		arenaMap = modelAddr == 0x69FDE6 || modelAddr == 0x6EDE0C || modelAddr == 0x6F0794;
 	}
-	const UINT32 cacheKey = arenaCut || arenaMap ? (modelAddr | 0x04000000u) : icon ? (modelAddr | (iconN >= 8 ? 0x30000000u : iconN >= 4 ? 0x10000000u : 0x20000000u)) : sbHere ? (modelAddr | (sbVar == 3 ? 0xD0000000u : sbVar == 2 ? 0xC0000000u : sbVar ? 0x80000000u : 0x40000000u)) : modelAddr;	// 12/22: set 2 its own (Raphael drew Alberto's cached head)
+	const UINT32 cacheKey = arenaCut || arenaMap ? (modelAddr | 0x04000000u) : icon ? (modelAddr | (iconN >= 12 ? 0x50000000u : iconN >= 8 ? 0x30000000u : iconN >= 4 ? 0x10000000u : 0x20000000u)) : sbHere ? (modelAddr | (sbVar == 4 ? 0xE0000000u : sbVar == 3 ? 0xD0000000u : sbVar == 2 ? 0xC0000000u : sbVar ? 0x80000000u : 0x40000000u)) : modelAddr;	// 12/22: set 2 its own (Raphael drew Alberto's cached head)
 	if (IsVROMModel(modelAddr) && !IsDynamicModel((UINT32*)modelAddress)) {
 
 		// try to find meshes in the rom cache
@@ -1413,6 +1523,11 @@ bool CNew3D::DrawModel(UINT32 modelAddr)
 	for (int i = 0; i < 16; i++) {
 		m->modelMat[i] = m_modelMat.currentMatrix[i];
 	}
+	if (g_arenaNow && s_worldVp && g_spkEyeMat[16] != 0 && modelAddr >= 0x67FD00 && modelAddr < 0x681300) {	// the bag and its straps
+		for (int i = 0; i < 3; i++) m->modelMat[12 + i] -= g_spkEyeMat[4 + i] * ARENA_BAG_DOWN;
+	}
+	m->shines = s_worldVp && (g_r3dEffects.bloom || g_r3dEffects.lights) && IsShiningItem(modelAddr);
+	m->lava = s_worldVp && (g_r3dEffects.bloom || g_r3dEffects.lights) && IsLava(modelAddr);
 
 	// update texture offsets
 	m->textureOffsetX	= m_nodeAttribs.currentTexOffsetX;
@@ -1717,7 +1832,14 @@ void CNew3D::DescendCullingNode(UINT32 addr)
 		        (m_nodeAttribs.currentDisableCulling || (!outsideFrustum && (noLodTable || LODscale >= lod[3].deleteSize))) ? "" : "  SKIPPED");
 	s_nodeDepth++;
 
-	if (m_nodeAttribs.currentDisableCulling || (!outsideFrustum && (noLodTable || LODscale >= lod[3].deleteSize))) {
+	// 12/28: a ceiling beside the picture still is the roof over what is in it (around the camera, as far as the map goes)
+	const bool wasBeside = s_beside;
+	if (outsideFrustum && !m_nodeAttribs.currentDisableCulling && s_worldVp && !g_spkEyeCap && g_spkEyeMat[16] != 0 && !g_arenaNow && R3DEffects::NeedsRoofMap()
+	    && std::hypot(x, y, z + 20.0f) < 48.0f + fCullRadius) {
+		s_beside = true;
+	}
+
+	if (m_nodeAttribs.currentDisableCulling || ((!outsideFrustum || s_beside) && (noLodTable || LODscale >= lod[3].deleteSize))) {
 
 		// Descend down first link
 		if ((node[0x00] & 0x08))	// 4-element LOD table
@@ -1774,6 +1896,7 @@ void CNew3D::DescendCullingNode(UINT32 addr)
 
 	}
 
+	s_beside = wasBeside;
 	s_nodeDepth--;
 	m_modelMat.PopMatrix();
 
@@ -2621,7 +2744,7 @@ void CNew3D::CacheModel(Model *m, const UINT32 *data)
 					nm.x = ti[0]; nm.y = ti[1] & 1023; nm.width = ti[2]; nm.height = ti[3]; nm.format = ti[4];
 					nm.page = ti[1] >= 1024 ? 5 : 4;
 					const auto cl = s_sbClothesAt.find(tex & 0xFFFF);
-					if (cl != s_sbClothesAt.end()) { nm.page = cl->second.second >= 1024 ? 10 : 6; nm.x = cl->second.first; nm.y = cl->second.second & 1023; }	// clothes: 8 colours
+					if (cl != s_sbClothesAt.end()) { nm.page = cl->second.second >= 2048 ? 14 : cl->second.second >= 1024 ? 10 : 6; nm.x = cl->second.first; nm.y = cl->second.second & 1023; }	// clothes: 8 colours
 					nm.inverted = false;
 					nm.wrapModeU = nm.wrapModeV = Mesh::TexWrapMode::repeat;
 					if (tex & 0x10000) { nm.textureAlpha = true; nm.alphaTest = true; }
@@ -2720,7 +2843,7 @@ void CNew3D::CacheModel(Model *m, const UINT32 *data)
 // used for Shenlong's queue only.
 struct SBBraidDef { int body = -1, nchain = 0, nnode = 0, nseg = 0, flags = 0, anchorName = 2; float damp = 0, pull = 0, decay = 0, momoDy = 0; std::vector<float> anchor, node; int coll = 0; std::vector<float> cdata; };	// coll: SBCollide
 struct SBBraidSet { bool loaded = false; std::vector<SBBraidDef> defs; std::unordered_map<UINT32, std::array<float, 3>> partC; };
-static SBBraidSet s_sbBraid[4];
+static SBBraidSet s_sbBraid[5];
 static const SBBraidSet &SBBraidData(int variant)
 {
 	SBBraidSet &b = s_sbBraid[SBV(variant)];
@@ -2969,7 +3092,7 @@ static void SBPipe(const SBBraidDef &bd, SBBraidState &st, bool reset, float sc,
 static const float *SBSkelK(int variant, int body)
 {
 	static std::unordered_map<int, std::shared_ptr<std::array<float, 66>>> s_k;
-	const int key = body * 4 + SBV(variant);
+	const int key = body * 8 + SBV(variant);
 	auto it = s_k.find(key);
 	if (it == s_k.end())
 	{
@@ -2986,6 +3109,204 @@ static const float *SBSkelK(int variant, int body)
 		it = s_k.emplace(key, k).first;
 	}
 	return it->second ? it->second->data() : nullptr;
+}
+
+// 12/29 (owner: Akemi's own model): partover/v4/sbskin_3.bin, one skin over all the bones: 'SKN1', u32 vertices, u32 groups;
+// 2 hanging chains (u32 the head's axis their level follows, u32 nodes, 3 x point in the head's frame: the fixed root, then the
+// nodes); vertices: u v, then 4 x (our part name or 19 20 21 = the chains' nodes, weight, position, normal in that one's frame);
+// groups: u32 kind (0 always, 1 / 2 the hands nm 14 / 13), u32 shape (0 fist, 1, 2 open), u32 n, n x (texture | flags, 3 vertices)
+struct SBSkin
+{
+	struct Chain { UINT32 axis = 0, n = 0; float p[3][3] = {}; } chain[2];
+	struct Group { UINT32 kind = 0, shape = 0; std::vector<int> t; };
+	std::vector<std::array<float, 34>> v;
+	std::vector<Group> g;
+};
+static const SBSkin *FindSkin(int variant, int body)
+{
+	static std::unordered_map<int, std::shared_ptr<SBSkin>> s_all;
+	const int key = body * 8 + SBV(variant);
+	auto it = s_all.find(key);
+	if (it == s_all.end())
+	{
+		std::shared_ptr<SBSkin> s;
+		char name[64];
+		sprintf(name, "%ssbskin_%d.bin", SBDirOf(variant), body);
+		if (FILE *f = variant == 4 ? SBFile(name) : nullptr)
+		{
+			LoadSBTextures();
+			UINT32 h[3] = {};
+			bool ok = s_skinTexBase >= 0 && fread(h, 4, 3, f) == 3 && h[0] == 0x314E4B53 && h[1] < 65536 && h[2] < 64;
+			s = std::make_shared<SBSkin>();
+			for (auto &c : s->chain) ok = ok && fread(&c.axis, 4, 2, f) == 2 && fread(c.p, 4, 9, f) == 9 && c.axis < 3 && c.n >= 2 && c.n <= 3;
+			if (ok) { s->v.resize(h[1]); ok = fread(s->v.data(), sizeof(s->v[0]), h[1], f) == h[1]; }
+			for (UINT32 i = 0; ok && i < h[2]; i++)
+			{
+				UINT32 e[3]; SBSkin::Group g;
+				ok = fread(e, 4, 3, f) == 3 && e[2] < 65536;
+				if (!ok) break;
+				g.kind = e[0]; g.shape = e[1]; g.t.resize((size_t) e[2] * 4);
+				ok = fread(g.t.data(), 4, g.t.size(), f) == g.t.size();
+				for (size_t k = 0; ok && k < g.t.size(); k++) if (k % 4) ok = g.t[k] >= 0 && (size_t) g.t[k] < s->v.size();
+				s->g.push_back(std::move(g));
+			}
+			if (!ok) s.reset();
+			fclose(f);
+			fprintf(stderr, "sbskin %s: %u vertices, %u groups\n", name, s ? (unsigned) s->v.size() : 0, s ? (unsigned) s->g.size() : 0); fflush(stderr);
+		}
+		it = s_all.emplace(key, s).first;
+	}
+	return it->second.get();
+}
+struct SBSkinState { float rel[19][16] = {}; bool known[19] = {}; UINT64 frame = 0; float eye[16] = {}; float pos[2][3][3] = {}, vel[2][3][3] = {}; };
+static SBSkinState s_sbSkinState[8];
+// The skin's triangles as partover floats in the frame "to", from the bones' frames (view space); has: which of 0-18 there are
+static bool SBSkinTriangles(const SBSkin &S, int slot, const float (*bone)[16], const bool *has, const float *to, std::vector<float> &out)
+{
+	static const int up[19] = { -1, 0, 1, 0, 0, 3, 4, 5, 6, 1, 1, 9, 10, 11, 12, 7, 8, 1, 1 };	// a bone the distant figures lack: the one before it
+	float iT[16], M[22][16];
+	SBSkinState &st = s_sbSkinState[slot & 7];
+	if (!Invert4(to, iT)) return false;
+	// The game leaves out parts outside the picture: such a bone stands to its neighbour as it last did
+	static float s_rel[19][16];
+	static bool s_known[19] = {};
+	bool ok[19];
+	for (int nm = 0; nm < 19; nm++) { ok[nm] = has[nm]; if (ok[nm]) memcpy(M[nm], bone[nm], sizeof(M[nm])); }
+	for (int nm = 1; nm < 19; nm++)
+	{
+		float iU[16];
+		if (!ok[nm] || !ok[up[nm]] || !Invert4(M[up[nm]], iU)) continue;
+		Mul4(iU, M[nm], st.rel[nm]); memcpy(s_rel[nm], st.rel[nm], sizeof(s_rel[nm]));
+		st.known[nm] = s_known[nm] = true;
+	}
+	for (int pass = 0; pass < 6; pass++)	// first towards the hip, then out to the ends
+		for (int nm = 1; nm < 19; nm++)
+		{
+			const int u = up[nm];
+			const float *rel = st.known[nm] ? st.rel[nm] : s_known[nm] ? s_rel[nm] : nullptr;
+			float iR[16];
+			if (ok[nm] == ok[u]) continue;
+			if (ok[u]) { if (rel) Mul4(M[u], rel, M[nm]); else memcpy(M[nm], M[u], sizeof(M[nm])); ok[nm] = true; }
+			else if (rel && Invert4(rel, iR)) { Mul4(M[nm], iR, M[u]); ok[u] = true; }
+		}
+	for (int nm = 0; nm < 19; nm++) if (!ok[nm]) return false;
+	const float *H = M[2], sc = std::sqrt(H[0] * H[0] + H[1] * H[1] + H[2] * H[2]);
+	float iE[16], cam[16], iC[16];
+	static const float s_still[16] = { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };	// the character select: a camera that stands still
+	const float *eye = g_spkEyeMat[16] != 0 ? (const float *) g_spkEyeMat : s_still;
+	bool reset = st.frame + 1 != s_sbFrame || !Invert4(st.eye, iE);
+	if (!reset) Mul4(eye, iE, cam);
+	const bool chest = Invert4(M[1], iC);
+	for (int c = 0; c < 2; c++)
+	{
+		const SBSkin::Chain &C = S.chain[c];
+		float len[3] = {}, rest[3][3];
+		for (UINT32 i = 0; i < C.n; i++)
+		{
+			Pt4(H, C.p[i], rest[i]);
+			if (i) for (int j = 0; j < 3; j++) len[i] += (C.p[i][j] - C.p[i - 1][j]) * (C.p[i][j] - C.p[i - 1][j]);
+			len[i] = std::sqrt(len[i]) * sc;
+		}
+		if (!reset)	// what was kept follows the camera's own move
+			for (UINT32 i = 0; i < C.n; i++)
+			{
+				float q[3]; const float *V = st.vel[c][i];
+				Pt4(cam, st.pos[c][i], q); memcpy(st.pos[c][i], q, sizeof(q));
+				for (int r = 0; r < 3; r++) q[r] = cam[r] * V[0] + cam[4 + r] * V[1] + cam[8 + r] * V[2];
+				memcpy(st.vel[c][i], q, sizeof(q));
+				if (!std::isfinite(st.pos[c][i][0] + st.pos[c][i][1] + st.pos[c][i][2] + q[0] + q[1] + q[2])) reset = true;
+			}
+		float d2 = 0;
+		for (int j = 0; j < 3; j++) d2 += (rest[0][j] - st.pos[c][0][j]) * (rest[0][j] - st.pos[c][0][j]);
+		if (reset || d2 > 0.25f * sc * sc) { memcpy(st.pos[c], rest, sizeof(rest)); memset(st.vel[c], 0, sizeof(st.vel[c])); }
+		memcpy(st.pos[c][0], rest[0], sizeof(rest[0]));
+		for (UINT32 i = 1; i < C.n; i++)
+		{
+			float *P = st.pos[c][i], *V = st.vel[c][i]; const float *Q = st.pos[c][i - 1];
+			float p[3], d[3], l[3];
+			const float *Y = &eye[4], yl = std::sqrt(Y[0] * Y[0] + Y[1] * Y[1] + Y[2] * Y[2]);
+			for (int j = 0; j < 3; j++) p[j] = P[j] + V[j] * 0.90f - (yl > 0 ? Y[j] / yl * 0.0110f * sc : 0.0f);
+			for (int j = 0; j < 3; j++) p[j] = p[j] * 0.95f + rest[i][j] * 0.05f;
+			if (chest)	// not into the neck and the back
+			{
+				Pt4(iC, p, l);
+				if (c == 0 && l[1] < 0.13f) { l[1] = 0.13f; Pt4(M[1], l, p); }
+			}
+			float hc[3];	// nor into the head: a ball of 13 cm, and no farther than 60 degrees from where the hair is tied
+			const float hp[3] = { 0.0f, 0.0f, 0.13f }, hr = 0.13f * sc;
+			Pt4(H, hp, hc);
+			for (int j = 0; j < 3; j++) d[j] = p[j] - hc[j];
+			const float hd = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+			if (hd > 1e-9f && hd < hr) for (int j = 0; j < 3; j++) p[j] = hc[j] + d[j] / hd * hr;
+			for (int j = 0; j < 3; j++) { d[j] = p[j] - Q[j]; l[j] = (rest[i][j] - rest[i - 1][j]) / len[i]; }
+			float dl = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+			if (dl > 1e-9f)
+			{
+				for (int j = 0; j < 3; j++) d[j] /= dl;
+				const float along = d[0] * l[0] + d[1] * l[1] + d[2] * l[2];
+				if (along < 0.5f)
+				{
+					float s[3];
+					for (int j = 0; j < 3; j++) s[j] = d[j] - along * l[j];
+					const float sl = std::sqrt(s[0] * s[0] + s[1] * s[1] + s[2] * s[2]);
+					for (int j = 0; j < 3; j++) d[j] = 0.5f * l[j] + (sl > 1e-6f ? 0.8660254f * s[j] / sl : 0.0f);
+				}
+				for (int j = 0; j < 3; j++) p[j] = Q[j] + d[j] * len[i];
+			}
+			for (int j = 0; j < 3; j++) { V[j] = p[j] - P[j]; P[j] = p[j]; }
+		}
+		// the nodes' frames: x along the chain, y as level with the head's axis as it can be
+		for (UINT32 i = 1; i < C.n; i++)
+		{
+			const UINT32 a = i + 1 < C.n ? i : i - 1;
+			float x[3], y[3], z[3], r[3];
+			for (int j = 0; j < 3; j++) { x[j] = st.pos[c][a + 1][j] - st.pos[c][a][j]; r[j] = H[C.axis * 4 + j]; }
+			auto unit = [](float *v) { const float l = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]); if (l > 1e-12f) for (int j = 0; j < 3; j++) v[j] /= l; };
+			auto cross = [](const float *a, const float *b, float *o) { o[0] = a[1] * b[2] - a[2] * b[1]; o[1] = a[2] * b[0] - a[0] * b[2]; o[2] = a[0] * b[1] - a[1] * b[0]; };
+			unit(x); cross(x, r, z); unit(z); cross(z, x, y);
+			float *m = M[c == 0 ? 18 + i : 21];
+			for (int j = 0; j < 3; j++) { m[j] = x[j] * sc; m[4 + j] = y[j] * sc; m[8 + j] = z[j] * sc; m[12 + j] = st.pos[c][i][j]; }
+			m[3] = m[7] = m[11] = 0; m[15] = 1;
+		}
+	}
+	st.frame = s_sbFrame; memcpy(st.eye, eye, sizeof(st.eye));
+	float R[22][16];
+	for (int i = 0; i < 22; i++) Mul4(iT, M[i], R[i]);
+	static std::vector<std::array<float, 8>> s_v;
+	s_v.resize(S.v.size());
+	for (size_t k = 0; k < S.v.size(); k++)
+	{
+		const auto &v = S.v[k]; auto &o = s_v[k];
+		o = { 0, 0, 0, 0, 0, 0, v[0], v[1] };
+		for (int b = 0; b < 4; b++)
+		{
+			const float *e = &v[2 + b * 8]; const int nm = (int) e[0]; const float w = e[1];
+			if (nm < 0 || nm >= 22 || w <= 0) continue;
+			const float *m = R[nm];
+			for (int r = 0; r < 3; r++)
+			{
+				o[r] += w * (m[r] * e[2] + m[4 + r] * e[3] + m[8 + r] * e[4] + m[12 + r]);
+				o[3 + r] += w * (m[r] * e[5] + m[4 + r] * e[6] + m[8 + r] * e[7]);
+			}
+		}
+		const float l = std::sqrt(o[3] * o[3] + o[4] * o[4] + o[5] * o[5]);
+		if (l > 0) for (int j = 3; j < 6; j++) o[j] /= l;
+	}
+	out.clear();
+	for (const auto &g : S.g)
+	{
+		if (g.kind)	// the hands' shapes come as 12 steps from the fist to the open hand
+		{
+			const int v = g_sbHand[slot & 7][g.kind - 1], step = v < 0 || (v & 0x100) ? 0 : v & 0xFF;
+			if (g.shape != (step < 3 ? 0u : step < 8 ? 1u : 2u)) continue;
+		}
+		for (size_t k = 0; k + 4 <= g.t.size(); k += 4)
+		{
+			out.push_back((float) (g.t[k] + s_skinTexBase));
+			for (int j = 1; j < 4; j++) out.insert(out.end(), s_v[g.t[k + j]].begin(), s_v[g.t[k + j]].end());
+		}
+	}
+	return !out.empty();
 }
 
 // 12/21 (owner, 8 linked: a gap at the four new characters' shoulders): the levels of detail that play with many players
@@ -3151,6 +3472,40 @@ void CNew3D::SBWeldPass()
 					Pt4(newF[p], o, &newF[c][12]);
 				}
 				done[c] = true;
+			}
+			if (const SBSkin *skin = FindSkin(variant, body))	// 12/29: one skin in place of all the parts
+			{
+				for (int nm = 0; nm < 19; nm++)	// cut off from the hip by a part outside the picture: as the game has it
+					if (has[nm] && !done[nm]) { memcpy(newF[nm], oldF[nm], sizeof(newF[nm])); done[nm] = true; }
+				int anchor = -1;	// the part whose place in the picture's list the skin takes
+				for (int nm : { 1, 0, 2, 3, 4, 9, 10, 17, 18, 5, 6, 11, 12, 13, 14, 7, 8, 15, 16 }) if (byName[nm] >= 0 && done[nm]) { anchor = byName[nm]; break; }
+				const SBDrawn &b = s_sbDrawn[anchor >= 0 ? anchor : 0];
+				float at[16];
+				memcpy(at, m_nodes[b.node].models[b.model].modelMat, sizeof(at));
+				static std::vector<float> s_t;
+				if (anchor >= 0 && SBSkinTriangles(*skin, slot, newF, done, at, s_t))
+				{
+					static const auto s_none = std::make_shared<std::vector<Mesh>>();
+					Model &m = m_nodes[b.node].models[b.model];
+					m.meshes = std::make_shared<std::vector<Mesh>>();
+					m.dynamic = true;
+					s_partOverCur = &s_t;
+					CacheModel(&m, b.data);
+					s_partOverCur = nullptr;
+					for (size_t i = 0; i < s_sbDrawn.size(); i++)
+					{
+						const SBDrawn &e = s_sbDrawn[i];
+						if ((int) i == anchor || e.slot != slot || e.variant != variant) continue;
+						auto it = W.part.find(e.addr);
+						if (it == W.part.end()) continue;
+						Model &o = m_nodes[e.node].models[e.model];
+						const bool copy = (it->second & 255) == 1;	// the trunk drawn a second time: the same skin
+						o.meshes = copy ? m.meshes : s_none;
+						o.dynamic = true;
+						if (copy) memcpy(o.modelMat, at, sizeof(at));
+					}
+					continue;
+				}
 			}
 			static FILE *pl = DevEnv("PONMI_PLACELOG") ? fopen("placelog.txt", "w") : nullptr;	// TEMP 12/22: each part's joint: the game's place and ours
 			if (pl && (s_sbFrame % 30) == 0)
@@ -3486,11 +3841,11 @@ void CNew3D::SBWeldPass()
 		// 12/22 (owner: SB's hands open and close): the hand's shape from Spikers Battle's grip (Model3.cpp SBGripTick): the Spikeout
 		// hand model whose partover holds that shape (partover/sbhand.bin, spkrbtl_work/mkhand.py), at its own origin
 		UINT32 subst[32] = {};
-		if (variant >= 1 && variant <= 3 && body >= 0 && body < 4)	// 12/22: the third set too
+		if (variant >= 1 && variant <= 4 && body >= 0 && body < 4)	// 12/22: the third set too
 		{
 			struct HandTab { bool ok = false; std::vector<UINT32> k[4][2]; UINT32 gf[4][2] = {}; };
-			static HandTab s_ht[3];
-			static bool s_hls[3] = {};
+			static HandTab s_ht[4];
+			static bool s_hls[4] = {};
 			HandTab &s_h = s_ht[variant - 1];
 			bool &s_hl = s_hls[variant - 1];
 			if (!s_hl)
@@ -3641,6 +3996,25 @@ float g_spkMainVp[9] = { 0 };
 float g_spkEyeMat[17] = { 0 };   // 12/05: the main 3D world's world -> eye matrix (column major), [16] = 1 once set
 float g_spkEyeVp[9] = { 0 };     // its g_spkMainVp
 
+// 12/29 (owner): the map at the bottom right at half the size, its faces and S / G signs with it. The map has a whole-screen
+// viewport of priority 3 to itself; the stage's arc at the top has others (184 and 180 across), which are not there while
+// the map is explained on the whole screen before an area - it stays as it is there.
+void CNew3D::HalveMap(void)
+{
+	if (!g_allyList.on) return;
+	bool play = false;
+	for (const auto &n : m_nodes) play = play || (n.viewport.priority == 3 && n.viewport.vpX > 0 && !n.models.empty());
+	if (!play) return;
+	for (auto &n : m_nodes)
+	{
+		Viewport &v = n.viewport;
+		if (v.priority != 3) continue;
+		if (v.vpX == 0 && v.vpY == 0 && v.vpWidth >= 495 && v.vpHeight >= 383) v.half = 1;
+		else if (v.vpX >= 248 && v.vpY >= 192) v.half = 2;	// the opera's: a viewport of its own, inside the gold frame
+		else if (v.vpX > 0 && v.vpX + v.vpWidth < 400 && v.vpY == 0 && v.vpHeight < 200) v.half = 3;	// the charge meter under TIME
+	}
+}
+
 void CNew3D::CalcViewport(Viewport* vp)
 {
 	float l = vp->angle_left;	// we need to calc the shape of the projection frustum for culling
@@ -3702,6 +4076,19 @@ void CNew3D::CalcViewport(Viewport* vp)
 			float sv[9] = { l, r, b, t, (float) vp->x, (float) vp->y, (float) vp->width, (float) vp->height, 1.0f };
 			memcpy(g_spkMainVp, sv, sizeof(sv));
 		}
+	}
+
+	if (vp->half == 1)	// 12/29: the map (HalveMap): the picture's bottom right corner stays
+	{
+		const float c = m_wideScreen ? ((float)m_totalXRes / (float)m_totalYRes) / ((float)m_xRes / (float)m_yRes) : 1.0f, k = 1.0f / kMiniScale;
+		vp->projectionMatrix.LoadIdentity();
+		vp->projectionMatrix.FrustumRZ(r + (l * c - r) * k, r + (r * c - r) * k, b, b + (t - b) * k, NEAR_PLANE);
+	}
+	else if (vp->half >= 2)	// (3: the middle of the top edge stays)
+	{
+		const float x1 = m_xOffs + m_xRatio * (vp->half == 3 ? 248.0f : 496.0f), y0 = m_yOffs + (vp->half == 3 ? m_yRatio * 384.0f : m_yRatio * (384.0f - kFrameY));
+		vp->x = (int)(x1 + (vp->x - x1) * kMiniScale + 0.5f); vp->y = (int)(y0 + (vp->y - y0) * kMiniScale + 0.5f);
+		vp->width = (int)(vp->width * kMiniScale + 0.5f); vp->height = (int)(vp->height * kMiniScale + 0.5f);
 	}
 }
 

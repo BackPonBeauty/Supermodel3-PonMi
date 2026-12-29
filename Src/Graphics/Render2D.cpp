@@ -287,7 +287,19 @@
 
 #include "DevEnv.h"
 #include "Model3/SBPack.h"
+#include "Model3/SBTeam.h"
 #include "Render2D.h"
+#include "AllyList.h"
+#define STB_TRUETYPE_IMPLEMENTATION
+#define STBTT_STATIC
+#if defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
+#endif
+#include "Pkgs/imgui/imstb_truetype.h"
+#if defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
 #include <algorithm>
 
 #include "Supermodel.h"
@@ -651,9 +663,9 @@ bool CRender2D::Sel8Available(void)
 		if (FILE *f = SBFile("partover/sel8.bin"))
 		{
 			char id[4]; unsigned h[3];
-			if (fread(id, 1, 4, f) == 4 && !memcmp(id, "SEL8", 4) && fread(h, 4, 3, f) == 3 && h[2] == 47 && h[0] <= 4096 && h[1] <= 4096)
+			if (fread(id, 1, 4, f) == 4 && !memcmp(id, "SEL8", 4) && fread(h, 4, 3, f) == 3 && h[2] == 51 && h[0] <= 4096 && h[1] <= 4096)
 			{
-				m_sel8W = (int)h[0]; m_sel8H = (int)h[1]; m_sel8Rect.resize(47 * 4); m_sel8Px.resize((size_t)h[0] * h[1] * 4);
+				m_sel8W = (int)h[0]; m_sel8H = (int)h[1]; m_sel8Rect.resize(51 * 4); m_sel8Px.resize((size_t)h[0] * h[1] * 4);
 				if (fread(m_sel8Rect.data(), 4, m_sel8Rect.size(), f) == m_sel8Rect.size() && fread(m_sel8Px.data(), 1, m_sel8Px.size(), f) == m_sel8Px.size()) m_sel8State = 1;
 			}
 			fclose(f);
@@ -674,8 +686,9 @@ bool CRender2D::AiFacesAvailable(void)
 			unsigned char *px = stbi_load(path, &w, &h, &n, 4);
 			stbi_set_flip_vertically_on_load(true);   // (as the other pictures have it)
 			if (!px) continue;
-			if (w == 1600 && h == 1112)
+			if ((w == 1600 || w == 1800) && h == 1112)	// 12/29: a ninth column (Junior, Akemi) if the picture has it
 			{
+				m_aiCols = w / 200;
 				glGenTextures(1, &m_aiTex); glBindTexture(GL_TEXTURE_2D, m_aiTex);
 				glPixelStorei(GL_UNPACK_ROW_LENGTH, 0); glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
 				glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
@@ -705,8 +718,9 @@ bool CRender2D::AiTeamAvailable(void)
 			unsigned char *px = stbi_load(path, &w, &h, &n, 4);
 			stbi_set_flip_vertically_on_load(true);   // (as the other pictures have it)
 			if (!px) continue;
-			if (w == 3328 && h == 3360)
+			if ((w == 3328 || w == 3744) && h == 3360)
 			{
+				m_aiTeamCols = w / 416;
 				glGenTextures(1, &m_aiTeamTex); glBindTexture(GL_TEXTURE_2D, m_aiTeamTex);
 				glPixelStorei(GL_UNPACK_ROW_LENGTH, 0); glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
 				glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
@@ -740,12 +754,12 @@ void CRender2D::DrawAiTeam(bool wide)
 	auto quad = [&](float x, float y, float w, float h, float sx, float sy, float sw, float sh)
 	{
 		glUniform4f(m_sel8U[0], x / 248.0f - 1.0f, 1.0f - y / 192.0f, (x + w) / 248.0f - 1.0f, 1.0f - (y + h) / 192.0f);
-		glUniform4f(m_sel8U[1], (sx + 0.5f) / 3328.0f, (sy + 0.5f) / 3360.0f, (sx + sw - 0.5f) / 3328.0f, (sy + sh - 0.5f) / 3360.0f);
+		glUniform4f(m_sel8U[1], (sx + 0.5f) / (m_aiTeamCols * 416.0f), (sy + 0.5f) / 3360.0f, (sx + sw - 0.5f) / (m_aiTeamCols * 416.0f), (sy + sh - 0.5f) / 3360.0f);
 		glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 	};
 	for (int i = 0; i < m_aiTeamN; i++)
 	{
-		const AiPic &p = m_aiPic[i]; const float cx = (p.cell % 8) * 416.0f, cy = (float)(p.cell / 8);
+		const AiPic &p = m_aiPic[i]; const float cx = Sel8Col(p.cell) * 416.0f, cy = (float) Sel8Row(p.cell);
 		if (p.cell < 0) { quad(p.x, p.y, p.w, p.h, 416, 2592, 164, 768); continue; }	// the "&" on its white
 		if (p.body)
 		{
@@ -764,19 +778,171 @@ void CRender2D::DrawAiTeam(bool wide)
 	if (m_aaTarget) glBindFramebuffer(GL_FRAMEBUFFER, 0);
 }
 
+void CRender2D::SetMini(int parts, const uint32_t *px, const int (*at)[2], int n, float r, float g, float b)
+{
+	m_miniParts = parts; m_miniN = parts ? std::min(n, 8) : 0;
+	if (parts) m_miniPx.assign(px, px + 496 * 384);
+	for (int i = 0; i < m_miniN; i++) { m_miniAt[i][0] = at[i][0]; m_miniAt[i][1] = at[i][1]; }
+	m_miniOff[0] = r; m_miniOff[1] = g; m_miniOff[2] = b;
+}
+
+// a picture with a black edge from how much of each pixel is inside (0-255), white inside
+static GLuint MiniTexture(const std::vector<unsigned char> &in, int w, int h, int edge)
+{
+	std::vector<unsigned char> px(w * h * 4);
+	for (int y = 0; y < h; y++)
+		for (int x = 0; x < w; x++)
+		{
+			int o = 0;
+			for (int j = std::max(0, y - edge); j <= std::min(h - 1, y + edge); j++)
+				for (int i = std::max(0, x - edge); i <= std::min(w - 1, x + edge); i++)
+					if ((i - x) * (i - x) + (j - y) * (j - y) <= edge * edge) o = std::max(o, (int) in[j * w + i]);
+			unsigned char *p = &px[(y * w + x) * 4]; p[0] = p[1] = p[2] = in[y * w + x]; p[3] = (unsigned char) o;
+		}
+	GLuint t = 0; glGenTextures(1, &t); glBindTexture(GL_TEXTURE_2D, t);
+	glPixelStorei(GL_UNPACK_ROW_LENGTH, 0); glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+	glGenerateMipmap(GL_TEXTURE_2D);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+	return t;
+}
+
+// a name in the one font of the list, made once
+const CRender2D::MiniText &CRender2D::MiniName(const char *s)
+{
+	for (const MiniText &t : m_miniText) if (t.s == s) return t;
+	if (m_miniFont.empty())
+	{
+		for (const char *fn : { "C:/Windows/Fonts/impact.ttf", "C:/Windows/Fonts/arialbd.ttf", "C:/Windows/Fonts/meiryob.ttc" })
+			if (FILE *f = fopen(fn, "rb"))
+			{
+				fseek(f, 0, SEEK_END); const long n = ftell(f); fseek(f, 0, SEEK_SET);
+				m_miniFont.resize(n > 0 ? n : 0);
+				const bool ok = n > 0 && fread(m_miniFont.data(), 1, n, f) == (size_t) n && stbtt_GetFontOffsetForIndex(m_miniFont.data(), 0) >= 0;
+				fclose(f);
+				if (ok) break;
+				m_miniFont.clear();
+			}
+		if (m_miniFont.empty()) m_miniFont.assign(1, 0);
+	}
+	MiniText t = { s, 0, 0.0f }; stbtt_fontinfo fi;
+	if (m_miniFont.size() > 1 && stbtt_InitFont(&fi, m_miniFont.data(), stbtt_GetFontOffsetForIndex(m_miniFont.data(), 0)))
+	{
+		const int H = 64, edge = 6;
+		int x0, y0, x1, y1; stbtt_GetCodepointBox(&fi, 'H', &x0, &y0, &x1, &y1);
+		const float k = (H - 2 * edge - 2) / (float) std::max(1, y1); float w = 2 * edge + 2;	// the capitals fill the height
+		for (const char *c = s; *c; c++) { int a, l; stbtt_GetCodepointHMetrics(&fi, *c, &a, &l); w += a * k + 2; }
+		const int W = (int) w + 1; std::vector<unsigned char> in(W * H, 0); float x = edge + 1;
+		for (const char *c = s; *c; c++)
+		{
+			int a, l, gw = 0, gh = 0, ox = 0, oy = 0; stbtt_GetCodepointHMetrics(&fi, *c, &a, &l);
+			unsigned char *g = stbtt_GetCodepointBitmap(&fi, k, k, *c, &gw, &gh, &ox, &oy);
+			for (int j = 0; g && j < gh; j++)
+				for (int i = 0; i < gw; i++)
+				{
+					const int px = (int) x + ox + i, py = H - edge - 1 + oy + j;
+					if (px >= 0 && px < W && py >= 0 && py < H) in[py * W + px] = std::max(in[py * W + px], g[j * gw + i]);
+				}
+			if (g) stbtt_FreeBitmap(g, nullptr);
+			x += a * k + 2;
+		}
+		t.tex = MiniTexture(in, W, H, edge); t.w = W / (float) H;
+	}
+	m_miniText.push_back(t);
+	return m_miniText.back();
+}
+
+void CRender2D::DrawMini(void)
+{
+	if (!m_miniParts || !Sel8Program()) return;
+	if (!m_miniTex)
+	{
+		glGenTextures(1, &m_miniTex); glBindTexture(GL_TEXTURE_2D, m_miniTex);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 496, 384, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+		// the lightning mark: 48 x 80, the shape of the name tags' one
+		static const float b[6][2] = { { 0.62f, 0.0f }, { 0.08f, 0.56f }, { 0.44f, 0.56f }, { 0.30f, 1.0f }, { 0.92f, 0.42f }, { 0.54f, 0.42f } };
+		const int W = 48, H = 80, edge = 6; std::vector<unsigned char> in(W * H);
+		for (int y = 0; y < H; y++)
+			for (int x = 0; x < W; x++)
+			{
+				int n = 0;
+				for (int q = 0; q < 16; q++)
+				{
+					const float px = (x + (q % 4 + 0.5f) / 4 - edge) / (W - 2 * edge), py = (y + (q / 4 + 0.5f) / 4 - edge) / (H - 2 * edge); bool is = false;
+					for (int i = 0, j = 5; i < 6; j = i++) if ((b[i][1] > py) != (b[j][1] > py) && px < (b[j][0] - b[i][0]) * (py - b[i][1]) / (b[j][1] - b[i][1]) + b[i][0]) is = !is;
+					n += is;
+				}
+				in[y * W + x] = (unsigned char) (n * 255 / 16);
+			}
+		m_boltTex = MiniTexture(in, W, H, edge);
+	}
+	const AllyList a = g_allyList;
+	if (m_aaTarget) glBindFramebuffer(GL_FRAMEBUFFER, m_aaTarget);
+	glActiveTexture(GL_TEXTURE0);
+	MiniName("HELP!!"); for (int i = 0; i < m_miniN && i < a.n; i++) MiniName(a.e[i].name);	// (made before the drawing)
+	glBindTexture(GL_TEXTURE_2D, m_miniTex);
+	glPixelStorei(GL_UNPACK_ROW_LENGTH, 0); glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+	glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 496, 384, GL_RGBA, GL_UNSIGNED_BYTE, m_miniPx.data());
+	glUseProgram(m_sel8Prog);
+	glUniform1i(m_sel8U[4], 0);
+	glBindVertexArray(m_vao);
+	glEnable(GL_BLEND); glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE);
+	glUniform4f(m_sel8U[1], 0, 0, 1, 1);
+	auto quad = [&](GLuint tex, float x, float y, float w, float h, float r, float g, float b, bool fade)	// at the game's pixels, put at half the size
+	{
+		auto X = [](float v) { return (496.0f - (496.0f - v) * kMiniScale) / 248.0f - 1.0f; };
+		auto Y = [](float v) { return 1.0f - (384.0f - (384.0f - v) * kMiniScale) / 192.0f; };
+		glBindTexture(GL_TEXTURE_2D, tex);
+		glUniform4f(m_sel8U[0], X(x), Y(y), X(x + w), Y(y + h));
+		glUniform4f(m_sel8U[2], r, g, b, 1);
+		glUniform4f(m_sel8U[3], fade ? m_miniOff[0] : 0.0f, fade ? m_miniOff[1] : 0.0f, fade ? m_miniOff[2] : 0.0f, 1.0f);
+		glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+	};
+	glBindTexture(GL_TEXTURE_2D, m_miniTex);	// (the layer's palette has the fade in it)
+	glUniform4f(m_sel8U[2], 1, 1, 1, 1); glUniform4f(m_sel8U[3], 0, 0, 0, 1);
+	for (const MiniPart &p : kMiniPart)
+	{
+		if (!(m_miniParts & p.bit)) continue;
+		const float x = p.ax + (p.x - p.ax) * kMiniScale, y = p.ay + (p.y - p.ay) * kMiniScale;
+		glUniform4f(m_sel8U[1], p.x / 496.0f, p.y / 384.0f, (p.x + p.w) / 496.0f, (p.y + (p.sh > 0 ? p.sh : p.h)) / 384.0f);
+		glUniform4f(m_sel8U[0], x / 248.0f - 1.0f, 1.0f - y / 192.0f, (x + p.w * kMiniScale) / 248.0f - 1.0f, 1.0f - (y + p.h * kMiniScale) / 192.0f);
+		glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+	}
+	glUniform4f(m_sel8U[1], 0, 0, 1, 1);
+	// the colours of the clothes: red blue green orange pink purple black (= grey) white
+	static const float kCol[8][3] = { { 1.0f, 0.25f, 0.2f }, { 0.35f, 0.55f, 1.0f }, { 0.3f, 0.85f, 0.35f }, { 1.0f, 0.6f, 0.15f }, { 1.0f, 0.5f, 0.78f }, { 0.74f, 0.45f, 1.0f }, { 0.62f, 0.62f, 0.62f }, { 1.0f, 1.0f, 1.0f } };
+	for (int i = 0; i < m_miniN && i < a.n; i++)
+	{
+		const AllyEntry &e = a.e[i]; const float bx = (float) m_miniAt[i][0], by = (float) m_miniAt[i][1];
+		const bool help = e.help && (a.frame & 16);
+		const MiniText &t = MiniName(help ? "HELP!!" : e.name);
+		static const float kHelp[3] = { 1.0f, 0.9f, 0.1f }; const float *c = help ? kHelp : kCol[e.colour & 7];
+		if (t.tex && !(e.down && (a.frame & 4))) quad(t.tex, bx - 72.0f, by, std::min(70.0f, 16.0f * t.w), 16.0f, c[0], c[1], c[2], true);
+		for (int k = 0; k < e.sp; k++) quad(m_boltTex, bx + 53.0f - 9.0f * k, by + 1.5f, 8.0f, 13.0f, 1.0f, 0.86f, 0.12f, true);	// from the right end
+	}
+	glDisable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+	glBindTexture(GL_TEXTURE_2D, 0); glBindVertexArray(0); glUseProgram(0);
+	if (m_aaTarget) glBindFramebuffer(GL_FRAMEBUFFER, 0);
+}
+
 // the own face on the HUD (32 x 40 at 8,16 of the game's 496 x 384), inside the game's black edge (26 x 36)
 void CRender2D::DrawAiHud(void)
 {
-	if (m_aiHud < 0 || m_aiHud > 15 || !AiFacesAvailable() || !Sel8Program()) return;
+	if (m_aiHud < 0 || m_aiHud >= kSel8Cells || !AiFacesAvailable() || Sel8Col(m_aiHud) >= m_aiCols || !Sel8Program()) return;
 	if (m_aaTarget) glBindFramebuffer(GL_FRAMEBUFFER, m_aaTarget);
 	glUseProgram(m_sel8Prog);
 	glUniform1i(m_sel8U[4], 0);
 	glBindVertexArray(m_vao);
 	glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, m_aiTex);
 	glDisable(GL_BLEND);
-	glUniform4f(m_sel8U[0], 11 / 248.0f - 1.0f, 1.0f - 18 / 192.0f, 37 / 248.0f - 1.0f, 1.0f - 54 / 192.0f);
-	const float x = (m_aiHud % 8) * 200 + 10.0f, y = 612 + (m_aiHud / 8) * 250 + 0.5f;
-	glUniform4f(m_sel8U[1], x / 1600.0f, y / 1112.0f, (x + 180) / 1600.0f, (y + 249) / 1112.0f);
+	const float k = m_miniParts & MINI_SELF ? kMiniScale : 1.0f;	// 12/29: with the HUD
+	glUniform4f(m_sel8U[0], 11 * k / 248.0f - 1.0f, 1.0f - 18 * k / 192.0f, 37 * k / 248.0f - 1.0f, 1.0f - 54 * k / 192.0f);
+	const float x = Sel8Col(m_aiHud) * 200 + 10.0f, y = 612 + Sel8Row(m_aiHud) * 250 + 0.5f;
+	glUniform4f(m_sel8U[1], x / (m_aiCols * 200.0f), y / 1112.0f, (x + 180) / (m_aiCols * 200.0f), (y + 249) / 1112.0f);
 	glUniform4f(m_sel8U[2], 1, 1, 1, 1);
 	glUniform4f(m_sel8U[3], m_aiOff[0], m_aiOff[1], m_aiOff[2], 1.0f);
 	glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
@@ -806,7 +972,7 @@ bool CRender2D::Sel8Program(void)
 bool CRender2D::DrawSel8(void)
 {
 	if (!Sel8Available() || !m_xPixels || !m_yPixels || !Sel8Program()) return false;
-	const bool ai = AiFacesAvailable();
+	const bool aiAny = AiFacesAvailable(); auto ai = [&](int c) { return aiAny && Sel8Col(c) < m_aiCols; };
 	if (!m_sel8Tex)
 	{
 		glGenTextures(1, &m_sel8Tex); glBindTexture(GL_TEXTURE_2D, m_sel8Tex);
@@ -833,7 +999,7 @@ bool CRender2D::DrawSel8(void)
 		if (ac >= 0)
 		{
 			glBindTexture(GL_TEXTURE_2D, m_aiTex);
-			const float ax = (ac % 8) * 200 + 0.5f, ay = (ac / 8) * 306 + 0.5f; glUniform4f(m_sel8U[1], ax / 1600.0f, ay / 1112.0f, (ax + 199) / 1600.0f, (ay + 305) / 1112.0f);
+			const float ax = Sel8Col(ac) * 200 + 0.5f, ay = Sel8Row(ac) * 306 + 0.5f, aw = m_aiCols * 200.0f; glUniform4f(m_sel8U[1], ax / aw, ay / 1112.0f, (ax + 199) / aw, (ay + 305) / 1112.0f);
 		}
 		else if (sp >= 0) { const unsigned *q = &m_sel8Rect[sp * 4]; glUniform4f(m_sel8U[1], q[0] / (float)m_sel8W, q[1] / (float)m_sel8H, (q[0] + q[2]) / (float)m_sel8W, (q[1] + q[3]) / (float)m_sel8H); }
 		glUniform4f(m_sel8U[2], r, g, b, a);
@@ -843,20 +1009,21 @@ bool CRender2D::DrawSel8(void)
 	};
 	// 12/22 (owner: 6 x 2): cell = y * 6 + x; columns 0-3 the first 8 (sprites 0-7, names 23-30), 4-5 the third set (31-34, names 35-38)
 	// 12/22 (owner: 4 more): 8 x 2, columns 6-7 set 3 (39-42, names 43-46)
-	auto faceSp = [](int c) { const int x = c % 8, y = c / 8; return x < 4 ? y * 4 + x : x < 6 ? 31 + y * 2 + x - 4 : 39 + y * 2 + x - 6; };
-	auto nameSp = [](int c) { const int x = c % 8, y = c / 8; return x < 4 ? 23 + y * 4 + x : x < 6 ? 35 + y * 2 + x - 4 : 43 + y * 2 + x - 6; };
+		// 12/29: 16, 17 = Junior, Akemi (47, 48, names 49, 50)
+	auto faceSp = [](int c) { if (c >= 16) return 31 + c; const int x = c % 8, y = c / 8; return x < 4 ? y * 4 + x : x < 6 ? 31 + y * 2 + x - 4 : 39 + y * 2 + x - 6; };
+	auto nameSp = [](int c) { if (c >= 16) return 33 + c; const int x = c % 8, y = c / 8; return x < 4 ? 23 + y * 4 + x : x < 6 ? 35 + y * 2 + x - 4 : 43 + y * 2 + x - 6; };
 	auto end = [&]() { glDisable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA); glBindVertexArray(0); glUseProgram(0); if (m_aaTarget) glBindFramebuffer(GL_FRAMEBUFFER, 0); return true; };
 	if (m_sel8.cont)	// 12/22 (owner: the continue too): over the stage, all 8 in one row where the game has its 4
 	{
-		const float k = 35.0f / 79.0f, y = m_sel8.contY - 32.0f;	// 12/22: 16 in the row
+		const float k = 31.0f / 79.0f, y = m_sel8.contY - 32.0f;	// 12/22: 16 in the row, 12/29: 18
 		auto face = [&](int c)
 		{
-			const float x = 25.0f + c * 37.0f; const bool me = c == m_sel8.cell; const float g = me ? 1.0f : m_sel8.faces ? 0.64f : 0.35f;
+			const float x = 24.0f + c * 33.0f; const bool me = c == m_sel8.cell; const float g = me ? 1.0f : m_sel8.faces ? 0.64f : 0.35f;
 			quad(-1, x - 1, y - 1, 79 * k + 2, 126 * k + 2, 0.12f, 0.12f, 0.12f, 1, 0);
-			quad(ai ? 1000 + c : faceSp(c), x, y, 79 * k, 126 * k, g, me ? 1.0f : g * 0.93f, me ? 1.0f : g * 0.87f, 1, me && m_sel8.flash ? 2.0f : 1.0f);
+			quad(ai(c) ? 1000 + c : faceSp(c), x, y, 79 * k, 126 * k, g, me ? 1.0f : g * 0.93f, me ? 1.0f : g * 0.87f, 1, me && m_sel8.flash ? 2.0f : 1.0f);
 			if (me) quad(8, x - 4.5f * k, y - 4.5f * k, 88 * k, 135 * k, 1, 1, 1, 1, 1);
 		};
-		for (int c = 0; c < 16; c++) if (c != m_sel8.cell) face(c);
+		for (int c = 0; c < kSel8Cells; c++) if (c != m_sel8.cell) face(c);
 		if (m_sel8.cell >= 0) face(m_sel8.cell);
 		return end();
 	}
@@ -877,14 +1044,14 @@ bool CRender2D::DrawSel8(void)
 	quad(9, 27, 16, W(9), H(9), 0, 0, 0, 1, 1); quad(10, 237, 16, W(10), H(10), 0, 0, 0, 1, 1); quad(11, 298, 16, W(11), H(11), 0, 0, 0, 1, 1);
 	if (m_sel8.faces)
 	{
-		const float k = 0.55f;	// 12/22 (owner): 8 x 2, smaller
-		for (int c = 0; c < 16; c++)
+		const float k = 0.5f;	// 12/22 (owner): 8 x 2, smaller; 12/29: 9 x 2
+		for (int c = 0; c < kSel8Cells; c++)
 		{
-			const float x = 22.0f + (c % 8) * 47.0f, y = 106.0f + (c / 8) * 78.0f; const bool me = c == m_sel8.cell; const int sp = faceSp(c);
+			const float x = 22.0f + Sel8Col(c) * 42.5f, y = 106.0f + Sel8Row(c) * 71.0f; const bool me = c == m_sel8.cell; const int sp = faceSp(c);
 			quad(-1, x - 1, y - 1, W(sp) * k + 2, H(sp) * k + 2, 0.12f, 0.12f, 0.12f, 1, 0);
-			quad(ai ? 1000 + c : sp, x, y, W(sp) * k, H(sp) * k, me ? 1.0f : 0.64f, me ? 1.0f : 0.59f, me ? 1.0f : 0.55f, 1, me && m_sel8.flash ? 2.0f : 1.0f);
+			quad(ai(c) ? 1000 + c : sp, x, y, W(sp) * k, H(sp) * k, me ? 1.0f : 0.64f, me ? 1.0f : 0.59f, me ? 1.0f : 0.55f, 1, me && m_sel8.flash ? 2.0f : 1.0f);
 		}
-		const int c = m_sel8.cell; if (c >= 0) quad(8, 22.0f + (c % 8) * 47.0f - 4.5f * k, 106.0f + (c / 8) * 78.0f - 4.5f * k, W(8) * k, H(8) * k, 1, 1, 1, 1, 1);
+		const int c = m_sel8.cell; if (c >= 0) quad(8, 22.0f + Sel8Col(c) * 42.5f - 4.5f * k, 106.0f + Sel8Row(c) * 71.0f - 4.5f * k, W(8) * k, H(8) * k, 1, 1, 1, 1, 1);
 	}
 	if (m_sel8.time >= 0)
 	{
@@ -979,6 +1146,7 @@ void CRender2D::RenderFrameTop(void)
 			glViewport(0, 0, m_totalXPixels, m_totalYPixels);
 		DrawAiTeam(wideAll);
 		DrawSurface(m_textureIDs[1]);
+		if (m_miniParts) { Setup2D(false); DrawMini(); }
 		return;
 	}
 	if (m_titleIdx >= 0)
@@ -986,6 +1154,7 @@ void CRender2D::RenderFrameTop(void)
 	Setup2D(false);
 	DrawAiTeam(false);
 	DrawSurface(m_textureIDs[1]);
+	DrawMini();
 	DrawAiHud();
 	if (m_sel8.cont) DrawSel8();
 }

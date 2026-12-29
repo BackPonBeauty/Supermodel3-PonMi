@@ -19,6 +19,7 @@
  **/
 
 #include "R3DEffects.h"
+#include "Arena.h"
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -27,10 +28,11 @@
 
 R3DEffectSettings g_r3dEffects;
 
-void SetEffectStage(int stage, int area)
+void SetEffectStage(int stage, int area, bool rain)
 {
 	g_r3dEffects.stage = stage;
 	g_r3dEffects.area = area;
+	g_r3dEffects.rain = rain;
 }
 
 namespace New3D {
@@ -42,9 +44,12 @@ static const float	SHADOW_DEPTH	= 90.0f;		// casters up to this far towards the 
 static const float	SUN_MIN_HEIGHT	= 0.34f;		// the sine of the sun's lowest angle (20 degrees)
 static const float	SCENERY_SIZE	= 2.0f;			// IsScenery()
 static const int	ROOF_SIZE		= 2048;
+static const int	BLOCK_SIZE		= 2048;			// the stage as the sun sees it: what keeps it out
 static const float	ROOF_RADIUS		= 34.0f;		// what the map from above covers
 static const float	ROOF_AHEAD		= 20.0f;		// its centre, in front of the camera
 static const float	ROOF_HEIGHT		= 30.0f;		// what is this far above the camera is no roof any more
+static const float	ROOF_ABOVE		= 1.8f;			// a person fits below: a roof
+enum { CAST_SUN, CAST_STAGE, CAST_PEOPLE, CAST_BLOCK };		// DrawCasters()
 static const int	MAX_QUADS		= 16384;		// a draw call's quads (index buffer)
 
 // column-major 4x4 matrices, as OpenGL's: r = a * b
@@ -110,6 +115,110 @@ bool R3DEffects::IsWorldViewport(const Viewport& vp)
 	return vp.priority == 0 && vp.vpWidth >= 495 && vp.vpHeight >= 383;		// the whole screen
 }
 
+// To ask the driver for a state makes it finish everything it was given so far, so only once, while it has little to do
+void R3DEffects::BeginFrame()
+{
+	m_scissor = glIsEnabled(GL_SCISSOR_TEST);
+	glGetIntegerv(GL_SCISSOR_BOX, m_scissorBox);
+	m_skyCopied = false;
+}
+
+// The right half of a picture (a texture, or a frame buffer if fromTex / toTex is 0) into another
+void R3DEffects::CopyHalf(GLuint fromTex, GLuint fromFBO, GLuint toTex, GLuint toFBO, int width, int height)
+{
+	glBindFramebuffer(GL_READ_FRAMEBUFFER, fromTex ? m_halfFBO[0] : fromFBO);
+	if (fromTex) {
+		glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, fromTex, 0);
+	}
+	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, toTex ? m_halfFBO[1] : toFBO);
+	if (toTex) {
+		glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, toTex, 0);
+	}
+	glBlitFramebuffer(width / 2, 0, width, height, width / 2, 0, width, height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+}
+
+void R3DEffects::SaveHalf(GLuint colourTex, GLuint markTex, GLuint target, int width, int height)
+{
+	if (!m_halfFBO[0]) {
+		glGenFramebuffers(2, m_halfFBO);
+		glGenTextures(3, m_halfTex);
+	}
+	if (width != m_halfWidth || height != m_halfHeight) {
+		glActiveTexture(GL_TEXTURE0);
+		for (GLuint tex : m_halfTex) {
+			glBindTexture(GL_TEXTURE_2D, tex);
+			glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+		}
+		glBindTexture(GL_TEXTURE_2D, 0);
+		m_halfWidth = width;
+		m_halfHeight = height;
+	}
+	const GLboolean scissor = glIsEnabled(GL_SCISSOR_TEST);
+	glDisable(GL_SCISSOR_TEST);
+	CopyHalf(colourTex, 0, m_halfTex[0], 0, width, height);
+	CopyHalf(markTex, 0, m_halfTex[1], 0, width, height);
+	CopyHalf(0, target, m_halfTex[2], 0, width, height);
+	if (scissor) {
+		glEnable(GL_SCISSOR_TEST);
+	}
+}
+
+void R3DEffects::RestoreHalf(GLuint colourTex, GLuint markTex, GLuint target, int width, int height)
+{
+	const GLboolean scissor = glIsEnabled(GL_SCISSOR_TEST);
+	glDisable(GL_SCISSOR_TEST);
+	CopyHalf(m_halfTex[0], 0, colourTex, 0, width, height);
+	CopyHalf(m_halfTex[1], 0, markTex, 0, width, height);
+	CopyHalf(m_halfTex[2], 0, 0, target, width, height);
+	if (scissor) {
+		glEnable(GL_SCISSOR_TEST);
+	}
+}
+
+void R3DEffects::DrawDivider(int width, int height)
+{
+	const GLboolean scissor = glIsEnabled(GL_SCISSOR_TEST);
+	GLint box[4];
+	glGetIntegerv(GL_SCISSOR_BOX, box);
+	const int thick = std::max(height / 400, 1);
+	const float white[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+	glEnable(GL_SCISSOR_TEST);
+	glScissor(width / 2 - thick / 2, 0, thick, height);
+	glClearBufferfv(GL_COLOR, 0, white);
+	glScissor(box[0], box[1], box[2], box[3]);
+	if (!scissor) {
+		glDisable(GL_SCISSOR_TEST);
+	}
+}
+
+// A copy of the 2D layers behind the 3D. They stay as they are until DrawFinish(), so one a frame is enough
+void R3DEffects::CopySky(GLuint target, int width, int height)
+{
+	if (m_skyCopied) {
+		return;
+	}
+	glActiveTexture(GL_TEXTURE0);
+	if (!m_skyTex || width != m_skyWidth || height != m_skyHeight) {
+		if (!m_skyTex) {
+			glGenTextures(1, &m_skyTex);
+		}
+		glBindTexture(GL_TEXTURE_2D, m_skyTex);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+		m_skyWidth = width;
+		m_skyHeight = height;
+	}
+	glBindFramebuffer(GL_FRAMEBUFFER, target);
+	glBindTexture(GL_TEXTURE_2D, m_skyTex);
+	glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, width, height);
+	m_skyCopied = true;
+}
+
 // ---------------------------------------------------------------------------
 // Shadows
 // ---------------------------------------------------------------------------
@@ -124,18 +233,24 @@ void R3DEffects::InitShadow()
 	uniform mat4 modelMat;
 	uniform vec3 sun;				// towards the sun, view space
 	uniform bool roof;				// from above: every side of everything
+	uniform bool block;				// as the sun sees the stage, no further than 45 m
+	out float gl_ClipDistance[1];
 
 	in vec4 inVertex;
 	in vec3 inFaceNormal;
 
 	void main()
 	{
+		gl_ClipDistance[0] = 1.0;
 		// Only the polygons that face the sun cast a shadow: a ceiling or a sky seen from inside doesn't
 		if (!roof && dot(mat3(modelMat) * inFaceNormal, sun) <= 0.0) {
 			gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
 			return;
 		}
 		gl_Position = lightMat * (modelMat * inVertex);
+		if (block) {
+			gl_ClipDistance[0] = gl_Position.z + 0.5;
+		}
 		if (!roof) {
 			gl_Position.z = max(gl_Position.z, -1.0);	// nearer the sun than the map: still casts
 		}
@@ -152,6 +267,7 @@ void R3DEffects::InitShadow()
 	m_shadowShader.uniformLoc[1] = m_shadowShader.GetUniformLocation("modelMat");
 	m_shadowShader.uniformLoc[2] = m_shadowShader.GetUniformLocation("sun");
 	m_shadowShader.uniformLoc[3] = m_shadowShader.GetUniformLocation("roof");
+	m_shadowShader.uniformLoc[4] = m_shadowShader.GetUniformLocation("block");
 	const int locVertex = m_shadowShader.GetAttributeLocation("inVertex");
 	const int locNormal = m_shadowShader.GetAttributeLocation("inFaceNormal");
 
@@ -175,10 +291,12 @@ void R3DEffects::InitShadow()
 	glBufferData(GL_ELEMENT_ARRAY_BUFFER, index.size() * sizeof(GLuint), index.data(), GL_STATIC_DRAW);
 	glBindVertexArray(0);
 
+	// the map from the sun, and above it the two from straight above (one texture: every unit but this one is taken)
+	static_assert(ROOF_SIZE * 2 == SHADOW_SIZE && BLOCK_SIZE * 2 == SHADOW_SIZE, "the shader counts on it");
 	glActiveTexture(GL_TEXTURE0);
 	glGenTextures(1, &m_shadowTex);
 	glBindTexture(GL_TEXTURE_2D, m_shadowTex);
-	glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, SHADOW_SIZE, SHADOW_SIZE, 0, GL_DEPTH_COMPONENT, GL_FLOAT, nullptr);
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, SHADOW_SIZE, SHADOW_SIZE + ROOF_SIZE + BLOCK_SIZE, 0, GL_DEPTH_COMPONENT, GL_FLOAT, nullptr);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
@@ -226,16 +344,26 @@ void R3DEffects::UpdateMist(const std::vector<Node>& nodes, bool rain)
 		}
 	}
 	if (!main) {
-		m_mist = -1.0f;
+		m_mist = m_rain = -1.0f;
+		m_rainHold = 0;
 		return;
+	}
+	// Looking down there is no drop in the picture, for many seconds at times. In Diesel Town the game itself says when it rains
+	// and when it stops
+	if (g_r3dEffects.stage == 3) {
+		rain = g_r3dEffects.rain;
 	}
 	float mist = std::clamp((main->viewport.fogDensity * 25.0f - 0.05f) / 0.35f, 0.0f, 1.0f);
 	mist = rain ? 1.0f : mist * mist * (3.0f - 2.0f * mist);
 	m_mist = m_mist < 0.0f ? mist : m_mist + (mist - m_mist) * 0.04f;
+	// 12/29 (owner): the sun goes out when it starts to rain
+	m_rainHold = rain ? (g_r3dEffects.stage == 3 ? 1 : 120) : std::max(m_rainHold - 1, 0);
+	const float wet = m_rainHold > 0 ? 1.0f : 0.0f;
+	m_rain = m_rain < 0.0f ? wet : m_rain + (wet - m_rain) * 0.04f;
 }
 
 // The scene's vertex buffer must be bound
-bool R3DEffects::DrawShadowMap(const std::vector<Node>& nodes, int worldNode, const float *eye, bool quads)
+bool R3DEffects::DrawShadowMap(const std::vector<Node>& nodes, const std::vector<Model>& more, int worldNode, const float *eye, bool quads)
 {
 	if (worldNode < 0 || (size_t)worldNode >= nodes.size()) {
 		return false;
@@ -294,7 +422,7 @@ bool R3DEffects::DrawShadowMap(const std::vector<Node>& nodes, int worldNode, co
 		cam[i] = -(eye[i*4]*eye[12] + eye[i*4+1]*eye[13] + eye[i*4+2]*eye[14]) / scale2;
 		centre[i] = cam[i] - back[i] * SHADOW_AHEAD;
 	}
-	const float texel = 2.0f * SHADOW_RADIUS / SHADOW_SIZE;
+	const float texel = 2.0f * SHADOW_RADIUS / BLOCK_SIZE;		// (the coarser of the two maps from the sun)
 	const float cx = std::floor(Dot(centre, x) / texel) * texel;
 	const float cy = std::floor(Dot(centre, y) / texel) * texel;
 	const float cz = Dot(centre, s);
@@ -320,14 +448,26 @@ bool R3DEffects::DrawShadowMap(const std::vector<Node>& nodes, int worldNode, co
 		InitShadow();
 	}
 
-	DrawCasters(nodes, eye, quads, m_shadowFBO, SHADOW_SIZE, clip, sun, false);
+	DrawCasters(nodes, eye, quads, m_shadowFBO, 0, 0, SHADOW_SIZE, clip, sun, CAST_SUN);
+	DrawCasters(nodes, eye, quads, m_shadowFBO, 0, SHADOW_SIZE + ROOF_SIZE, BLOCK_SIZE, clip, sun, CAST_BLOCK, &more);
 	return true;
 }
 
-// The stage from straight above, as heights: the floor below something doesn't get wet. The scene's vertex buffer must be bound
-void R3DEffects::DrawRoofMap(const std::vector<Node>& nodes, const float *eye, bool quads)
+bool R3DEffects::NeedsRoofMap()
 {
-	m_roofDrawn = false;
+	return (g_r3dEffects.shadows && g_r3dEffects.shadowStrength > 0.0f) || (g_r3dEffects.wet && g_r3dEffects.stage == 3);
+}
+
+float R3DEffects::RoofMargin()
+{
+	return ROOF_ABOVE / (2.0f * ROOF_HEIGHT);
+}
+
+// The stage from straight above, as heights: the floor below something doesn't get wet, and the shadows there fall straight
+// down. The scene's vertex buffer must be bound
+void R3DEffects::DrawRoofMap(const std::vector<Node>& nodes, const std::vector<Model>& more, const float *eye, bool quads, bool shadows)
+{
+	m_roofDrawn = m_roofShadows = false;
 	float right[3] = { eye[0], eye[4], eye[8] }, up[3] = { eye[1], eye[5], eye[9] }, back[3] = { eye[2], eye[6], eye[10] };	// the view's axes in the world
 	if (!Normalise(right) || !Normalise(up) || !Normalise(back)) {
 		return;
@@ -376,14 +516,32 @@ void R3DEffects::DrawRoofMap(const std::vector<Node>& nodes, const float *eye, b
 		glDrawBuffer(GL_NONE);
 		glReadBuffer(GL_NONE);
 	}
-	DrawCasters(nodes, eye, quads, m_roofFBO, ROOF_SIZE, clip, up, true);
+	static const float bias[16] = { 0.5f,0,0,0, 0,0.5f,0,0, 0,0,0.5f,0, 0.5f,0.5f,0.5f,1.0f };
+	Mul(bias, clip, m_roofMat);
+	m_upView[0] = right[1];
+	m_upView[1] = up[1];
+	m_upView[2] = back[1];
+	DrawCasters(nodes, eye, quads, m_roofFBO, 0, 0, ROOF_SIZE, clip, m_upView, CAST_STAGE, &more);
 	m_roofDrawn = true;
+	if (shadows) {
+		DrawCasters(nodes, eye, quads, m_shadowFBO, 0, SHADOW_SIZE, ROOF_SIZE, clip, m_upView, CAST_PEOPLE);
+		glDisable(GL_SCISSOR_TEST);
+		glBindFramebuffer(GL_READ_FRAMEBUFFER, m_roofFBO);
+		glBindFramebuffer(GL_DRAW_FRAMEBUFFER, m_shadowFBO);
+		glBlitFramebuffer(0, 0, ROOF_SIZE, ROOF_SIZE, ROOF_SIZE, SHADOW_SIZE, ROOF_SIZE * 2, SHADOW_SIZE + ROOF_SIZE, GL_DEPTH_BUFFER_BIT, GL_NEAREST);
+		glBindFramebuffer(GL_FRAMEBUFFER, 0);
+		if (m_scissor) {
+			glEnable(GL_SCISSOR_TEST);
+		}
+		m_roofShadows = true;
+	}
 }
 
-void R3DEffects::DrawCasters(const std::vector<Node>& nodes, const float *eye, bool quads, GLuint fbo, int size, const float *clip, const float *sun, bool roof)
+void R3DEffects::DrawCasters(const std::vector<Node>& nodes, const float *eye, bool quads, GLuint fbo, int left, int bottom, int size, const float *clip, const float *sun, int kind, const std::vector<Model> *more)
 {
+	const bool block = kind == CAST_BLOCK;
+	const bool roof = kind == CAST_STAGE || block;		// every side of everything
 	glBindFramebuffer(GL_FRAMEBUFFER, fbo);
-	const GLboolean scissor = glIsEnabled(GL_SCISSOR_TEST);
 	glDisable(GL_SCISSOR_TEST);
 	glDisable(GL_STENCIL_TEST);
 	glDisable(GL_CULL_FACE);
@@ -392,7 +550,9 @@ void R3DEffects::DrawCasters(const std::vector<Node>& nodes, const float *eye, b
 	glDepthFunc(GL_LESS);
 	glDepthMask(GL_TRUE);
 	glClearDepth(1.0);
-	glViewport(0, 0, size, size);
+	glViewport(left, bottom, size, size);
+	glEnable(GL_SCISSOR_TEST);					// its part of the texture
+	glScissor(left, bottom, size, size);
 	glClear(GL_DEPTH_BUFFER_BIT);
 	glEnable(GL_POLYGON_OFFSET_FILL);
 	glPolygonOffset(2.0f, 4.0f);
@@ -401,47 +561,79 @@ void R3DEffects::DrawCasters(const std::vector<Node>& nodes, const float *eye, b
 	glUniformMatrix4fv(m_shadowShader.uniformLoc[0], 1, GL_FALSE, clip);
 	glUniform3fv(m_shadowShader.uniformLoc[2], 1, sun);
 	glUniform1i(m_shadowShader.uniformLoc[3], roof);
+	glUniform1i(m_shadowShader.uniformLoc[4], block);
+	if (block) {
+		glEnable(GL_CLIP_DISTANCE0);
+	}
 	glBindVertexArray(m_shadowVAO);
 
-	for (const auto& n : nodes) {
-		if (!IsWorldViewport(n.viewport)) {
-			continue;
-		}
-		for (const auto& m : n.models) {
+	auto cast = [&](const std::vector<Model>& models) {
+		for (const auto& m : models) {
 			if (!m.meshes || m.meshes->empty() || m.alpha < 0.99f) {
 				continue;
 			}
-			if (roof ? IsPerson(m, eye) : IsScenery(m, eye)) {
+			if (kind == CAST_PEOPLE ? !IsPerson(m, eye) : roof ? IsPerson(m, eye) : IsScenery(m, eye)) {
 				continue;
 			}
 			bool matrixLoaded = false;
-			for (const auto& mesh : *m.meshes) {
-				// not the translucent ones, the decals and those drawn over everything
-				if (mesh.polyAlpha || mesh.layered || mesh.highPriority || (mesh.textureAlpha && !mesh.alphaTest)) {
-					continue;
+			int first = 0, count = 0;				// pieces that lie one after the other in the buffer go together
+			auto draw = [&]() {
+				if (!count) {
+					return;
 				}
 				if (!matrixLoaded) {
 					glUniformMatrix4fv(m_shadowShader.uniformLoc[1], 1, GL_FALSE, m.modelMat);
 					matrixLoaded = true;
 				}
 				if (!quads) {
-					glDrawArrays(GL_TRIANGLES, mesh.vboOffset, mesh.vertexCount);
+					glDrawArrays(GL_TRIANGLES, first, count);
+				}
+				else {
+					for (int done = 0; done < count; done += MAX_QUADS * 4) {
+						const int verts = std::min(count - done, MAX_QUADS * 4);
+						glDrawElementsBaseVertex(GL_TRIANGLES, verts / 4 * 6, GL_UNSIGNED_INT, nullptr, first + done);
+					}
+				}
+				count = 0;
+			};
+			for (const auto& mesh : *m.meshes) {
+				// not the translucent ones, the decals and those drawn over everything
+				if (mesh.polyAlpha || mesh.layered || mesh.highPriority || (mesh.textureAlpha && !mesh.alphaTest)) {
 					continue;
 				}
-				for (int done = 0; done < mesh.vertexCount; done += MAX_QUADS * 4) {
-					const int verts = std::min(mesh.vertexCount - done, MAX_QUADS * 4);
-					glDrawElementsBaseVertex(GL_TRIANGLES, verts / 4 * 6, GL_UNSIGNED_INT, nullptr, mesh.vboOffset + done);
+				if (block && mesh.alphaTest) {		// light comes through a wire fence and leaves
+					continue;
 				}
+				if (count && mesh.vboOffset != first + count) {
+					draw();
+				}
+				if (!count) {
+					first = mesh.vboOffset;
+				}
+				count += mesh.vertexCount;
 			}
+			draw();
 		}
+	};
+	for (const auto& n : nodes) {
+		if (IsWorldViewport(n.viewport)) {
+			cast(n.models);
+		}
+	}
+	if (more) {
+		cast(*more);
 	}
 
 	glBindVertexArray(0);
 	m_shadowShader.DisableShader();
+	if (block) {
+		glDisable(GL_CLIP_DISTANCE0);
+	}
 	glDisable(GL_POLYGON_OFFSET_FILL);
 	glDisable(GL_DEPTH_TEST);
-	if (scissor) {
-		glEnable(GL_SCISSOR_TEST);
+	glScissor(m_scissorBox[0], m_scissorBox[1], m_scissorBox[2], m_scissorBox[3]);
+	if (!m_scissor) {
+		glDisable(GL_SCISSOR_TEST);
 	}
 	glBindFramebuffer(GL_FRAMEBUFFER, 0);
 }
@@ -666,6 +858,8 @@ void R3DEffects::InitBloom(int width, int height)
 	in vec2 uv;
 	out vec4 fragColor;
 
+	float Heat(vec3 c) { return smoothstep(0.35, 0.9, c.r) * mix(0.3, 1.0, smoothstep(0.1, 0.45, c.g)) * smoothstep(0.1, 0.4, c.r - c.b); }		// hell's cauldron
+
 	void main()
 	{
 		ivec2 hi = textureSize(colourTex, 0) - 1;
@@ -687,6 +881,13 @@ void R3DEffects::InitBloom(int width, int height)
 				else {
 					// solid: neon and lamps are strongly coloured or fully lit; a white shirt or a wall is neither
 					w = max(smoothstep(0.8, 1.0, top) * smoothstep(0.6, 0.95, sat) * 0.45, smoothstep(0.86, 1.0, luma) * 0.9) * step(0.5, c.a);
+				}
+				float a = texelFetch(markTex, p, 0).a;
+				if (a > 0.65 && a < 0.75) {			// a first aid box, a special stock
+					w = 1.5 * step(0.5, c.a) * clamp(0.7 / max(luma, 0.05), 1.0, 2.8);		// red is a dark colour: as strong as the yellow one
+				}
+				if (a > 0.55 && a < 0.65) {			// hell's cauldron
+					w = 1.5 * Heat(c.rgb); c.g *= 0.45;
 				}
 				w *= 1.0 - smoothstep(45.0, 80.0, nearPlane / max(texelFetch(depthTex, p, 0).r, 1e-7));		// not the sky
 				float k = 1.0 / (1.0 + 0.3 * luma * w);		// one lonely bright pixel doesn't flicker
@@ -774,7 +975,6 @@ void R3DEffects::DrawBloom(GLuint colourTex, GLuint markTex, GLuint depthTex, in
 		InitBloom(width, height);
 	}
 
-	const GLboolean scissor = glIsEnabled(GL_SCISSOR_TEST);
 	glDisable(GL_SCISSOR_TEST);
 	glDisable(GL_DEPTH_TEST);
 	glDisable(GL_STENCIL_TEST);
@@ -829,8 +1029,6 @@ void R3DEffects::DrawBloom(GLuint colourTex, GLuint markTex, GLuint depthTex, in
 	glBindFramebuffer(GL_FRAMEBUFFER, m_bloomOutFBO);
 	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, colourTex, 0);
 	glEnable(GL_SCISSOR_TEST);
-	GLint oldScissor[4];
-	glGetIntegerv(GL_SCISSOR_BOX, oldScissor);
 	glScissor(vp.x, vp.y, vp.width, vp.height);
 	glViewport(0, 0, width, height);
 	glBlendFunc(GL_ONE_MINUS_DST_COLOR, GL_ONE);
@@ -840,8 +1038,8 @@ void R3DEffects::DrawBloom(GLuint colourTex, GLuint markTex, GLuint depthTex, in
 	glDrawArrays(GL_TRIANGLES, 0, 3);
 	m_upShader.DisableShader();
 
-	glScissor(oldScissor[0], oldScissor[1], oldScissor[2], oldScissor[3]);
-	if (!scissor) {
+	glScissor(m_scissorBox[0], m_scissorBox[1], m_scissorBox[2], m_scissorBox[3]);
+	if (!m_scissor) {
 		glDisable(GL_SCISSOR_TEST);
 	}
 	glDisable(GL_BLEND);
@@ -859,7 +1057,7 @@ void R3DEffects::DrawBloom(GLuint colourTex, GLuint markTex, GLuint depthTex, in
 // Lights
 // ---------------------------------------------------------------------------
 
-static const int LIGHTS_X = 16, LIGHTS_Y = 9;		// the screen in tiles, each can be a light
+static const int LIGHTS_X = 16, LIGHTS_Y = 9;		// the screen in tiles, each can be a light (lightVS and lightFS count on it)
 
 void R3DEffects::InitLights(int width, int height)
 {
@@ -887,6 +1085,8 @@ void R3DEffects::InitLights(int width, int height)
 
 	const int N = 24;
 
+	float Heat(vec3 c) { return smoothstep(0.35, 0.9, c.r) * mix(0.3, 1.0, smoothstep(0.1, 0.45, c.g)) * smoothstep(0.1, 0.4, c.r - c.b); }		// hell's cauldron
+
 	void main()
 	{
 		vec2 size = vp.zw / tiles;
@@ -898,7 +1098,9 @@ void R3DEffects::InitLights(int width, int height)
 				ivec2 p = ivec2(origin + (vec2(x, y) + 0.5) * size / float(N));
 				p.x += (x ^ y) & 1;						// translucent polygons are drawn at every other pixel: both kinds
 				vec4 mark = texelFetch(markTex, p, 0);
-				if (mark.r < 0.5 || mark.a > 0.25) {
+				bool shines = mark.a > 0.65 && mark.a < 0.75;	// a first aid box, a special stock
+				bool lava = mark.a > 0.55 && mark.a < 0.65;		// hell's cauldron
+				if (!shines && !lava && (mark.r < 0.5 || mark.a > 0.25)) {
 					continue;
 				}
 				vec4 c = texelFetch(colourTex, p, 0);
@@ -908,6 +1110,12 @@ void R3DEffects::InitLights(int width, int height)
 				float dist = nearPlane / max(texelFetch(depthTex, p, 0).r, 1e-7);
 				// fire, sparks, special moves are strongly coloured or white; haze, smoke and glass are neither (as in the bloom)
 				float w = max(smoothstep(0.35, 0.9, top) * smoothstep(0.12, 0.35, sat), smoothstep(0.8, 1.0, luma)) * c.a;
+				if (shines) {
+					w = 1.0;
+				}
+				if (lava) {
+					w = 1.3 * Heat(c.rgb); c.g *= 0.8;
+				}
 				w *= 1.0 - smoothstep(30.0, 60.0, dist);
 				if (w <= 0.0) {
 					continue;
@@ -927,14 +1135,20 @@ void R3DEffects::InitLights(int width, int height)
 	static const char *lightVS = R"glsl(
 	#version 410 core
 	uniform sampler2D posTex;
+	flat out uint rows[9];			// which tiles burn, a bit each
 	void main()
 	{
-		ivec2 n = textureSize(posTex, 0);
-		float any = 0.0;
-		for (int i = 0; i < n.x * n.y; i++) {
-			any += texelFetch(posTex, ivec2(i % n.x, i / n.x), 0).w;
+		uint any = 0u;
+		for (int y = 0; y < 9; y++) {
+			rows[y] = 0u;
+			for (int x = 0; x < 16; x++) {
+				if (texelFetch(posTex, ivec2(x, y), 0).w > 0.0) {
+					rows[y] |= 1u << x;
+				}
+			}
+			any |= rows[y];
 		}
-		gl_Position = any > 0.0 ? vec4((gl_VertexID & 1) * 4.0 - 1.0, (gl_VertexID & 2) * 2.0 - 1.0, 0.0, 1.0) : vec4(2.0, 2.0, 2.0, 1.0);
+		gl_Position = any != 0u ? vec4((gl_VertexID & 1) * 4.0 - 1.0, (gl_VertexID & 2) * 2.0 - 1.0, 0.0, 1.0) : vec4(2.0, 2.0, 2.0, 1.0);
 	}
 	)glsl";
 
@@ -950,6 +1164,7 @@ void R3DEffects::InitLights(int width, int height)
 	uniform vec4 vp;
 	uniform vec3 up;				// the world's, in view space
 
+	flat in uint rows[9];
 	out vec4 fragColor;
 
 	vec3 ViewPos(ivec2 p)
@@ -977,13 +1192,10 @@ void R3DEffects::InitLights(int width, int height)
 		vec3 n = normalize(cross(abs(l.z) < abs(r.z) ? l : r, abs(d.z) < abs(u.z) ? d : u));
 
 		vec3 sum = vec3(0.0);
-		ivec2 tiles = textureSize(posTex, 0);
-		for (int y = 0; y < tiles.y; y++) {
-			for (int x = 0; x < tiles.x; x++) {
+		for (int y = 0; y < 9; y++) {
+			for (uint left = rows[y]; left != 0u; left &= left - 1u) {
+				int x = findLSB(left);
 				vec4 at = texelFetch(posTex, ivec2(x, y), 0);
-				if (at.w == 0.0) {
-					continue;
-				}
 				vec4 c = texelFetch(colTex, ivec2(x, y), 0);
 				vec3 to = at.xyz + up * 0.4 - pos;				// (a ring on the floor lights it too)
 				float d2 = dot(to, to);
@@ -1036,6 +1248,10 @@ void R3DEffects::InitLights(int width, int height)
 		}
 		vec3 l = sum / weight * strength * 15.0;
 		l *= 2.2 / (2.2 + max(l.r, max(l.g, l.b)));				// close to a fire it doesn't burn out
+		float a = texelFetch(markTex, p, 0).a;
+		if (a > 0.55 && a < 0.65) {							// hell's cauldron is not lit by itself
+			l *= 1.0 - clamp((a - 0.56) / 0.06, 0.0, 1.0);
+		}
 		fragColor = vec4(l * amount, 0.0);
 	}
 	)glsl";
@@ -1139,7 +1355,6 @@ void R3DEffects::DrawLights(GLuint colourTex, GLuint markTex, GLuint depthTex, i
 		InitLights(width, height);
 	}
 
-	const GLboolean scissor = glIsEnabled(GL_SCISSOR_TEST);
 	glDisable(GL_SCISSOR_TEST);
 	glDisable(GL_DEPTH_TEST);
 	glDisable(GL_STENCIL_TEST);
@@ -1197,8 +1412,6 @@ void R3DEffects::DrawLights(GLuint colourTex, GLuint markTex, GLuint depthTex, i
 	// 3. onto the picture
 	glBindFramebuffer(GL_FRAMEBUFFER, m_lightOutFBO);
 	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, colourTex, 0);
-	GLint oldScissor[4];
-	glGetIntegerv(GL_SCISSOR_BOX, oldScissor);
 	glEnable(GL_SCISSOR_TEST);
 	glScissor(vp.x, vp.y, vp.width, vp.height);
 	glViewport(0, 0, width, height);
@@ -1219,8 +1432,8 @@ void R3DEffects::DrawLights(GLuint colourTex, GLuint markTex, GLuint depthTex, i
 	glDrawArrays(GL_TRIANGLES, 0, 3);
 	m_lightOutShader.DisableShader();
 
-	glScissor(oldScissor[0], oldScissor[1], oldScissor[2], oldScissor[3]);
-	if (!scissor) {
+	glScissor(m_scissorBox[0], m_scissorBox[1], m_scissorBox[2], m_scissorBox[3]);
+	if (!m_scissor) {
 		glDisable(GL_SCISSOR_TEST);
 	}
 	glDisable(GL_BLEND);
@@ -1423,6 +1636,7 @@ void R3DEffects::InitWater(int width, int height)
 	uniform sampler2D roofTex;		// the stage from above (DrawRoofMap())
 	uniform vec4 roofArea;			// its centre's x and z, half its size, the height of its middle
 	uniform float roofHeight;		// from there to its top
+	uniform vec4 inside;			// only the floor in here gets wet (x0, z0, x1, z1): the arena
 
 	out vec4 fragColor;
 
@@ -1528,6 +1742,9 @@ void R3DEffects::InitWater(int width, int height)
 		vec3 world = transpose(worldToView) * pos + camera;
 
 #ifdef FLOOR
+		if (any(lessThan(world.xz, inside.xy)) || any(greaterThan(world.xz, inside.zw))) {
+			discard;
+		}
 		lying *= Open(world, vec2(p));
 		if (lying <= 0.0) {
 			discard;
@@ -1601,9 +1818,14 @@ void R3DEffects::InitWater(int width, int height)
 
 		bool sky = Scene(vec2((lo.x + hi.x) * 0.5, hi.y)) >= 60.0;	// is there one on the screen
 		vec3 mirrored;
-		if (pond) {
-			// still water shows every seam: what isn't on the screen is one calm colour, the top of the picture,
-			// and what is on it goes over into that softly
+#ifdef FLOOR
+		bool still = true;
+#else
+		bool still = pond;
+#endif
+		if (still) {
+			// still water shows every seam, and so does a wet floor (12/29): what isn't on the screen is one calm colour,
+			// the top of the picture, and what is on it goes over into that softly
 			vec3 calm = vec3(0.0);
 			for (int i = 0; i < 8; i++) {
 				calm += Picture(vec2(mix(lo.x, hi.x, (float(i) + 0.5) / 8.0), hi.y - float(i % 3) * vp.w * 0.05));
@@ -1659,7 +1881,7 @@ void R3DEffects::InitWater(int width, int height)
 #endif
 		if (at.x >= 0.0) {						// what is mirrored ends softly at the screen's sides
 			vec2 edge = min(at - lo, hi - at) / vp.zw;
-			if (!sky && !sewer) {
+			if (!sky && !sewer && !still) {
 				k *= smoothstep(0.0, 0.08, min(edge.x, edge.y));
 			}
 		}
@@ -1676,19 +1898,18 @@ void R3DEffects::InitWater(int width, int height)
 	if (!m_waterVAO) {
 		m_waterShader.LoadShaders(vs, (std::string("#version 410 core\n") + fs).c_str());
 		m_floorShader.LoadShaders(vs, (std::string("#version 410 core\n#define FLOOR\n") + fs).c_str());
-		static const char *names[] = { "colourTex", "skyTex", "markTex", "depthTex", "proj", "nearPlane", "vp", "worldToView", "camera", "seconds", "strength", "flow", "roofTex", "roofArea", "roofHeight", "pond" };
-		for (int i = 0; i < 16; i++) {
+		static const char *names[] = { "colourTex", "skyTex", "markTex", "depthTex", "proj", "nearPlane", "vp", "worldToView", "camera", "seconds", "strength", "flow", "roofTex", "roofArea", "roofHeight", "pond", "inside" };
+		for (int i = 0; i < 17; i++) {
 			m_waterShader.uniformLoc[i] = m_waterShader.GetUniformLocation(names[i]);
 			m_floorShader.uniformLoc[i] = m_floorShader.GetUniformLocation(names[i]);
 		}
 		glGenVertexArrays(1, &m_waterVAO);
 		glGenFramebuffers(1, &m_waterFBO);
 		glGenTextures(1, &m_waterTex);
-		glGenTextures(1, &m_skyTex);
 	}
 
 	glActiveTexture(GL_TEXTURE0);
-	for (GLuint tex : { m_waterTex, m_skyTex }) {
+	for (GLuint tex : { m_waterTex }) {
 		glBindTexture(GL_TEXTURE_2D, tex);
 		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
 		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
@@ -1704,14 +1925,11 @@ void R3DEffects::DrawWater(GLuint colourTex, GLuint markTex, GLuint depthTex, GL
 		InitWater(width, height);
 	}
 
-	const GLboolean scissor = glIsEnabled(GL_SCISSOR_TEST);
 	glDisable(GL_SCISSOR_TEST);
 	glActiveTexture(GL_TEXTURE0);
 
 	// what is behind the 3D so far, and a copy of the 3D: it can't be read while it is drawn to
-	glBindFramebuffer(GL_FRAMEBUFFER, target);
-	glBindTexture(GL_TEXTURE_2D, m_skyTex);
-	glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, width, height);
+	CopySky(target, width, height);
 	glBindFramebuffer(GL_FRAMEBUFFER, m_waterFBO);
 	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, colourTex, 0);
 	glBindTexture(GL_TEXTURE_2D, m_waterTex);
@@ -1757,8 +1975,14 @@ void R3DEffects::DrawWater(GLuint colourTex, GLuint markTex, GLuint depthTex, GL
 	glUniform1i(loc[15], !floor && (g_r3dEffects.stage == 4 || g_r3dEffects.stage == 5));
 	if (floor) {
 		glUniform1i(loc[12], 4);
-		glUniform4f(loc[13], m_roofArea[0], m_roofArea[1], m_roofDrawn ? m_roofArea[2] : 1e-6f, m_roofArea[3]);
+		glUniform4f(loc[13], m_roofArea[0], m_roofArea[1], m_roofDrawn && g_r3dEffects.stage == 3 ? m_roofArea[2] : 1e-6f, m_roofArea[3]);
 		glUniform1f(loc[14], ROOF_HEIGHT);
+		if (g_r3dEffects.stage == 3) {
+			glUniform4f(loc[16], -1e9f, -1e9f, 1e9f, 1e9f);
+		}
+		else {
+			glUniform4fv(loc[16], 1, g_arena.rect);
+		}
 	}
 	glDrawArrays(GL_TRIANGLES, 0, 3);
 	shader.DisableShader();
@@ -1769,7 +1993,7 @@ void R3DEffects::DrawWater(GLuint colourTex, GLuint markTex, GLuint depthTex, GL
 		glActiveTexture(GL_TEXTURE0 + i);
 		glBindTexture(GL_TEXTURE_2D, 0);
 	}
-	if (scissor) {
+	if (m_scissor) {
 		glEnable(GL_SCISSOR_TEST);
 	}
 	glBindVertexArray(0);
@@ -1786,7 +2010,7 @@ bool R3DEffects::IsNight()
 
 bool R3DEffects::HasWetFloor()
 {
-	return g_r3dEffects.stage == 3;		// Diesel Town: stone and asphalt
+	return g_r3dEffects.stage == 3 || (g_arenaNow && g_r3dEffects.area == 75);	// Diesel Town: stone and asphalt; the arena (12/28)
 }
 
 // A part of a person (or something they throw): small and turned otherwise than the world
@@ -1818,7 +2042,7 @@ static const StageColours& ColoursOf(int stage, int area)
 	static const StageColours town		= { { 0.94f, 0.98f, 1.08f }, { 1.11f, 1.03f, 0.91f }, 1.08f, 1.08f };	// Diesel Town: a clear day
 	static const StageColours sewer		= { { 0.86f, 1.04f, 1.10f }, { 0.92f, 1.04f, 1.04f }, 0.86f, 1.10f };	// below it: cold
 	static const StageColours mall		= { { 1.00f, 0.98f, 1.02f }, { 1.06f, 1.02f, 0.96f }, 1.08f, 1.05f };	// Roy's Mall: bright
-	static const StageColours opera		= { { 0.34f, 0.42f, 0.68f }, { 0.74f, 0.72f, 0.78f }, 0.88f, 1.10f };	// night: dark and blue, the lamps stay warm
+	static const StageColours opera		= { { 0.34f, 0.43f, 0.80f }, { 0.72f, 0.73f, 0.88f }, 0.90f, 1.10f };	// night: dark and a little blue (12/29), the lamps stay warm
 	static const StageColours shipyard	= { { 0.86f, 0.98f, 1.12f }, { 0.96f, 1.02f, 1.06f }, 0.92f, 1.12f };	// steel
 	static const StageColours other		= { { 1.00f, 1.00f, 1.00f }, { 1.03f, 1.01f, 0.97f }, 1.06f, 1.05f };
 	switch (stage) {
@@ -2074,13 +2298,13 @@ void R3DEffects::InitFinish(int width, int height)
 		glGenVertexArrays(1, &m_finVAO);
 		glGenFramebuffers(1, &m_finFBO);
 		glGenFramebuffers(1, &m_finOutFBO);
-		for (GLuint *tex : { &m_finTex, &m_finSkyTex, &m_maskTex, &m_raysTex }) {
+		for (GLuint *tex : { &m_finTex, &m_maskTex, &m_raysTex }) {
 			glGenTextures(1, tex);
 		}
 	}
 
 	glActiveTexture(GL_TEXTURE0);
-	for (GLuint tex : { m_finTex, m_finSkyTex, m_maskTex, m_raysTex }) {
+	for (GLuint tex : { m_finTex, m_maskTex, m_raysTex }) {
 		const bool small = tex == m_maskTex || tex == m_raysTex;
 		glBindTexture(GL_TEXTURE_2D, tex);
 		glTexImage2D(GL_TEXTURE_2D, 0, small ? GL_RGBA16F : GL_RGBA8, small ? (width + 3) / 4 : width, small ? (height + 3) / 4 : height, 0, GL_RGBA, small ? GL_FLOAT : GL_UNSIGNED_BYTE, nullptr);
@@ -2102,7 +2326,6 @@ void R3DEffects::DrawFinish(GLuint colourTex, GLuint markTex, GLuint depthTex, G
 
 	const R3DEffectSettings& fx = g_r3dEffects;
 	const float *proj = vp.projectionMatrix;
-	const GLboolean scissor = glIsEnabled(GL_SCISSOR_TEST);
 	glDisable(GL_SCISSOR_TEST);
 	glDisable(GL_DEPTH_TEST);
 	glDisable(GL_STENCIL_TEST);
@@ -2111,9 +2334,7 @@ void R3DEffects::DrawFinish(GLuint colourTex, GLuint markTex, GLuint depthTex, G
 	glActiveTexture(GL_TEXTURE0);
 
 	// copies of the 2D layers behind and of the 3D
-	glBindFramebuffer(GL_FRAMEBUFFER, target);
-	glBindTexture(GL_TEXTURE_2D, m_finSkyTex);
-	glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, width, height);
+	CopySky(target, width, height);
 	glBindFramebuffer(GL_FRAMEBUFFER, m_finOutFBO);
 	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, colourTex, 0);
 	glBindTexture(GL_TEXTURE_2D, m_finTex);
@@ -2146,7 +2367,7 @@ void R3DEffects::DrawFinish(GLuint colourTex, GLuint markTex, GLuint depthTex, G
 	const int *loc;
 	if (fx.shafts || fx.haze) {
 		glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, m_maskTex, 0);
-		bind({ m_finTex, m_finSkyTex, markTex, depthTex });
+		bind({ m_finTex, m_skyTex, markTex, depthTex });
 		loc = m_maskShader.uniformLoc;
 		m_maskShader.EnableShader();
 		for (int i = 0; i < 4; i++) {
@@ -2175,7 +2396,7 @@ void R3DEffects::DrawFinish(GLuint colourTex, GLuint markTex, GLuint depthTex, G
 			seen = 0.55f;
 			turn = std::atan2(eye[2], eye[10]) * proj[5] * 0.5f * std::max(sun[1] / across, 0.35f);
 		}
-		seen *= 1.0f - 0.85f * Mist();					// the sun hardly comes through
+		seen *= (1.0f - 0.85f * Mist()) * Sun();		// the sun hardly comes through
 		glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, m_raysTex, 0);
 		bind({ m_maskTex });
 		loc = m_raysShader.uniformLoc;
@@ -2202,7 +2423,7 @@ void R3DEffects::DrawFinish(GLuint colourTex, GLuint markTex, GLuint depthTex, G
 	}
 	glUniform1f(loc[4], proj[14]);
 	glUniform4f(loc[5], (float)vp.x, (float)vp.y, (float)vp.width, (float)vp.height);
-	glUniform4f(loc[6], fx.rim ? fx.rimStrength : 0.0f, fx.haze ? fx.hazeStrength * 2.0f : 0.0f, fx.blur ? fx.blurStrength : 0.0f, fx.colour ? fx.colourStrength : 0.0f);
+	glUniform4f(loc[6], fx.rim ? fx.rimStrength * Sun() : 0.0f, fx.haze ? fx.hazeStrength * 2.0f : 0.0f, fx.blur ? fx.blurStrength : 0.0f, fx.colour ? fx.colourStrength : 0.0f);
 	glUniform3f(loc[7], shaft * tone.bright[0], shaft * tone.bright[1] * 0.92f, shaft * tone.bright[2] * 0.8f);
 	glUniform3fv(loc[8], 1, tone.dark);
 	glUniform3fv(loc[9], 1, tone.bright);
@@ -2214,7 +2435,7 @@ void R3DEffects::DrawFinish(GLuint colourTex, GLuint markTex, GLuint depthTex, G
 			break;
 		}
 		glBindFramebuffer(GL_FRAMEBUFFER, pass ? target : m_finOutFBO);
-		bind({ pass ? m_finSkyTex : m_finTex, markTex, depthTex, m_raysTex });
+		bind({ pass ? m_skyTex : m_finTex, markTex, depthTex, m_raysTex });
 		glUniform1i(loc[13], pass);
 		glDrawArrays(GL_TRIANGLES, 0, 3);
 	}
@@ -2225,7 +2446,7 @@ void R3DEffects::DrawFinish(GLuint colourTex, GLuint markTex, GLuint depthTex, G
 		glActiveTexture(GL_TEXTURE0 + i);
 		glBindTexture(GL_TEXTURE_2D, 0);
 	}
-	if (scissor) {
+	if (m_scissor) {
 		glEnable(GL_SCISSOR_TEST);
 	}
 	glBindVertexArray(0);

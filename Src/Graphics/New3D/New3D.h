@@ -231,6 +231,7 @@ private:
 	void SaveCoordSysRot();
 
 	// Scene database traversal
+	void DrawRoofModel(UINT32 modelAddr);
 	bool DrawModel(UINT32 modelAddr);
 	void DescendCullingNode(UINT32 addr);
 	void DescendPointerList(UINT32 addr);
@@ -258,6 +259,8 @@ private:
 	void DisableRenderStates();
 	void TranslateLosPosition(int inX, int inY, int& outX, int& outY) const;
 	bool ProcessLos(int priority);
+	void DrawFrame(bool los);		// the fog layers and the polygons, into m_r3dFrameBuffers
+	void HalveMap(void);	// 12/29: the map in play at half the size
 	void CalcViewport(Viewport* vp);
 	void TranslateTexture(unsigned& x, unsigned& y, int width, int height, int& page) const;
 
@@ -320,10 +323,11 @@ private:
 	UINT16			m_prevTexCoords[4][2];	// basically relying on undefined behavour
 
 	std::vector<Node>	 m_nodes;				// this represents the entire render frame
+	std::vector<Model>	 m_roofModels;			// pieces of the stage beside the picture: they can be the roof over what is in it (R3DEffects::DrawRoofMap())
 	std::vector<FVertex> m_polyBufferRam;		// dynamic polys
 	std::vector<FVertex> m_polyBufferRom;		// rom polys
 	std::unordered_map<UINT32, std::shared_ptr<std::vector<Mesh>>> m_romMap;	// a hash table for all the ROM models. The meshes don't have model matrices or tex offsets yet
-	TextureBank			m_textureBank[14];	// 0-1 texture RAM pages, 2-3 Spikeout ghost pages, 4-5 (12/20 dev) Spikers Battle textures, 6-9 (12/21) their clothes in 8 colours, 10-13 (12/22) the third set's
+	TextureBank			m_textureBank[18];	// 0-1 texture RAM pages, 2-3 Spikeout ghost pages, 4-5 (12/20 dev) Spikers Battle textures, 6-9 (12/21) their clothes in 8 colours, 10-13 (12/22) the third set's
 
 	GLuint m_vao;
 	VBO m_vbo;								// large VBO to hold our poly data, start of VBO is ROM data, ram polys follow
@@ -332,6 +336,7 @@ private:
 	R3DFrameBuffers m_r3dFrameBuffers;
 	R3DEffects m_effects;
 	bool m_shadowMapDrawn = false;		// this frame
+	bool m_roofShadows = false;
 	unsigned	m_effectFrame = 0;					// moves the water
 	GLuint m_aaTarget;						// optional, maybe zero
 

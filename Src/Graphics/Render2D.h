@@ -104,9 +104,13 @@ public:
 	// of the figure 416 x 768). They are drawn under the top surface, where the layer's lines leave them open.
 	struct AiPic { int cell; bool body; float x, y, w, h; };
 	bool AiTeamAvailable(void);
+  int AiTeamCols(void) const { return m_aiTeamCols; }
 	void SetAiTeamShown(bool on) { m_aiTeamShown = on; }	// the lines were really left open in this frame
 	void SetAiTeam(const AiPic *p, int n, float r, float g, float b) { m_aiTeamN = n; for (int i = 0; i < n; i++) m_aiPic[i] = p[i]; m_aiTeamOff[0] = r; m_aiTeamOff[1] = g; m_aiTeamOff[2] = b; }
 	void SetSel8(const Sel8 &s) { m_sel8 = s; }
+	// 12/29 (owner): the HUD at half the size (AllyList.h): parts = MINI_ bits, px = 496 x 384 with the game's own pixels of them,
+	// at = where the n bars stood, in the list's order
+	void SetMini(int parts, const uint32_t *px, const int (*at)[2], int n, float r, float g, float b);
 	void SetCharSel(bool on) { m_charSelOn = on; }
 	void SetCharSelSB(bool on) { m_charSelSB = on; }	// 12/21: the faces are all the game layer's (the Spikers Battle four)
 	void SetGate(bool on, int top, int bottom, bool full, bool gate) { m_gateOn = on; m_gateReal = gate; m_gateTop = top; m_gateBot = bottom; m_gateFull = full; }   // 12/01 (owner): the gate before a game -> title_gate.png               // 12/01 (owner): the character select screen (bottom layers) -> CharSel.png
@@ -261,7 +265,7 @@ private:
 	void   DrawAiHud(void);
 	void   DrawAiTeam(bool wide);
 	bool   m_aiTeamShown = false;
-	int    m_aiTeamState = 0, m_aiTeamN = 0;
+	int    m_aiCols = 8, m_aiTeamCols = 8, m_aiTeamState = 0, m_aiTeamN = 0;
 	GLuint m_aiTeamTex = 0;
 	AiPic  m_aiPic[8] = {};
 	float  m_aiTeamOff[3] = {};
@@ -275,6 +279,14 @@ private:
 	int    m_sel8W = 0, m_sel8H = 0;
 	GLuint m_sel8Tex = 0, m_sel8Prog = 0;
 	GLint  m_sel8U[5] = {};
+	int    m_miniParts = 0, m_miniN = 0, m_miniAt[8][2] = {}; float m_miniOff[3] = {};
+	std::vector<uint32_t> m_miniPx;
+	GLuint m_miniTex = 0, m_boltTex = 0;
+	struct MiniText { std::string s; GLuint tex; float w; };	// w: its width when it is 1 high
+	std::vector<MiniText> m_miniText;
+	std::vector<unsigned char> m_miniFont;
+	const MiniText &MiniName(const char *s);
+	void   DrawMini(void);
 	void   DrawCharSelText(void);            // 12/01 (owner): the game's texts on CharSel.png
 	bool   m_cstShaderOk = false;
 	GLSLShader m_cstShader;

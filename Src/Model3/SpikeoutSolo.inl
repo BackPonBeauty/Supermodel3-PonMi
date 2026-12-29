@@ -67,12 +67,16 @@ struct SoloBot
 static SoloBot s_solo[9];		// 2 .. 8
 static UINT8 s_soloTitle[0x100] = {};	// our own head of the title, for the bots that are not in the game
 
-static const char *const kSoloNames[16] = { "spike", "white", "linda", "tenshin", "gorn", "alberto", "hikaru", "fengli",
-	"rudolf", "raphael", "kitty", "shenlong", "champ", "tsuka", "bullet", "clay" };
+static const char *const kSoloNames[20] = { "spike", "white", "linda", "tenshin", "gorn", "alberto", "hikaru", "fengli",
+	"rudolf", "raphael", "kitty", "shenlong", "champ", "tsuka", "bullet", "clay",
+	"junior", "", "", "akemi" };		// 12/29
 static int SoloCharOf(std::string s)
 {
 	for (char &c : s) c = (char) tolower((unsigned char) c);
-	for (int i = 0; i < 16; i++) if (s == kSoloNames[i] || s == std::to_string(i)) return i;
+	if (s.empty() || s == "17" || s == "18") return -1;
+	if (s == "spikejr") return 16;
+	if (s == "minfa") return 19;		// her first name, still in the settings
+	for (int i = 0; i < 20; i++) if (s == kSoloNames[i] || s == std::to_string(i)) return i;
 	return -1;
 }
 static void SoloPick(int n)		// for its next game
@@ -81,7 +85,8 @@ static void SoloPick(int n)		// for its next game
 	static UINT32 x = 0;
 	if (!x) x = (UINT32) time(NULL) * 2654435761u | 1u;
 	x ^= x << 13; x ^= x >> 17; x ^= x << 5;
-	b.chr = b.want >= 0 ? b.want : (int) ((x >> 8) % (g_sbChars && g_sel8Have ? 16 : 4));
+	b.chr = b.want >= 0 ? b.want : (int) ((x >> 8) % (g_sbChars && g_sel8Have ? 18 : 4));
+	if (b.chr == 17) b.chr = 19;		// (Junior is 16, Akemi 19)
 	if (!(g_sbChars && g_sel8Have)) b.chr &= 3;		// no data of the new characters here: the body's own player
 }
 static UINT8 SoloRunAI(UINT8 *ram, int n)
@@ -124,7 +129,7 @@ static void SpikeoutSoloLoaded(const UINT8 *ram)
 		b.st = SOLO_UNKNOWN; b.dead = false; b.ph = 0;
 		const UINT32 rob = 0x1A0000 + (n - 1) * 0x4000;
 		if ((*(const UINT32 *) &ram[rob] & 1) && (*(const UINT32 *) &ram[0x140128] & (0x80000000u >> (n - 1))))
-			b.chr = (g_sbSlot[n - 1] & 3) * 4 + (ram[(rob + 0x3F00) ^ 3] & 3);
+			b.chr = (g_sbSlot[n - 1] & 7) * 4 + (ram[(rob + 0x3F00) ^ 3] & 3);
 	}
 }
 
