@@ -17,11 +17,11 @@ A Windows build of the Sega Model 3 emulator [Supermodel](https://github.com/trz
 
 ## 🇯🇵 日本語
 
-### ▶️ ボットと一人で遊ぶ（ログインなし）
+### ▶️ ボットと一人で遊ぶ
 
 1. [最新版のzip](https://github.com/BackPonBeauty/Supermodel3-PonMi/releases/latest)をダウンロードして、解凍します
 2. 自分のROM `spikeofe.zip` を `PonMi/Roms/` に入れます（ゲームは入っていません）
-3. コントローラーをつないで `PonMi/PonLuncher.exe` を起動し、**MAIN** タブで **SOLO** を押します（人数は **LINKS** で2〜8人。はじめは8人です）
+3. コントローラーをつないで `PonMi/PonLuncher.exe` を起動し、**DISCORD** タブでログインしてから、**MAIN** タブで **SOLO** を押します（人数は **LINKS** で2〜8人。はじめは8人です）
 
 タイトル画面で **START** を押せば始まります。ボットは自動で入ってきます。
 
@@ -65,7 +65,7 @@ A Windows build of the Sega Model 3 emulator [Supermodel](https://github.com/trz
 
 | ボタン | はたらき |
 |---|---|
-| **SOLO** | ボットと一人で遊びます。ログインはいりません（LINKS は2以上） |
+| **SOLO** | ボットと一人で遊びます。Discord のログインが必要です（LINKS は2以上） |
 | **LUNCH** | ホストとして全部の席を起動し、ロビーに出します。Discord のログインと HOST NAME が必要です |
 | **STOP** | LUNCH で起動したものを全部止めます |
 | **LOBBY** | ロビーを開いて、ほかの人のホストに参加します |
@@ -104,11 +104,11 @@ NETLINK、STREAM、REMOTE の席は、右の欄でボットを選んでおくと
 
 ### ▶️ Play alone with bots
 
-No login, no network setup, nobody to wait for.
+No network setup, nobody to wait for. You log in with Discord once.
 
 1. **Unzip** `Supermodel3-PonMi-….zip`
 2. **Put your own ROM** `spikeofe.zip` in `PonMi/Roms/` (no game is included)
-3. **Plug in your controller**, start `PonMi/PonLuncher.exe`, open the **MAIN** tab and press **SOLO** (**LINKS** = number of players, 2–8; it starts at 8)
+3. **Plug in your controller**, start `PonMi/PonLuncher.exe`, log in on the **DISCORD** tab, open the **MAIN** tab and press **SOLO** (**LINKS** = number of players, 2–8; it starts at 8)
 
 Press **START** at the title. You are player 1, and the bots join by themselves.
 
@@ -147,7 +147,7 @@ Some slots stream the game as video, so a friend **without the ROM** can join to
 
 | Button | What it does |
 |---|---|
-| **SOLO** | You and bots. No login (LINKS 2 or more) |
+| **SOLO** | You and bots. Needs the Discord login (LINKS 2 or more) |
 | **LUNCH** | Starts every slot as a host and lists it in the lobby. Needs the Discord login and a HOST NAME |
 | **STOP** | Stops everything LUNCH started |
 | **LOBBY** | Opens the lobby to join somebody else's game |
@@ -159,8 +159,8 @@ All tabs, options and slot types: [Hosting](#-hosting)
 
 ## 🆕 What's new
 
-- **20261229** — **picture effects** for Spikeout on **F2** (off at the start), the HUD and the map at half the size, FPS on **F3** in every mode. JUNIOR and AKEMI join the additional characters: **this version needs a `sbchars.pak` made with SBCharMaker v16**, an older file is not read. Bots go for the boss first in every stage and use stairs; many fixes to the moves of the additional characters. PonLuncher 3.1.0
-- **20261228** — **SOLO**: play Spikeout Final Edition alone with 1–7 bots in **one** supermodel.exe. Press **SOLO** on PonLuncher's MAIN tab; no Discord login is needed. A player on an online slot can no longer save / load a state or change the save slot. PonLuncher 3.0.9
+- **20261229** — **picture effects** for Spikeout on **F2** (off at the start), the HUD and the map at half the size, FPS on **F3** in every mode. JUNIOR and AKEMI join the additional characters: **every game now starts with a Discord login**. **This version needs a `sbchars.pak` made with SBCharMaker v16**, an older file is not read. Bots go for the boss first in every stage and use stairs; many fixes to the moves of the additional characters. PonLuncher 3.1.0
+- **20261228** — **SOLO**: play Spikeout Final Edition alone with 1–7 bots in **one** supermodel.exe. Press **SOLO** on PonLuncher's MAIN tab; no Discord login was needed (it is since 20261229). A player on an online slot can no longer save / load a state or change the save slot. PonLuncher 3.0.9
 - **20261227** — **ARENA**: the first area can be an arena of our own, and players can fight each other there (**FRIENDLY ATTACK**: 4 VS 4 or ALL). CONTROL > CONFIG no longer crashes in a host folder. Hit fixes for two of the additional characters. PonLuncher 3.0.8
 - **20261226** — a NETLINK client can move over all characters on the first character select again (only four could be reached), and a team mate's face no longer stays in the sky after a player joins. The host screen has the launcher's **DEVELOP** options on a tab of their own, and several supermodel.exe can run at once. The game list shows platform, year and whether the ROM is there. An ini file without this version's own settings gets them written at the first start
 <details>
@@ -390,7 +390,7 @@ PonLuncher opens full screen. Its tabs (CONTROLS, GRAPHICS and AUDIO are greyed 
 5. **DISPLAY** — RESOLUTION (from `Config/Resolution.txt`; KEEP = leave each node as it is), written to the link nodes at LUNCH
 6. **DEVELOP** — test options written to every node at LUNCH: ELECTRIC THUNDER, FLAMING KOMA (KNOCK UP / KNOCK SIDE), P1 SUPERNOVA (slot 1 takes no damage), FISH POSE (TIMER STOP: the countdown stays at 99), TARGET MARKER (a marker over each bot's target), BOSS HP x1 (the boss's life and the damage players take stay as for one player), ARENA (the first area as an arena: ENEMIES = the area's enemies, 1 ENEMY = one enemy that comes back and no boss), FRIENDLY ATTACK (shown with ARENA on: 4 VS 4 = players 1–4 against 5–8, ALL = everybody against everybody), HIT SPHERES (shows the hit spheres), and the log switches (leave them off)
 7. **SAVE** keeps the settings. On MAIN, **LUNCH** launches every slot and lists the host in the lobby, **STOP** ends it, and **LOBBY** starts `PonMi/00` as a client in the lobby
-8. **SOLO** (MAIN, beside LOBBY) starts a game for you alone: you are player 1 and the other places of LINKS (2–8) are bots that join by themselves, all inside the one supermodel.exe of `PonMi/01`. The bots' characters are those chosen in SLOT 2–8 (ORIGINAL / NO BOT = random). No Discord login, and nobody can join from the lobby
+8. **SOLO** (MAIN, beside LOBBY) starts a game for you alone: you are player 1 and the other places of LINKS (2–8) are bots that join by themselves, all inside the one supermodel.exe of `PonMi/01`. The bots' characters are those chosen in SLOT 2–8 (ORIGINAL / NO BOT = random). It needs the Discord login, and nobody can join from the lobby
 
 | Mode | Meaning |
 |------|---------|

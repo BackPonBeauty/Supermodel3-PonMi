@@ -26,6 +26,7 @@ namespace SBChars
   {
     std::string path;                                       // empty = no pack
     std::unordered_map<std::string, uint64_t> at;
+    uint32_t sum = 0;                                       // of the list (Id)
 
     static int Seek(FILE *f, uint64_t o)
     {
@@ -58,7 +59,37 @@ namespace SBChars
       }
       if (!ok) return false;
       at.swap(m); path = file;
+      sum = Sum(2166136261u, list.data(), list.size());
       return true;
+    }
+
+    static uint32_t Sum(uint32_t s, const uint8_t *p, size_t n)   // FNV-1a
+    {
+      for (size_t i = 0; i < n; i++) s = (s ^ p[i]) * 16777619u;
+      return s;
+    }
+
+    // 12/29 (owner: packs with another Akemi must not be linked): which pack this is, for the check when a player joins: the version,
+    // and a sum of the list (every file's name and size) and of the skeletons, where a player's hits come from. "0" = no pack
+    std::string Id() const
+    {
+      if (path.empty()) return "0";
+      uint32_t s = sum, h[4] = {};
+      if (FILE *f = fopen(path.c_str(), "rb"))
+      {
+        if (fread(h, 4, 4, f) == 4)
+          for (const char *dir : { "base/", "", "v2/", "v3/", "v4/" })
+            for (int c = 0; c < 4; c++)
+            {
+              const auto i = at.find(dir + ("sbskel_" + std::to_string(c)) + ".bin");
+              uint8_t b[268] = {};                          // 'BSK1', 22 x vec3
+              if (i != at.end() && !Seek(f, i->second) && fread(b, 1, sizeof(b), f) == sizeof(b)) s = Sum(s, b, sizeof(b));
+            }
+        fclose(f);
+      }
+      char text[32];
+      snprintf(text, sizeof(text), "%u-%08X", h[1], s);
+      return text;
     }
   };
   inline Pack g_pack;

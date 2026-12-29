@@ -5035,6 +5035,47 @@ static void SaveWindowPosToINI(bool place)
   if (size) InfoLog("Window size saved: %d x %d", w, h);
 }
 
+// 12/29 (owner): a game starts only with a Discord login. The login saved in this folder (the lobby's / the host screen's), else the
+// launcher's (PonMi/Config, one up from the cabinet's folder), else that of the host screen that started this program. Without one:
+// a box, then the browser. (A build without Discord keys has no login to ask for)
+static bool RequireDiscordLogin(bool ask)
+{
+  using DiscordAuth::State;
+  const auto have = []() { const State st = DiscordAuth::GetState(); return st == State::LoggedIn || st == State::NotConfigured; };
+  if (have())
+    return true;
+  char host[MAX_PATH] = {};
+  GetEnvironmentVariableA("PONMI_LOGIN_FILE", host, MAX_PATH);
+  for (const char *file : { "../Config/DiscordLogin.ini", (const char *) host })
+    if (*file && std::ifstream(file).good())
+    {
+      DiscordAuth::SetLoginFile(file);
+      if (have())
+        return true;
+    }
+  DiscordAuth::SetLoginFile("Config/DiscordLogin.ini");
+  std::string why;
+  while (ask)
+  {
+    const std::string text = (why.empty() ? std::string() : why + "\n\n") +
+      "ゲームを始めるには、Discord のログインが必要です。\nOK を押すと、ブラウザーでログイン画面が開きます。\n\n"
+      "A Discord login is needed to start a game.\nPress OK to log in with your browser.";
+    wchar_t wide[1024] = {};
+    MultiByteToWideChar(CP_UTF8, 0, text.c_str(), -1, wide, 1023);
+    if (MessageBoxW(nullptr, wide, L"Supermodel", MB_OKCANCEL | MB_ICONINFORMATION | MB_SETFOREGROUND) != IDOK)
+      break;
+    DiscordAuth::StartLogin();
+    while (DiscordAuth::GetState() == State::Waiting)
+      Sleep(100);
+    if (DiscordAuth::GetState() == State::LoggedIn)
+      return true;
+    why = DiscordAuth::StateText();
+  }
+  printf("[Discord] Not logged in: the game is not started.\n");
+  ErrorLog("Not logged in to Discord: the game is not started.");
+  return false;
+}
+
 int main(int argc, char **argv)
 {
   // Handled before anything else so that only the version is printed and nothing
@@ -5466,6 +5507,14 @@ int main(int argc, char **argv)
     ErrorLog("No ROM file specified.");
     return 0;
   }
+  if (rom_specified && !list_games && !list_patches && !output_dat)
+  {
+    Util::Config::Node ini("Global"), all("Global");
+    Util::Config::FromINIFile(&ini, s_configFilePath);
+    Util::Config::MergeINISections(&all, ini, cmd_line.config);
+    if (!RequireDiscordLogin(!all["Headless"].ValueAsDefault<bool>(false)))   // (a cabinet without a window cannot ask)
+      return 1;
+  }
 
   // Load game and resolve run-time config
   Game game;
@@ -5649,7 +5698,7 @@ int main(int argc, char **argv)
         parts.emplace_back(r.second.data.get(), r.second.size);
       if (nlClient)
         NetlinkTime("ROM loaded, hashing the exe and the ROM");
-      NetlinkSetIdentity(game.name, parts, SBChars::g_pack.path.empty() ? 0 : SBChars::SB_PACK_VERSION);
+      NetlinkSetIdentity(game.name, parts, SBChars::g_pack.Id());
       if (nlClient)
         NetlinkTime("exe and ROM hashed");
     }

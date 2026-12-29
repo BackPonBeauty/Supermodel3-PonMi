@@ -409,6 +409,9 @@ namespace HostScreen
   static bool StartProcess(int slot, const std::string &cmd, const char *dir, std::string &why)
   {
     EnsureJob();
+    char login[MAX_PATH] = {};   // 12/29: the cabinets start with this screen's login (Main.cpp RequireDiscordLogin)
+    if (GetFullPathNameA("Config/DiscordLogin.ini", MAX_PATH, login, nullptr))
+      SetEnvironmentVariableA("PONMI_LOGIN_FILE", login);
     STARTUPINFOA si = {};
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi = {};
