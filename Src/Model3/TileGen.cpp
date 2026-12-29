@@ -57,6 +57,7 @@
 #include "Model3/SBPack.h"
 #include "DevEnv.h"
 #include "TileGen.h"
+#include "SBLetters.h"
 #include "Graphics/AllyList.h"
 
 #include <cstring>
@@ -785,19 +786,26 @@ static const UINT32 *SBHudRow(int tile, int vFine)
 	if (!face && !lface && nr < 0)
 		return nullptr;
 	static UINT32 s_face[16][32 * 40], s_name[16][72 * 16];
-	static int s_state[16] = {};
+	static int s_state[16] = {}; static bool s_noFace = false;	// Junior has the game's own face
 	if (s_state[n] == 0)
 	{
 		char fn[64];
 		bool ok = true;
 		snprintf(fn, sizeof(fn), "partover/hud_face_%d.rgba", n);
-		if (FILE *f = SBFile(fn)) { ok &= fread(s_face[n], 4, 32 * 40, f) == 32 * 40; fclose(f); } else ok = false;
+		if (FILE *f = SBFile(fn)) { ok &= fread(s_face[n], 4, 32 * 40, f) == 32 * 40; fclose(f); } else if (n == 12) s_noFace = true; else ok = false;
 		snprintf(fn, sizeof(fn), "partover/hud_name_%d.rgba", n);
-		if (FILE *f = SBFile(fn)) { ok &= fread(s_name[n], 4, nw * 8 * 16, f) == (size_t) (nw * 8 * 16); fclose(f); } else ok = false;
+		if (FILE *f = SBFile(fn)) { ok &= fread(s_name[n], 4, nw * 8 * 16, f) == (size_t) (nw * 8 * 16); fclose(f); }
+		else if (n == 12 || n == 15)	// 12/29: Junior, Akemi: ours
+			for (int y = 0; y < 16; y++) for (int x = 0; x < nw * 8; x++)
+			{
+				const float d = SBChars::LetterDistance(n == 15 ? "AKEMI" : "JUNIOR", (x + 0.5f - 6.5f) / 7.0f, (y + 0.5f - 4.5f) / 7.0f) * 7.0f;
+				s_name[n][y * nw * 8 + x] = d < 0.85f ? 0xFFF0E8F8u : d < 1.9f ? 0xFF000000u : 0;
+			}
+		else ok = false;
 		s_state[n] = ok ? 1 : -1;
 		printf("SB HUD %d: %s (tile %04X)\n", n, ok ? "loaded" : "missing", tile);
 	}
-	if (s_state[n] < 0)
+	if (s_state[n] < 0 || (n == 12 && s_noFace && (face || lface)))
 		return nullptr;
 	if (lface)
 	{
@@ -1155,6 +1163,7 @@ void CTileGen::MiniScan(void)
 	{
 		take(MINI_FRAME, 42, 28, 20, 2); take(MINI_FRAME, 42, 47, 20, 1); take(MINI_FRAME, 42, 30, 1, 17); take(MINI_FRAME, 60, 30, 2, 17);
 		for (int r = 30; r < 47; r++) if (!(m_miniSkip[r] & (1ull << 43))) take(MINI_FRAME, 43, r, 1, 1);
+		for (int c = 44; c < 60; c++) if (!(m_miniSkip[46] & (1ull << c))) take(MINI_FRAME, c, 46, 1, 1);	// 12/30 (owner: a black line below the big map)
 	}
 	if (barEnd(27, 3))
 	{

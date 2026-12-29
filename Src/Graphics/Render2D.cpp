@@ -289,6 +289,7 @@
 #include "Model3/SBPack.h"
 #include "Model3/SBTeam.h"
 #include "Render2D.h"
+#include "Model3/SBLetters.h"
 #include "AllyList.h"
 #define STB_TRUETYPE_IMPLEMENTATION
 #define STBTT_STATIC
@@ -663,10 +664,30 @@ bool CRender2D::Sel8Available(void)
 		if (FILE *f = SBFile("partover/sel8.bin"))
 		{
 			char id[4]; unsigned h[3];
-			if (fread(id, 1, 4, f) == 4 && !memcmp(id, "SEL8", 4) && fread(h, 4, 3, f) == 3 && h[2] == 51 && h[0] <= 4096 && h[1] <= 4096)
+			if (fread(id, 1, 4, f) == 4 && !memcmp(id, "SEL8", 4) && fread(h, 4, 3, f) == 3 && (h[2] == 47 || h[2] == 51) && h[0] <= 4096 && h[1] <= 4096)
 			{
-				m_sel8W = (int)h[0]; m_sel8H = (int)h[1]; m_sel8Rect.resize(51 * 4); m_sel8Px.resize((size_t)h[0] * h[1] * 4);
+				m_sel8W = (int)h[0]; m_sel8H = (int)h[1]; m_sel8Rect.resize(h[2] * 4); m_sel8Px.resize((size_t)h[0] * h[1] * 4);
 				if (fread(m_sel8Rect.data(), 4, m_sel8Rect.size(), f) == m_sel8Rect.size() && fread(m_sel8Px.data(), 1, m_sel8Px.size(), f) == m_sel8Px.size()) m_sel8State = 1;
+				if (m_sel8State > 0 && h[2] == 47)	// 12/29: Junior and Akemi: Spike's and Hikaru's faces (0, 2) and names of our own
+				{
+					m_sel8Rect.resize(51 * 4);
+					for (int k = 0; k < 4; k++) { m_sel8Rect[47 * 4 + k] = m_sel8Rect[0 * 4 + k]; m_sel8Rect[48 * 4 + k] = m_sel8Rect[2 * 4 + k]; }
+					const int ox = 9, letter = 36, rowH = 54;
+					m_sel8Px.resize((size_t) m_sel8W * (m_sel8H + 2 * rowH) * 4, 0);
+					for (int n = 0; n < 2; n++)
+					{
+						const char *text = n ? "AKEMI" : "JUNIOR"; const int w = (int) (letter * 0.88f * strlen(text)) + 2 * ox;
+						const unsigned q[4] = { 0, (unsigned) (m_sel8H + n * rowH), (unsigned) std::min(w, m_sel8W), 52 };
+						for (int k = 0; k < 4; k++) m_sel8Rect[(49 + n) * 4 + k] = q[k];
+						for (unsigned y = 0; y < q[3]; y++) for (unsigned x = 0; x < q[2]; x++)
+						{
+							const float d = SBChars::LetterDistance(text, (x + 0.5f - ox) / letter, (y + 0.5f - 8) / letter) * letter;
+							unsigned char *px = &m_sel8Px[((size_t) (q[1] + y) * m_sel8W + x) * 4];
+							px[0] = px[1] = px[2] = 255; px[3] = (unsigned char) (std::clamp(4.7f - d, 0.0f, 1.0f) * 255);
+						}
+					}
+					m_sel8H += 2 * rowH;
+				}
 			}
 			fclose(f);
 		}

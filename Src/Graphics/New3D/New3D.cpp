@@ -45,9 +45,11 @@
 
 #define NEAR_PLANE 1e-3f
 #include "Graphics/AllyList.h"
+#include <functional>
 
 extern bool g_texLog;   // R3DShader.cpp (11/15 TexLog)
 
+extern const UINT8 *g_sbCrom;	// 12/29 (Model3.cpp)
 extern volatile UINT8 g_sbColour[8];	// 12/21: the players' costume colours 0-7 (Model3.cpp)
 extern volatile INT16 g_sbHand[8][2];	// 12/22: the new characters' hand shapes (Model3.cpp SBGripTick)
 extern volatile UINT8 g_sbBody[8]; extern volatile float g_sbPos[8][3]; extern volatile int g_sbSelf;	// 12/22 (Model3.cpp)
@@ -635,6 +637,42 @@ static std::vector<UINT16> s_sbClothes, s_sbClothes2;	// 12/22: 2 = the third se
 static std::unordered_map<int, std::pair<int, int>> s_sbClothesAt;	// texture index -> x, y in a cell
 static bool s_mapIconsOk = false;
 static int s_mapIcons = 0;	// how many icons partover/mapicon.bin has
+// 12/29 (owner: "the emulator has the Spikeout ROM, is there anything to extract?"): Akemi's textures are the enemy Akemi's, from the game's
+// own CROM (bank 3): eight of 128 x 128 texels, two below each other and four side by side, each followed by its smaller sizes, in tiles of 8 x 8. The trousers are
+// made in the 8 colours; red, blue and green are close to the game's own three. out: four sheets of two cells, 1024 x 1024 each
+static const int s_akRect[21][4] = { { 448, 0, 64, 64 }, { 320, 0, 64, 128 }, { 256, 0, 64, 128 }, { 0, 128, 64, 128 }, { 384, 128, 64, 64 }, { 128, 64, 64, 64 }, { 0, 0, 128, 128 }, { 384, 192, 64, 64 }, { 192, 64, 32, 64 }, { 224, 64, 32, 64 }, { 64, 192, 64, 32 }, { 128, 128, 128, 64 }, { 128, 192, 128, 64 }, { 448, 128, 64, 128 }, { 64, 128, 64, 64 }, { 256, 128, 128, 128 }, { 64, 224, 64, 32 }, { 448, 64, 64, 64 }, { 384, 0, 64, 64 }, { 384, 96, 64, 32 }, { 128, 0, 128, 64 } };
+static bool SBAkemiTextures(std::vector<UINT16> &out)
+{
+	static const int dec[16] = { 1, 0, 5, 4, 9, 8, 13, 12, 3, 2, 7, 6, 11, 10, 15, 14 };	// two rows of a tile (Real3D.cpp decode8x8)
+	static const float kDye[8][4] = { { 0, .75f, 1.15f, 0 }, { .6f, .7f, 1.15f, 0 }, { 0, 0, 0, -1 }, { .135f, .8f, 1.7f, 0 }, { .92f, .5f, 1.7f, 0 }, { .76f, .6f, 1.25f, 0 }, { 0, .03f, .45f, 0 }, { .6f, .04f, 1.9f, .12f } };	// hue, saturation, value x, value + (-1: as it is)
+	const UINT16 *src = (const UINT16 *) (g_sbCrom + 0x800000 + 0x1855504);
+	std::vector<UINT16> raw(512 * 256);
+	for (int s = 0; s < 8; s++, src += 0xAAA0 / 2)
+		for (int t = 0; t < 16 * 16; t++)
+			for (int i = 0; i < 64; i++)
+				raw[(size_t) ((s & 1) * 128 + (t / 16) * 8 + i / 8) * 512 + (s >> 1) * 128 + (t % 16) * 8 + i % 8] = src[t * 64 + (i & ~15) + dec[i & 15]] & 0x7FFF;
+	out.assign(2048 * 4096, 0);
+	for (int c = 0; c < 8; c++)
+		for (int y = 0; y < 256; y++)
+			for (int x = 0; x < 512; x++)
+			{
+				UINT16 v = raw[(size_t) y * 512 + x];
+				const bool trousers = (x >= 128 && x < 256 && y >= 128) || (x >= 256 && x < 384 && y < 128);
+				const float r = (v >> 10 & 31) / 31.0f, g = (v >> 5 & 31) / 31.0f, b = (v & 31) / 31.0f, hi = std::max({ r, g, b }), lo = std::min({ r, g, b });
+				if (trousers && kDye[c][3] >= 0 && hi > 0 && (hi - lo) / hi > .12f)
+				{
+					const float d = hi - lo, hue = (hi == r ? std::fmod((g - b) / d + 6.0f, 6.0f) : hi == g ? (b - r) / d + 2.0f : (r - g) / d + 4.0f) / 6.0f;
+					if (hue > .12f && hue < .36f)
+					{
+						const float val = std::min(1.0f, kDye[c][3] + hi * kDye[c][2]);
+						auto f = [&](float n) { const float k = std::fmod(n + kDye[c][0] * 6.0f, 6.0f); return (UINT16) ((val - val * kDye[c][1] * std::max(0.0f, std::min({ k, 4.0f - k, 1.0f }))) * 31.0f + .5f); };
+						v = (UINT16) (f(5) << 10 | f(3) << 5 | f(1));
+					}
+				}
+				out[(size_t) ((c >> 1) * 1024 + y) * 2048 + (c & 1) * 1024 + x] = v;
+			}
+	return true;
+}
 static void LoadSBTextures()
 {
 	static bool tried = false;
@@ -696,19 +734,10 @@ static void LoadSBTextures()
 			for (unsigned i = 0; i < n && i < 256 && fread(e, 4, 3, f) == 3; i++) s_sbClothesAt[e[0]] = { e[1], e[2] + 1024 };	// y >= 1024: the second group
 		fclose(f);
 	}
-	if (FILE *f = SBFile("partover/cpage3.bin"))	// 12/29: u32 n, n x i32 x y w h in a cell; the four sheets
+	if (g_sbCrom && SBAkemiTextures(s_sbClothes3))
 	{
-		UINT32 n = 0; int e[4];
-		std::vector<std::array<int, 4>> at;
-		if (fread(&n, 4, 1, f) == 1 && n <= 64) for (UINT32 i = 0; i < n && fread(e, 4, 4, f) == 4; i++) at.push_back({ e[0], e[1], e[2], e[3] });
-		s_sbClothes3.resize(2048 * 4096);
-		if (at.size() != n || !n || fread(s_sbClothes3.data(), 2, s_sbClothes3.size(), f) != s_sbClothes3.size()) s_sbClothes3.clear();
-		else
-		{
-			s_skinTexBase = (int) (s_sbTexInfo.size() / 5);
-			for (const auto &a : at) { s_sbClothesAt[(int) (s_sbTexInfo.size() / 5)] = { a[0], a[1] + 2048 }; for (int v : { a[0], a[1], a[2], a[3], 0 }) s_sbTexInfo.push_back(v); }
-		}
-		fclose(f);
+		s_skinTexBase = (int) (s_sbTexInfo.size() / 5);
+		for (const auto &a : s_akRect) { s_sbClothesAt[(int) (s_sbTexInfo.size() / 5)] = { a[0], a[1] + 2048 }; for (int v : { a[0], a[1], a[2], a[3], 0 }) s_sbTexInfo.push_back(v); }
 	}
 	if (g_arena.ok)	// 12/23: the arena's textures in the free part of the sheet (y 1728-1983)
 	{
@@ -724,6 +753,8 @@ static void LoadSBTextures()
 	fprintf(stderr, "partover textures: page %s, %u entries, %u clothes\n", s_sbPage.empty() ? "none" : "loaded", (unsigned)(s_sbTexInfo.size() / 5), (unsigned) s_sbClothesAt.size()); fflush(stderr);
 }
 static const std::vector<float> *s_partOverCur = nullptr;
+struct SBTaken { int rect[4]; std::vector<FVertex> v; };
+static std::vector<SBTaken> *s_akTake = nullptr;	// CacheModel gives a model's polygons here instead of making it
 // 12/22 (owner: a new character's icon on the mini map was the old one's): in link play the others stand on the map as small
 // tinted faces, one VROM model per body (0x58D0E0 + 0x2A x body). A Spikers Battle player's is drawn from partover/mapicon.bin
 // (4 x 32 x 32 T1RGB5, pasted into our sheet at y 1984) with the same frame and tint.
@@ -1455,7 +1486,7 @@ bool CNew3D::DrawModel(UINT32 modelAddr)
 	}
 	const int iconBody = s_mapVp && modelAddr >= 0x58D0E0 && modelAddr <= 0x58D15E && (modelAddr - 0x58D0E0) % 0x2A == 0 ? (int) (modelAddr - 0x58D0E0) / 0x2A : -1;
 	const int iconSlot = iconBody >= 0 ? MapIconSlot(iconBody) : -1;
-	const bool icon = iconSlot >= 0 && g_sbSlot[iconSlot] != 0 && MapIconsReady();
+	const bool icon = iconSlot >= 0 && g_sbSlot[iconSlot] != 0 && MapIconsReady() && (g_sbSlot[iconSlot] != 4 || s_mapIcons >= 16 || iconBody == 3);	// 12/29: Junior has Spike's, the game's own
 	if (iconBody >= 0 && DevEnv("PONMI_MAPLOG"))	// TEMP
 	{
 		static FILE *f = fopen("mapicon.txt", "w"); static UINT32 lf = 0; static int n = 0;
@@ -1467,7 +1498,7 @@ bool CNew3D::DrawModel(UINT32 modelAddr)
 			fclose(t);
 		}
 	}
-	const int iconN = icon ? iconBody + (g_sbSlot[iconSlot] > 1 && s_mapIcons >= g_sbSlot[iconSlot] * 4 ? (g_sbSlot[iconSlot] - 1) * 4 : 0) : -1;	// 12/22: the third set's own
+	const int iconN = icon && g_sbSlot[iconSlot] == 4 && s_mapIcons < 16 ? 2 : icon ? iconBody + (g_sbSlot[iconSlot] > 1 && s_mapIcons >= g_sbSlot[iconSlot] * 4 ? (g_sbSlot[iconSlot] - 1) * 4 : 0) : -1;	// 12/22: the third set's own
 	// 12/23 Arena: a piece of the scenery (turned as the world is, only moved) near the building is cached apart, without its
 	// polygons inside the building
 	float arenaOff[3] = {};
@@ -2710,6 +2741,11 @@ void CNew3D::CacheModel(Model *m, const UINT32 *data)
 
 	} while (ph.NextPoly());
 
+	if (s_akTake)	// 12/29: only its polygons are wanted (SBAkemiSkin)
+	{
+		for (const auto &it : sMap) s_akTake->push_back({ { it.second.x, it.second.y, it.second.width, it.second.height }, it.second.verts });
+		return;
+	}
 	if (s_partOverCur)
 	{
 		SortingMesh base;
@@ -3111,10 +3147,10 @@ static const float *SBSkelK(int variant, int body)
 	return it->second ? it->second->data() : nullptr;
 }
 
-// 12/29 (owner: Akemi's own model): partover/v4/sbskin_3.bin, one skin over all the bones: 'SKN1', u32 vertices, u32 groups;
-// 2 hanging chains (u32 the head's axis their level follows, u32 nodes, 3 x point in the head's frame: the fixed root, then the
-// nodes); vertices: u v, then 4 x (our part name or 19 20 21 = the chains' nodes, weight, position, normal in that one's frame);
-// groups: u32 kind (0 always, 1 / 2 the hands nm 14 / 13), u32 shape (0 fist, 1, 2 open), u32 n, n x (texture | flags, 3 vertices)
+// 12/29 (owner: Akemi's own model): one skin over all the bones. 2 hanging chains (the head's axis their level follows, how many nodes, their
+// places in the head's frame: the fixed root, then the nodes); vertices: u v, then 4 x (our part name or 19 20 21 = the chains' nodes,
+// weight, position, normal in that one's frame); groups: kind (0 always, 1 / 2 the hands nm 14 / 13), shape (0 fist, 1, 2 open), n x (texture |
+// flags, 3 vertices)
 struct SBSkin
 {
 	struct Chain { UINT32 axis = 0, n = 0; float p[3][3] = {}; } chain[2];
@@ -3122,41 +3158,53 @@ struct SBSkin
 	std::vector<std::array<float, 34>> v;
 	std::vector<Group> g;
 };
-static const SBSkin *FindSkin(int variant, int body)
+// Akemi from the game's own ROM (owner: "Akemi's parts and looks, Hikaru's base and stance, Shenlong's moves"): the enemy Akemi's parts (her
+// elbows and forearms are apart). The place is where a part's joint is in it (measured from the game's own drawing); her bones are not as long
+// as Hikaru's, on whose skeleton she stands, so each part is made longer or shorter along its bone
+static const SBSkin *SBAkemiSkin(const std::function<void(UINT32)> &cache)
 {
-	static std::unordered_map<int, std::shared_ptr<SBSkin>> s_all;
-	const int key = body * 8 + SBV(variant);
-	auto it = s_all.find(key);
-	if (it == s_all.end())
+	struct Part { UINT32 addr; int name; float joint[3]; };
+	static const Part kPart[] = { { 0x167BA4, 8, { -0.0007f, 0.0637f, 0.0702f } }, { 0x167C92, 7, { 0.0003f, 0.0638f, 0.0702f } }, { 0x167D80, 6, { -0.2687f, 0.0216f, -0.0031f } }, { 0x167E39, 5, { -0.2687f, 0.0216f, 0.0027f } }, { 0x167EF2, 2, { 0.0151f, 0.0000f, -0.1149f } }, { 0x16827D, 10, { -0.1181f, 0.0040f, 0.0011f } }, { 0x16843F, 9, { -0.1182f, 0.0045f, -0.0016f } }, { 0x168601, 0, { -0.1156f, 0.0144f, 0.0000f } }, { 0x168779, 4, { -0.2105f, -0.0010f, 0.0081f } }, { 0x168881, 3, { -0.2105f, -0.0010f, -0.0085f } }, { 0x168989, 1, { -0.1135f, 0.0469f, -0.0000f } }, { 0x168BC8, 14, { -0.0540f, 0.0053f, 0.0325f } }, { 0x168C8E, 13, { -0.0534f, 0.0053f, -0.0330f } }, { 0x168D54, 12, { -0.0277f, 0.0128f, 0.0391f } }, { 0x168DAF, 12, { -0.1287f, 0.0048f, 0.0401f } }, { 0x168E19, 11, { -0.0271f, 0.0128f, -0.0396f } }, { 0x168E74, 11, { -0.1281f, 0.0048f, -0.0406f } } };
+	static const float kFit[15][3] = { { 1.36f, 1, .95f }, { 1.28f, 1, .95f }, { 1, 1, 1 }, { .836f, 1, 1 }, { .836f, 1, 1 }, { 1.009f, 1, 1 }, { 1.009f, 1, 1 }, { 1, .72f, 1 }, { 1, .72f, 1 },
+		{ 1.02f, 1, 1 }, { 1.02f, 1, 1 }, { .92f, 1, 1 }, { .92f, 1, 1 }, { 1, 1, 1 }, { 1, 1, 1 } };
+	static SBSkin s_skin; static int s_state = 0;
+	if (s_state) return s_state > 0 ? &s_skin : nullptr;
+	s_state = -1;
+	LoadSBTextures();
+	if (s_skinTexBase < 0) return nullptr;
+	for (int c = 0; c < 2; c++) { s_skin.chain[c].axis = c ? 0 : 1; s_skin.chain[c].n = 2; s_skin.chain[c].p[1][0] = -.05f; }	// no hanging hair: nothing hangs on them
+	SBSkin::Group g;
+	for (const Part &p : kPart)
 	{
-		std::shared_ptr<SBSkin> s;
-		char name[64];
-		sprintf(name, "%ssbskin_%d.bin", SBDirOf(variant), body);
-		if (FILE *f = variant == 4 ? SBFile(name) : nullptr)
+		std::vector<SBTaken> T;
+		s_akTake = &T; cache(p.addr); s_akTake = nullptr;
+		for (const SBTaken &t : T)
 		{
-			LoadSBTextures();
-			UINT32 h[3] = {};
-			bool ok = s_skinTexBase >= 0 && fread(h, 4, 3, f) == 3 && h[0] == 0x314E4B53 && h[1] < 65536 && h[2] < 64;
-			s = std::make_shared<SBSkin>();
-			for (auto &c : s->chain) ok = ok && fread(&c.axis, 4, 2, f) == 2 && fread(c.p, 4, 9, f) == 9 && c.axis < 3 && c.n >= 2 && c.n <= 3;
-			if (ok) { s->v.resize(h[1]); ok = fread(s->v.data(), sizeof(s->v[0]), h[1], f) == h[1]; }
-			for (UINT32 i = 0; ok && i < h[2]; i++)
-			{
-				UINT32 e[3]; SBSkin::Group g;
-				ok = fread(e, 4, 3, f) == 3 && e[2] < 65536;
-				if (!ok) break;
-				g.kind = e[0]; g.shape = e[1]; g.t.resize((size_t) e[2] * 4);
-				ok = fread(g.t.data(), 4, g.t.size(), f) == g.t.size();
-				for (size_t k = 0; ok && k < g.t.size(); k++) if (k % 4) ok = g.t[k] >= 0 && (size_t) g.t[k] < s->v.size();
-				s->g.push_back(std::move(g));
-			}
-			if (!ok) s.reset();
-			fclose(f);
-			fprintf(stderr, "sbskin %s: %u vertices, %u groups\n", name, s ? (unsigned) s->v.size() : 0, s ? (unsigned) s->g.size() : 0); fflush(stderr);
+			int tex = -1; float lo[2] = { 1e9f, 1e9f };
+			for (int k = 0; k < 21; k++) if (!memcmp(s_akRect[k], t.rect, sizeof(t.rect))) tex = k;
+			if (tex < 0) { printf("Akemi: another texture in part %06X (%d %d %d %d)\n", p.addr, t.rect[0], t.rect[1], t.rect[2], t.rect[3]); return nullptr; }	// not the ROM we know
+			for (const FVertex &v : t.v) for (int j = 0; j < 2; j++) lo[j] = std::min(lo[j], v.base.texcoords[j]);
+			for (size_t q = 0; q + 4 <= t.v.size(); q += 4)
+				for (int half = 0; half < 2; half++)
+				{
+					const Vertex *V[3] = { &t.v[q].base, &t.v[q + 1 + half].base, &t.v[q + 2 + half].base };
+					if (Vertex::Equal(*V[0], *V[1]) || Vertex::Equal(*V[1], *V[2]) || Vertex::Equal(*V[0], *V[2])) continue;
+					g.t.push_back(tex);
+					for (const Vertex *w : V)
+					{
+						std::array<float, 34> o = {};
+						for (int j = 0; j < 2; j++) o[j] = w->texcoords[j] - std::floor(lo[j]);
+						o[2] = (float) p.name; o[3] = 1.0f; o[10] = o[18] = o[26] = -1.0f;
+						for (int j = 0; j < 3; j++) { o[4 + j] = (w->pos[j] - p.joint[j]) * kFit[p.name][j]; o[7 + j] = w->normal[j]; }
+						g.t.push_back((int) s_skin.v.size()); s_skin.v.push_back(o);
+					}
+				}
 		}
-		it = s_all.emplace(key, s).first;
 	}
-	return it->second.get();
+	if (g.t.empty()) return nullptr;
+	s_skin.g.push_back(std::move(g)); s_state = 1;
+	printf("Akemi: %u triangles from the game's ROM\n", (unsigned) (s_skin.v.size() / 3));
+	return &s_skin;
 }
 struct SBSkinState { float rel[19][16] = {}; bool known[19] = {}; UINT64 frame = 0; float eye[16] = {}; float pos[2][3][3] = {}, vel[2][3][3] = {}; };
 static SBSkinState s_sbSkinState[8];
@@ -3473,7 +3521,7 @@ void CNew3D::SBWeldPass()
 				}
 				done[c] = true;
 			}
-			if (const SBSkin *skin = FindSkin(variant, body))	// 12/29: one skin in place of all the parts
+			if (const SBSkin *skin = variant != 4 || body != 3 ? nullptr : SBAkemiSkin([this](UINT32 a) { Model m; m.meshes = std::make_shared<std::vector<Mesh>>(); m.dynamic = true; CacheModel(&m, TranslateModelAddress(a)); }))	// 12/29: one skin in place of all the parts
 			{
 				for (int nm = 0; nm < 19; nm++)	// cut off from the hip by a part outside the picture: as the game has it
 					if (has[nm] && !done[nm]) { memcpy(newF[nm], oldF[nm], sizeof(newF[nm])); done[nm] = true; }

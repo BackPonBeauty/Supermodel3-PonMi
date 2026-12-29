@@ -394,6 +394,7 @@ static const Spikeout8LinkPatch s_spikeout8PlayersPatches[] =
   { 0x28B6C, 0x3DE0001B, 0x3DE0001C },  // player-enemy distance loop: enemy Rob base 0x1B0000 -> 0x1C0000 (Enemy 4)
   { 0x28B80, 0x3AD40004, 0x3AD40008 },  // player-enemy distance loop: slot index r20 + 8 (Enemies 4-15 = slots 8-19)
   { 0x28BA0, 0x2C140010, 0x2C14000C },  // player-enemy distance loop: count 16 -> 12 (Enemies 4-15)
+  { 0x2D1B4, 0x3DE0001B, 0x3DE0001C },  // 12/30 (owner: the attract demo was off to the left): its camera looks between player 1 and the first enemy = Enemy 4
   { 0x27274, 0x39000004, 0x39000008 },  // collision detection (0x2725C): 8 players in the player loop
   // Collision detection (0x2725C): loop over enemies 4-15 only (skip 0-3 which are players 5-8)
   { 0x272C4, 0x3BC3000C, 0x3BC3001C },  // player-enemy loop: fa_enemy offset 0xC -> 0x1C (Enemy 4)

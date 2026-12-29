@@ -9,7 +9,7 @@ A Windows build of the Sega Model 3 emulator [Supermodel](https://github.com/trz
 
 ### [⬇️ 最新版をダウンロード / Download the latest version](https://github.com/BackPonBeauty/Supermodel3-PonMi/releases/latest)
 
-> Build 20261229 / PonLuncher 3.1.0 · Windows 10 / 11, 64-bit
+> Build 20261230 / PonLuncher 3.1.0 · Windows 10 / 11, 64-bit
 
 **[日本語](#-日本語)** · **[English](#-english)**
 
@@ -159,7 +159,8 @@ All tabs, options and slot types: [Hosting](#-hosting)
 
 ## 🆕 What's new
 
-- **20261229** — **picture effects** for Spikeout on **F2** (off at the start), the HUD and the map at half the size, FPS on **F3** in every mode. JUNIOR and AKEMI join the additional characters: **every game now starts with a Discord login**. **This version needs a `sbchars.pak` made with SBCharMaker v16**, an older file is not read. Bots go for the boss first in every stage and use stairs; many fixes to the moves of the additional characters. PonLuncher 3.1.0
+- **20261230** — takes the place of 20261229, which was withdrawn for its defects. The additional characters stand on the floor at their own height, AKEMI has a look of her own, and GORN, ALBERTO, HIKARU and FENGLI have their costume colours from blue on. **The `sbchars.pak` made with SBCharMaker v15.1 is read again** (one made with v16 too), and JUNIOR and AKEMI come with it. The figures of MAKE A TEAM!! no longer shake, and the demo's camera is back in its place. PonLuncher 3.1.0
+- **20261229** (withdrawn) — **picture effects** for Spikeout on **F2** (off at the start), the HUD and the map at half the size, FPS on **F3** in every mode. JUNIOR and AKEMI join the additional characters: **every game now starts with a Discord login**. Bots go for the boss first in every stage and use stairs; many fixes to the moves of the additional characters. PonLuncher 3.1.0
 - **20261228** — **SOLO**: play Spikeout Final Edition alone with 1–7 bots in **one** supermodel.exe. Press **SOLO** on PonLuncher's MAIN tab; no Discord login was needed (it is since 20261229). A player on an online slot can no longer save / load a state or change the save slot. PonLuncher 3.0.9
 - **20261227** — **ARENA**: the first area can be an arena of our own, and players can fight each other there (**FRIENDLY ATTACK**: 4 VS 4 or ALL). CONTROL > CONFIG no longer crashes in a host folder. Hit fixes for two of the additional characters. PonLuncher 3.0.8
 - **20261226** — a NETLINK client can move over all characters on the first character select again (only four could be reached), and a team mate's face no longer stays in the sky after a player joins. The host screen has the launcher's **DEVELOP** options on a tab of their own, and several supermodel.exe can run at once. The game list shows platform, year and whether the ROM is there. An ini file without this version's own settings gets them written at the first start

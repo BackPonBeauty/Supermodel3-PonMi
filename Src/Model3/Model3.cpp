@@ -404,6 +404,7 @@ static int g_spikeoutAIChar = -1;   // AIChar (11/14): the character a bot picks
 // cabinet draws that player the same; g_sbSlot[slot] is the result for the renderer (New3D.cpp, which tells the slot by
 // the costume's texture offset). A bot takes AIChar gorn / alberto / hikaru / fengli (or 4-7).
 bool g_sbChars = false;
+const UINT8 *g_sbCrom = nullptr;	// 12/29: the game's own CROM, banks from 0x800000 (New3D.cpp: Akemi's textures)
 static UINT8 s_sbOwn = 0;
 static int s_sbOwnLoad = -1;	// 12/27: the published set of a state just loaded (SpikeoutSBCharsTick)
 static bool s_sbOwnKeep = false;	// 12/27: who plays came with a state: a bot keeps that set until its next select / continue
@@ -801,14 +802,17 @@ static void SBAkemiLoad(const UINT8 *crom)
 	for (int t = 0; t < 2; t++)
 		for (UINT32 id = 1; id <= kSBMotMax; id++)
 		{
-			const UINT8 *e = crom + (((t ? g_sbMotTab[kSBSets] : g_sbMotTab[7]) + (id - 1) * 24) & 0x7FFFFF);
+			// 12/29 (owner: "the stance Hikaru's"): standing is motion 621 on Tenshin's body and 351 on Linda's, hers; walking 2586 and 2132
+			const UINT32 hers = t || !g_sbMotTab[2] ? 0 : id == 621 ? 351 : id == 2586 ? 2132 : 0;
+			const bool stand = hers && g_sbMotHas[2][hers];
+			const UINT8 *e = crom + (((t ? g_sbMotTab[kSBSets] : stand ? g_sbMotTab[2] : g_sbMotTab[7]) + ((stand ? hers : id) - 1) * 24) & 0x7FFFFF);
 			UINT32 p[6]; memcpy(p, e, 24);
 			const size_t at = (size_t) (t * kSBMotMax + id - 1) * 24;
 			for (int k = 0; k < 6; k++) put32(at + 4 * k, p[k]);
 			if (id > 3400 || p[1] < 0xFF000000u || p[5] < 0xFF000000u) continue;	// (the thrown one's: as they are)
 			const auto it = done.find(p[5]);
 			if (it != done.end()) { put32(at + 20, it->second); continue; }
-			const float k = !t && g_sbMotHas[7][id] ? his : base;
+			const float k = stand ? 1.0f : !t && g_sbMotHas[7][id] ? his : base;
 			UINT32 a = p[1], cnt = p[2], ty = p[4], v = p[5]; const size_t from = out.size(); bool ok = false;
 			for (int b = 0; b < 40; b++, a += 4)
 			{
@@ -856,6 +860,30 @@ static bool SBSkelRead(const UINT8 *ram, UINT32 addr, UINT32 *out)
 	(void)addr;
 	if (j >= 25 || kSBSkelLinda[j] < 0) return false;
 	memcpy(out, &g_sbSkel[v][ch][kSBSkelLinda[j]][k], 4);
+	return true;
+}
+// 12/29 (owner: "Akemi floats a little above the floor", then "the others too"): the game turns every character's joints as if all had the
+// same legs, then lifts the hip by how much longer the character's own are: a table by character at 0xFFF6C0F0, 2 floats each, the metres
+// (second) and 1 + metres / 1.03 (first). The additional characters had the ones of the bodies they stand on. Theirs are Spikers Battle's
+// own (its table by character, 0x3C bytes each, has the four of Spikeout with the same numbers); Akemi stands on Hikaru's bones.
+// The player is in r14, at 0x2F554 in r15, at 0x33B20 in r3; at 0x6364C it is asked for the one held (+0x110)
+static bool SBTallRead(const UINT8 *ram, UINT32 addr, UINT32 *out)
+{
+	static const float kTall[3][4] = {
+		{ 0.15f, 0.12f, 0.01f, 0.07f },		// Gorn, Alberto, Hikaru, Fengli
+		{ 0.11f, 0.19f, 0.13f, 0.11f },		// Rudolf, Raphael, Kitty, Shenlong
+		{ 0.079f, 0.079f, 0.08f, 0.07f } };	// Champ, Tsuka, Bullet, Clay
+	const UINT32 pc = ppc_get_pc(), body = (addr - 0xFFF6C0F0) >> 3;
+	UINT32 r = ppc_get_gpr(pc == 0x2F554 ? 15 : pc == 0x33B20 ? 3 : 14);
+	if (pc == 0x6364C && r >= 0x100000 && r < 0x7FC000) r = *(const UINT32 *) &ram[r + 0x110];
+	if (r < 0x1A0000 || r >= 0x1C0000 || (r & 0x3FFF)) return false;
+	const unsigned nd = (r - 0x1A0000) >> 14;
+	if ((nd >= 4 && nd >= ram[0x10065A ^ 3]) || ram[(r + 0x3F00) ^ 3] != body) return false;
+	const unsigned set = g_sbSlot[nd];
+	if (set < 1 || set > 4 || !g_sbSkelHas[set][body]) return false;
+	if (set == 4 && body != 3) return false;
+	const float m = set == 4 ? kTall[0][2] : kTall[set - 1][body], v = addr & 4 ? m : 1.0f + m / 1.03f;
+	memcpy(out, &v, 4);
 	return true;
 }
 static bool g_spikeoutAIRandSel = true;   // AIrandSel (11/17): 1 = a continue's select picks a character at random (LEFT 0-3
@@ -1678,6 +1706,16 @@ static UINT32 SpikeoutColourBody(const UINT8 *ram, UINT32 other, UINT32 node)
 	const UINT32 own = *(const UINT32 *) &ram[0x150060 + 4 * (node & 15)];
 	return setOf(other) == setOf(own) ? ram[((other & 0x7FFFFF) + 0x25) ^ 3] : 0xFFu;
 }
+// 12/29 (owner: "Gorn, Hikaru, Alberto, Fengli: blue, red, green, orange, pink, purple, black, white; the others as they are"):
+// the first set has the first two colours of the order the other way round. The game counts how many show each colour and takes
+// the first of the least used: the colours go in (0x3530, "clrlwi r3,r3,29") and the place comes out (0x3DD4, "mr r3,r18")
+static UINT32 SpikeoutColourOrder(const UINT8 *ram, UINT32 node, UINT32 c)
+{
+	const UINT32 rec = *(const UINT32 *) &ram[0x150060 + 4 * (node & 15)] & 0x7FFFFF;
+	const UINT32 w = rec >= 0x100000 && rec < 0x7FFC00 ? *(const UINT32 *) &ram[(rec & ~3u) + 0x2F8] : 0;
+	c &= 7;
+	return (w >> 16) == 0x5342u && (w & 7) == 1 && c < 2 ? c ^ 1 : c;
+}
 static void SpikeoutCostumeRandom(UINT8 *ram)
 {
 	const UINT32 slot = ppc_get_gpr(22) & 7, chr = ppc_get_gpr(19) & 0xFF, cols = ppc_get_gpr(23) & 0x7FFFFF;
@@ -1887,6 +1925,7 @@ static bool SBNameSay(const UINT8 *ram, int idx)
 			}
 		printf("[SBChars] announcer's names: %s\n", s_ok ? "loaded" : "not in sbchars.pak (make it again with the new SBCharMaker)");
 	}
+	if (idx >= 12 && idx < kSBIdx && s_name[idx].pcm.empty()) return true;	// 12/29 (owner: Akemi was called "Tenshin"): no call rather than the body's name
 	if (!s_ok || idx < 0 || idx >= kSBIdx || s_name[idx].pcm.empty()) return false;
 	const SBVoice &x = s_name[idx];
 	SBVoicePlay(ram[0x10065B ^ 3] - 1, x.pcm.data(), (UINT32) x.pcm.size(), x.rate, x.vol / 127.0f);
@@ -2264,6 +2303,7 @@ static bool SpikeoutEnemyCloneHook(UINT32 pc)
 	if (g_sbVoiceRam && (pc == 0x5858 || pc == 0x585C)) { ppc_jump(SBVoiceSend(g_sbVoiceRam) ? 0x5A04 : 0x5910); return true; }
 	if (pc == 0x0E04 && g_genStopRam) { SpikeoutGenStopList(g_genStopRam); return true; }
 	if ((pc == 0x34D0 || pc == 0x7352C) && g_colourRam) { ppc_set_gpr(4, SpikeoutColourBody(g_colourRam, ppc_get_gpr(3), ppc_get_gpr(22))); return true; }	// 12/29: their "lbz r4,0x25(r3)"
+	if ((pc == 0x3530 || (pc == 0x3DD4 && !g_costumeRandRam)) && g_colourRam) { ppc_set_gpr(3, SpikeoutColourOrder(g_colourRam, ppc_get_gpr(22), ppc_get_gpr(pc == 0x3530 ? 3 : 18))); return true; }
 	if (pc == 0x3DC8 && g_costumeRandRam) { ppc_set_gpr(0, 0); SpikeoutCostumeRandom(g_costumeRandRam); return true; }   // 12/06: its "li r0,0" is the sc
 	// 12/06 (owner: "the HUD name colour does not match the costume"): the colour byte the game stores (r3, was "mr r3,r18")
 	// = the costume's look, so the HUD name takes that colour. Looks 8-15 have no HUD colour: the nearest of the 8
@@ -3689,6 +3729,7 @@ UINT32 CModel3::Read32(UINT32 addr)
       if (g_sbChars && addr >= 0xFF800000)
       {
         UINT32 v;
+        if (addr >= 0xFFF6C0F0 && addr < 0xFFF6C110 && SBTallRead(ram, addr, &v)) return v;
         if (SBSkelRead(ram, addr, &v)) return v;
       }
       return *(UINT32 *) &crom[(addr&0x7FFFFF)];
@@ -6134,6 +6175,9 @@ static void SpikeoutSBCharsTick(UINT8 *ram)
 			sl[node - 1] = f;
 		}
 	}
+	// 12/30 (owner: the figures of MAKE A TEAM shook and stood at different heights, the demo's camera was off): before the select (mode
+	// 0x104008 below 5) the figures are the game's own four, in the slots of the players: no player's flag counts for them
+	if (ram[0x104008 ^ 3] < 5) memset(sl, 0, sizeof(sl));
 	// 12/21 (owner, 8 linked: "05 is in another session"): the moves, hits and bones of a player hang on this flag, so one
 	// frame of a wrong value on one cabinet puts that cabinet out of step. In a stage a flag only changes after 60 frames in
 	// a row of the new value (it is settled long before, on the select screen)
@@ -6203,7 +6247,7 @@ static void SpikeoutSBCharsTick(UINT8 *ram)
 		for (int k = 0; k < 8; k++)
 		{
 			UINT8 c = (fa >= 0x100000 && fa < 0x7FFF00) ? ram[(fa + 0xA0 + k) ^ 3] : 0;
-			if (c > 7) c = 0;	// 0xFF = not picked yet (the select screen): red, as before
+			if (c > 7) c = g_sbSlot[k] == 1 ? 1 : 0;	// 0xFF = not picked yet (the select screen): the first of the order
 			const UINT8 lk = g_costumeRandRam ? ram[(0x0FE0 + k) ^ 3] : 0; if (lk >= 1 && lk <= 16) c = (lk - 1) & 7;	// CostumeRandom
 			if (test) { const int t = atoi(test); c = (UINT8) (t == 9 ? (g_ppcTraceFrame / 60 + k) & 7 : (t - 1) & 7); }
 			g_sbColour[k] = c;
@@ -7799,6 +7843,7 @@ Result CModel3::Init(const Game &game, const ROMSet &rom_set)
     else if (ch == "clay" || ch == "15") { g_spikeoutAIChar = 3; g_sbBotPick = 3; }
     else if (ch == "junior" || ch == "spikejr" || ch == "16") { g_spikeoutAIChar = 0; g_sbBotPick = 4; }	// 12/29
     else if (ch == "akemi" || ch == "minfa" || ch == "17") { g_spikeoutAIChar = 3; g_sbBotPick = 4; }
+    g_sbCrom = crom;
     g_sbChars = game.name == "spikeofe" && m_config["SBChars"].ValueAsDefault<bool>(true);
 #ifdef PONMI_DEV
     g_sbForceAll = g_sbChars && m_config["SBForceAll"].ValueAsDefault<bool>(false);
@@ -7978,8 +8023,9 @@ Result CModel3::Init(const Game &game, const ROMSet &rom_set)
         g_spikeoutFriendly = applyPatches("FriendlyAttack", s_friendlyPatch, sizeof(s_friendlyPatch) / sizeof(s_friendlyPatch[0]));
       printf("FriendlyAttack: %s\n", g_spikeoutFriendlyAll ? "on (everybody)" : g_spikeoutFriendly ? "on (players 1-4 against 5-8)" : "off");
       // 12/29 (owner): the costume colours are counted by character, not by body (SpikeoutColourBody)
-      static const Spikeout8LinkPatch s_colourPatch[] = { { 0x034D0, 0x88830025, 0x44000002 }, { 0x7352C, 0x88830025, 0x44000002 } };
-      if (p8 && applyPatches("CostumeCount", s_colourPatch, 2)) { g_colourRam = ram; g_ppcScHook = SpikeoutEnemyCloneHook; }
+      static const Spikeout8LinkPatch s_colourPatch[] = { { 0x034D0, 0x88830025, 0x44000002 }, { 0x7352C, 0x88830025, 0x44000002 },
+        { 0x03530, 0x5463077E, 0x44000002 }, { 0x03DD4, 0x7E439378, 0x44000002 } };
+      if (p8 && applyPatches("CostumeCount", s_colourPatch, 4)) { g_colourRam = ram; g_ppcScHook = SpikeoutEnemyCloneHook; }
       // 12/06 CostumeRandom (see SpikeoutCostumeRandom): the col8 cave's "li r0,0" -> sc
       static const Spikeout8LinkPatch s_costumeRandPatch[] = { { 0x03DC8, 0x38000000, 0x44000002 }, { 0x03DD4, 0x7E439378, 0x44000002 } };
       g_costumeRandRam = nullptr;
@@ -8535,6 +8581,9 @@ Result CModel3::Init(const Game &game, const ROMSet &rom_set)
         for (UINT32 i = 0; i < 16; i++) clear &= b(to + i) == 0xFF;
         if (!clear) continue;
         const UINT32 thr = p(sp + 6), alone = p(h + 3), at = 0xFF800000 + to;
+        // 12/29 (owner: "Junior is Spike"): Junior's script names motion 2182 there, which throws nobody: Spike's throw of an ally, 2930
+        for (UINT32 i = thr; i < thr + 21; i++)
+          if (p(i) == 0x02080108 && b(i + 4) == 0x86) { b(i + 3) = 0x0B; b(i + 4) = 0x72; }
         const UINT8 code[16] = { 0x1A, 0x00, 0x3C, 0x16, 0x09, 0x1A, (UINT8) (thr >> 24), (UINT8) (thr >> 16), (UINT8) (thr >> 8), (UINT8) thr,
                                  0x14, (UINT8) (alone >> 24), (UINT8) (alone >> 16), (UINT8) (alone >> 8), (UINT8) alone, 0x00 };
         for (UINT32 i = 0; i < 16; i++) b(to + i) = code[i];
