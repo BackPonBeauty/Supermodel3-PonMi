@@ -5037,11 +5037,21 @@ static void SaveWindowPosToINI(bool place)
 
 // 12/29 (owner): a game starts only with a Discord login. The login saved in this folder (the lobby's / the host screen's), else the
 // launcher's (PonMi/Config, one up from the cabinet's folder), else that of the host screen that started this program. Without one:
-// a box, then the browser. (A build without Discord keys has no login to ask for)
+// a box, then the browser. A build without Discord keys (Stream/Secrets.h) cannot log in, so it starts no game (owner)
 static bool RequireDiscordLogin(bool ask)
 {
   using DiscordAuth::State;
-  const auto have = []() { const State st = DiscordAuth::GetState(); return st == State::LoggedIn || st == State::NotConfigured; };
+  if (!DiscordAuth::ClientConfigured())
+  {
+    printf("[Discord] This build has no Discord keys: the game is not started.\n");
+    ErrorLog("This build has no Discord keys: the game is not started.");
+    if (ask)
+      MessageBoxW(nullptr, L"このビルドには Discord のログインに使う鍵が入っていないため、ゲームを始められません。\n配布版を使ってください。\n\n"
+                  L"This build has no keys for the Discord login, so it cannot start a game.\nPlease use the released version.",
+                  L"Supermodel", MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND);
+    return false;
+  }
+  const auto have = []() { return DiscordAuth::GetState() == State::LoggedIn; };
   if (have())
     return true;
   char host[MAX_PATH] = {};
