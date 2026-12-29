@@ -9,7 +9,7 @@ A Windows build of the Sega Model 3 emulator [Supermodel](https://github.com/trz
 
 ### [⬇️ 最新版をダウンロード / Download the latest version](https://github.com/BackPonBeauty/Supermodel3-PonMi/releases/latest)
 
-> Build 20261228 / PonLuncher 3.0.9 · Windows 10 / 11, 64-bit
+> Build 20261229 / PonLuncher 3.1.0 · Windows 10 / 11, 64-bit
 
 **[日本語](#-日本語)** · **[English](#-english)**
 
@@ -39,7 +39,8 @@ A Windows build of the Sega Model 3 emulator [Supermodel](https://github.com/trz
 |---|---|
 | **F4** | キャラクターの頭の上の**名前タグ**（名前、HPバー、スペシャルの残り）。押すたびに切り替わります：全員＋敵 → 自分以外＋敵 → 敵だけ → ボスだけ → なし |
 | **Tab** | 名前タグの**名前だけ**をオン／オフ。HPバーとスペシャルの残りはそのまま出ます（STREAM の席では使えません） |
-| **F3** | **通信の状態と遅れ**（オン／オフ）。往復の時間と通信量が出ます。NETLINK の席では、ボタンを押してからゲームに届くまでの時間も出ます。ネットで遊ぶときだけのもので、SOLO では何も出ません |
+| **F2** | スパイクアウトの**画面効果**（影、光、水や濡れた床の反射など）。押すたびに切り替わります：全部あり → 左だけありの比較 → なし。はじめは「なし」です。重くなるので、カクつくときは「なし」にしてください |
+| **F3** | **フレームレート（FPS）**（オン／オフ）。ネットで遊ぶときは、往復の時間と通信量も出ます。NETLINK の席では、ボタンを押してからゲームに届くまでの時間も出ます |
 
 > 初めて起動するとき、Windows の警告が出ることがあります。「詳細情報」→「実行」で起動できます
 
@@ -125,7 +126,8 @@ Press **START** at the title. You are player 1, and the bots join by themselves.
 |---|---|
 | **F4** | **Name tags** over the characters: name, HP bar and special stock. Each press goes to the next view: everyone + enemies → all but yourself + enemies → enemies only → bosses only → off |
 | **Tab** | The **names** on the tags, on / off. The HP bars and special stock stay (not on a STREAM slot) |
-| **F3** | **Connection and latency**, on / off: round trip and data rate, and on a NETLINK slot also the button → game time. For online play only; it shows nothing in SOLO |
+| **F2** | **Picture effects** for Spikeout (shadows, light, reflections in water and wet floors): all on → left half on, right half off → off. They start off, and they need a stronger GPU |
+| **F3** | **Frame rate**, on / off. In online play also the round trip and data rate, and on a NETLINK slot the button → game time |
 
 > Windows may warn you the first time: [what to do](#%EF%B8%8F-windows-smartscreen)
 
@@ -157,6 +159,7 @@ All tabs, options and slot types: [Hosting](#-hosting)
 
 ## 🆕 What's new
 
+- **20261229** — **picture effects** for Spikeout on **F2** (off at the start), the HUD and the map at half the size, FPS on **F3** in every mode. JUNIOR and AKEMI join the additional characters: **this version needs a `sbchars.pak` made with SBCharMaker v16**, an older file is not read. Bots go for the boss first in every stage and use stairs; many fixes to the moves of the additional characters. PonLuncher 3.1.0
 - **20261228** — **SOLO**: play Spikeout Final Edition alone with 1–7 bots in **one** supermodel.exe. Press **SOLO** on PonLuncher's MAIN tab; no Discord login is needed. A player on an online slot can no longer save / load a state or change the save slot. PonLuncher 3.0.9
 - **20261227** — **ARENA**: the first area can be an arena of our own, and players can fight each other there (**FRIENDLY ATTACK**: 4 VS 4 or ALL). CONTROL > CONFIG no longer crashes in a host folder. Hit fixes for two of the additional characters. PonLuncher 3.0.8
 - **20261226** — a NETLINK client can move over all characters on the first character select again (only four could be reached), and a team mate's face no longer stays in the sky after a player joins. The host screen has the launcher's **DEVELOP** options on a tab of their own, and several supermodel.exe can run at once. The game list shows platform, year and whether the ROM is there. An ini file without this version's own settings gets them written at the first start
@@ -278,7 +281,7 @@ All tabs, options and slot types: [Hosting](#-hosting)
 - The client uses the first controller
 - Streaming 8 slots at once puts a heavy load on the host. For 8 links a lower resolution (960×540 or 640×360) is recommended (tested: 8 links at 640×360 on an RTX 3060 host)
 - The room password option is turned off in the launcher for now (all rooms are public)
-- **NETLINK:** the client needs the ROM and **exactly the same supermodel.exe** as the host (the same release). A different exe or ROM is refused when connecting. The host's game settings (BOSS HP x1, SPIKE JR, NET BUFFER and so on) are sent to the client, so both run the same game
+- **NETLINK:** the client needs the ROM and **exactly the same supermodel.exe** as the host (the same release). A different exe or ROM is refused when connecting. The host's game settings (BOSS HP x1, NET BUFFER and so on) are sent to the client, so both run the same game
 - **NETLINK:** latency is the round trip plus about one frame per NET BUFFER step; far-away players feel the distance as with any online game
 
 ---
@@ -366,7 +369,7 @@ Allow `supermodel.exe` on both private and public networks.
 
 Put the ROM file (`spikeofe.zip` etc.) in `PonMi/Roms/`.
 
-### 3. Start PonLuncher (3.0.9)
+### 3. Start PonLuncher (3.1.0)
 
 PonLuncher opens full screen. Its tabs (CONTROLS, GRAPHICS and AUDIO are greyed out for now):
 
@@ -385,7 +388,7 @@ PonLuncher opens full screen. Its tabs (CONTROLS, GRAPHICS and AUDIO are greyed 
 3. **HOST** — HOST NAME (the name shown in the lobby), CODEC (H264 / H265), ENCODER (AUTO = NVENC on NVIDIA, FFmpeg otherwise / NVENC / FFMPEG), NET BUFFER (0 / 1 / 2, default 1: frames a NETLINK client keeps in hand; 0 = lowest latency, 2 = smoother on a shaky connection, about 17 ms more per step)
 4. **GAME** — REGION and DIFFICULTY, written into the NVRAM of every node with SAVE (linked nodes must use the same region)
 5. **DISPLAY** — RESOLUTION (from `Config/Resolution.txt`; KEEP = leave each node as it is), written to the link nodes at LUNCH
-6. **DEVELOP** — test options written to every node at LUNCH: SPIKE JR, ELECTRIC THUNDER, FLAMING KOMA (KNOCK UP / KNOCK SIDE), P1 SUPERNOVA (slot 1 takes no damage), FISH POSE (TIMER STOP: the countdown stays at 99), TARGET MARKER (a marker over each bot's target), BOSS HP x1 (the boss's life and the damage players take stay as for one player), ARENA (the first area as an arena: ENEMIES = the area's enemies, 1 ENEMY = one enemy that comes back and no boss), FRIENDLY ATTACK (shown with ARENA on: 4 VS 4 = players 1–4 against 5–8, ALL = everybody against everybody), HIT SPHERES (shows the hit spheres), and the log switches (leave them off)
+6. **DEVELOP** — test options written to every node at LUNCH: ELECTRIC THUNDER, FLAMING KOMA (KNOCK UP / KNOCK SIDE), P1 SUPERNOVA (slot 1 takes no damage), FISH POSE (TIMER STOP: the countdown stays at 99), TARGET MARKER (a marker over each bot's target), BOSS HP x1 (the boss's life and the damage players take stay as for one player), ARENA (the first area as an arena: ENEMIES = the area's enemies, 1 ENEMY = one enemy that comes back and no boss), FRIENDLY ATTACK (shown with ARENA on: 4 VS 4 = players 1–4 against 5–8, ALL = everybody against everybody), HIT SPHERES (shows the hit spheres), and the log switches (leave them off)
 7. **SAVE** keeps the settings. On MAIN, **LUNCH** launches every slot and lists the host in the lobby, **STOP** ends it, and **LOBBY** starts `PonMi/00` as a client in the lobby
 8. **SOLO** (MAIN, beside LOBBY) starts a game for you alone: you are player 1 and the other places of LINKS (2–8) are bots that join by themselves, all inside the one supermodel.exe of `PonMi/01`. The bots' characters are those chosen in SLOT 2–8 (ORIGINAL / NO BOT = random). No Discord login, and nobody can join from the lobby
 
@@ -414,7 +417,8 @@ On a NETLINK slot, **F3** shows the round trip, the frames in hand, button → g
 | Key | Action |
 |-----|--------|
 | F11 / F12 | Smaller / larger window (the last size is used at the next start) |
-| F3 | Connection and latency on / off |
+| F2 | Picture effects (Spikeout): all on → left half only → off |
+| F3 | Frame rate; in online play also connection and latency, on / off |
 | F4 | Name tags: everyone + enemies → all but yourself + enemies → enemies only → bosses only → off |
 | Tab | The names on the tags on / off, the HP bars stay (not on a STREAM slot) |
 | ↑ / ↓ | Raise / lower the bitrate |
