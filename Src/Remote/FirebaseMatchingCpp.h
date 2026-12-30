@@ -86,7 +86,7 @@ public:
     FirebaseMatchingCpp();
     ~FirebaseMatchingCpp();
 
-    // Perform anonymous authentication and initialize DB client
+    // Sign in (SignIn)
     bool Initialize(FirebaseStatusCallback statusCb = nullptr);
     void Shutdown();
 
@@ -137,9 +137,6 @@ public:
 
     bool IsInitialized() const { return m_initialized; }
 
-    // 11/16: host slots keep their Firebase session in this DPAPI-encrypted file (same uid after a restart). Before Initialize.
-    void SetSessionFile(const std::string &path) { m_sessionFile = path; }
-
 private:
     // Send HTTP request using WinHTTP
     std::string HttpPost(const std::wstring &host, const std::wstring &path,
@@ -158,13 +155,11 @@ private:
     // IP address -> Firebase key conversion (replaces dots etc. with '-')
     static std::string SanitizeKeyFromIp(const std::string &ip);
 
-    // Firebase Auth anonymous sign-in (keeps the uid and the refresh token)
-    bool SignInAnonymously();
-    // 11/16: new ID token from the refresh token (same uid). Falls back to nothing on failure.
-    bool RefreshIdToken();
+    // 12/30: sign-in with a pass from the entry-ticket server (needs the Discord login); again every 30 minutes
+    bool SignIn();
+    void KeepSignedIn();
     // the current ID token (thread-safe copy)
     std::string Token();
-    void SaveSession();
 
     // Get timestamp (Unix milliseconds)
     static long long GetUnixTimestamp();
@@ -174,15 +169,16 @@ private:
     static std::string EscapeJson(const std::string &s);
 
     bool m_initialized = false;
-    std::mutex m_tokenLock;      // guards the three below (the heartbeat thread refreshes them)
+    std::mutex m_tokenLock;      // guards the three below (the heartbeat thread signs in again)
     std::string m_idToken;       // Firebase ID token
-    std::string m_refreshToken;  // 11/16: to get new ID tokens for the same uid
-    std::string m_uid;           // 11/16: anonymous user id = "owner" of this server's slots (database rules)
+    std::string m_uid;           // the pass's user id = "owner" of this server's slots (database rules)
+    uint64_t m_signedInAt = 0;   // GetTickCount64
+    std::mutex m_signInLock;     // one sign-in at a time
+    uint64_t m_signInTriedAt = 0;
     std::string m_currentHostId;
     bool m_locked = false;
     bool m_netlink = false;   // 11/23
     bool m_remote = false;    // 11/24
-    std::string m_sessionFile;   // 11/16: "" = do not keep the session (the lobby)
 
     // Heartbeat thread
     std::thread m_heartbeatThread;

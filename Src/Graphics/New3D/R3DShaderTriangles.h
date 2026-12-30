@@ -160,6 +160,7 @@ float Sqr(float a);
 float SqrLength(vec2 a);
 void ComputeSpotlight(vec4 spotEllipse, vec2 spotRange, float viewZ, out float lobeEffect, out float lobeFogEffect);
 float SunShadow(vec3 normal, float alpha);
+float PaintedShadow(float colour, bool small);
 vec3 RoofLight(vec3 sun);
 
 void main()
@@ -274,7 +275,7 @@ void main()
 	finalData.rgb = min(finalData.rgb, vec3(1.0));
 
 	// The sun's shadow (R3DEffects.h; 1.0 when off)
-	finalData.rgb *= SunShadow(faceNormal, finalData.a);
+	finalData.rgb *= SunShadow(faceNormal, finalData.a) * PaintedShadow(fsColor.r, false);
 
 	// Spotlight on fog
 	vec3 lSpotFogColor = spotFogColor * fogAttenuation * fogColour.rgb * lobeFogEffect;

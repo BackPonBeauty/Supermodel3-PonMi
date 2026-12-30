@@ -86,7 +86,6 @@ public:
 	// Every frame: how misty or rainy it is, 0-1 (the sun is weaker then, and so are its shadows)
 	void	UpdateMist(const std::vector<Node>& nodes, bool rain);
 	float	Mist() const			{ return m_mist > 0.0f ? m_mist : 0.0f; }
-	float	Sun() const				{ return m_rain < 0.02f ? 1.0f : m_rain > 0.98f ? 0.0f : 1.0f - m_rain; }	// no sun in the rain
 
 	// The stage from above (what is under a roof stays dry), before DrawWater() with floor
 	// more: pieces of the stage out of the picture. shadows: also people from above, for the shadows under a roof
@@ -137,6 +136,7 @@ public:
 	void			UpdateFlow(const std::vector<Node>& nodes, const float *eye, unsigned frame);
 	const float*	FlowUV() const			{ return m_flowUV; }
 	static bool		IsWater(const Mesh& mesh, const std::vector<FVertex>& verts);
+	static const float	*PaintedShadow(const Mesh& mesh, bool shadowed);
 	static bool		IsOvalShadow(const Mesh& mesh, const std::vector<FVertex>& verts);
 	bool			HasShadow(const Model& m) const;
 
@@ -190,8 +190,7 @@ private:
 	GLSLShader m_shadowShader, m_aoShader, m_aoBlurShader;
 	float	m_shadowMat[16] = {};
 	float	m_sunView[3] = {};
-	float	m_rain = -1.0f;						// 0-1, -1: not known yet
-	int		m_rainHold = 0;
+	float	m_cutGround = 0.0f;					// the height of the stage here, roughly (DrawShadowMap())
 	float	m_mist = -1.0f;						// -1: not known yet
 	bool	m_shadowReady = false, m_aoReady = false;
 };

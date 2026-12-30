@@ -240,7 +240,7 @@
 #include "Model3/NetBoard.h"
 #include "Model3/SimNetBoard.h"
 #include "SDLIncludes.h"
-#include "Model3/Spikeout8Link.h"
+#include "Model3/SpkPatch.h"
 #include "Model3/Spikeout8Credit.h"
 #include "Stream/Satellite.h"
 #include "Network/Netlink.h"   // (is our clone a NETLINK player?)
@@ -280,6 +280,12 @@ static unsigned char g_taskSeen[0x20000];  // dedup by PC>>2 (PC < 0x80000); log
 // in native RAM untouched (4-player behaviour byte-identical) and redirect indices 4-7 to this shadow,
 // keyed on the accessing instruction (PC -> which array). fa_player = *(0x104114) & 0x7FFFFF.
 bool g_spikeofe8task = false;
+// Where the link keeps the other cabinets' records (0x300 bytes each) and the table of pointers to them (+4 x n). The 8-link patches
+// move both; without spkpatch.pak they stand where the game has them (12/30: a joining client wrote to the moved place and stuck)
+static inline UINT32 SpkNodeTab() { return g_spikeofe8task ? 0x150060u : 0x140014u; }
+static inline UINT32 SpkNodeRecs() { return g_spikeofe8task ? 0x150400u : 0x140400u; }
+static inline UINT32 SpkTimers() { return g_spikeofe8task ? 0x106E00u : 0x1062B0u; }   // the players' countdown timers, 2 bytes each
+static inline bool SpkNodeRecOk(UINT32 rec) { return !(rec & 3) && (g_spikeofe8task ? rec >= 0x150000 && rec <= 0x160000 - 0x300 : rec >= 0x140400 && rec <= 0x141000 - 0x300); }
 static bool g_spikeoutIdleLog = false;   // 11/13 IdleSkipLog=1 -> idlelog.txt
 // 11/27 Headless (Main.cpp sets it): the tile generator's 2D layers are not drawn line by line (about 19% of the
 // PPC thread). Nothing in the game reads them; only the window (and the satellite HUD, never headless) uses them.
@@ -307,46 +313,8 @@ static UINT8 g_spikeoutForceCharP1 = 0;     // 11/27 (owner, one test): ForceCha
 // enemy entry has a player-count mask (generator entries +0xE, list records +0x24; bit n-1 = n players); the game tests
 // it with its player count (r13-0x1E80, the popcount of the in-game mask, 0x6DA2C) and skips the entry when its bit is
 // off. These three reads become 4, so every count gets the 4-player enemies. (Boss HP and the rest keep the real count.)
-static const Spikeout8LinkPatch s_fullListPatch[] =
-{
-	{ 0x5AD6C, 0x886DE180, 0x38600004 },   // generator entry: lbz r3,-0x1e80(r13) -> li r3,4
-	{ 0x5CF6C, 0x88CDE180, 0x38C00004 },   // list record:     lbz r6,-0x1e80(r13) -> li r6,4
-	{ 0x5D11C, 0x88CDE180, 0x38C00004 },   // list record:     lbz r6,-0x1e80(r13) -> li r6,4
-};
-static const Spikeout8LinkPatch s_friendlyPatch[] =
-{
-	{ 0x01420, 0x00000000, 0x3CE00100 },   // lis r7,0x0100
-	{ 0x01424, 0x00000000, 0x38E7FFFF },   // addi r7,r7,-1        0x00FFFFFF: slots 8-31 (as before)
-	{ 0x01428, 0x00000000, 0x880E0072 },   // lbz r0,0x72(r14)     the attacker's slot
-	{ 0x0142C, 0x00000000, 0x28000004 },   // cmplwi r0,4
-	{ 0x01430, 0x00000000, 0x41800014 },   // blt 0x1444
-	{ 0x01434, 0x00000000, 0x28000008 },   // cmplwi r0,8
-	{ 0x01438, 0x00000000, 0x40800010 },   // bge 0x1448
-	{ 0x0143C, 0x00000000, 0x64E7F000 },   // oris r7,r7,0xF000    slots 4-7: + slots 0-3
-	{ 0x01440, 0x00000000, 0x48000008 },   // b 0x1448
-	{ 0x01444, 0x00000000, 0x64E70F00 },   // oris r7,r7,0x0F00    slots 0-3: + slots 4-7
-	{ 0x01448, 0x00000000, 0x48025B34 },   // b 0x26F7C            (stw r7,0x1BDC(r14))
-	{ 0x26EF0, 0x3CE00100, 0x4BFDA530 },   // b 0x1420             the player's mask (was the 8-link lis r7,0x0100)
-	{ 0x26F28, 0x3CE00100, 0x4BFDA4F8 },   // b 0x1420             the player's special-attack mask
-	{ 0x272B8, 0x408200CD, 0x408200ED },   // bnel 0x273A4         player-player pairs: the pair test (was bnel 0x27384)
-};
 // 12/26 (owner: "a hit on every other player", "only when the arena is on") FriendlyAttack=2: everybody against everybody - the
 // mask of a player (slots 0-7) is all slots but its own. The rest as s_friendlyPatch.
-static const Spikeout8LinkPatch s_friendlyAllPatch[] =
-{
-	{ 0x01420, 0x00000000, 0x3CE00100 },   // lis r7,0x0100
-	{ 0x01424, 0x00000000, 0x38E7FFFF },   // addi r7,r7,-1        0x00FFFFFF: slots 8-31 (as before)
-	{ 0x01428, 0x00000000, 0x880E0072 },   // lbz r0,0x72(r14)     the attacker's slot
-	{ 0x0142C, 0x00000000, 0x28000008 },   // cmplwi r0,8
-	{ 0x01430, 0x00000000, 0x40800010 },   // bge 0x1440
-	{ 0x01434, 0x00000000, 0x3CE08000 },   // lis r7,0x8000
-	{ 0x01438, 0x00000000, 0x7CE70430 },   // srw r7,r7,r0         its own bit
-	{ 0x0143C, 0x00000000, 0x7CE738F8 },   // nor r7,r7,r7         all the others
-	{ 0x01440, 0x00000000, 0x48025B3C },   // b 0x26F7C            (stw r7,0x1BDC(r14))
-	{ 0x26EF0, 0x3CE00100, 0x4BFDA530 },   // b 0x1420
-	{ 0x26F28, 0x3CE00100, 0x4BFDA4F8 },   // b 0x1420
-	{ 0x272B8, 0x408200CD, 0x408200ED },   // bnel 0x273A4
-};
 static bool g_spikeoutFriendly = false;
 static bool g_spikeoutFriendlyAll = false;
 static bool g_spikeoutTimerStop = false;    // 11/17 TimerStop=1: hold the countdown timers at 99 with 4 or fewer players too (5+ always hold; must be set on every cabinet)
@@ -434,8 +402,9 @@ static const char *SBCharName(unsigned ch, unsigned slot)
 bool g_spkResetWanted = false;	// 12/27: the main loop resets the game (a new NVRAM has its COMM ID now)
 static void SpikeoutSBCharsTick(UINT8 *ram);
 extern void SetEffectStage(int stage, int area, bool rain);   // R3DEffects.cpp
-static bool Sel8Test(); extern volatile int g_sel8Cell, g_cont8Row; extern volatile bool g_sel8On;
+static bool Sel8Test(); extern volatile int g_sel8Cell, g_cont8Row, g_sel8Picked; extern volatile bool g_sel8On, g_sel8Loaded;
 static void SpikeoutSBInput(const UINT8 *ram, UINT8 &data);
+static bool SBContSound(UINT8 *ram);
 // 12/21 (owner: "port the moves"): partover/sbmot_N.bin (N = body 0 Spike/Gorn, 1 White/Alberto, 2 Linda/Hikaru, 3 Tenshin/
 // Fengli; made by spkrbtl_work/sb2spk.py) holds Spikers Battle motions converted to Spikeout's motion format, each one standing
 // in for a Spikeout motion id and retimed to that motion's length (so the game's timing does not change). They go into an
@@ -479,7 +448,7 @@ static void SBMotLoad(UINT8 *crom)
 	for (int c = 0; c < kSBSets; c++)
 	{
 		char nm[260]; SBSetFile(nm, sizeof(nm), c, "sbmot");
-		FILE *f = SBFile(nm);
+		Pak::Stream *f = SBFile(nm);
 		if (!f) continue;
 		UINT32 h[4] = {};
 		if (fread(h, 4, 4, f) != 4 || h[0] != 0x314D4253 || h[1] > 3400 || h[2] < 0xFF614000 || h[2] + h[3] > 0xFF7FC000) { fclose(f); printf("SB motions: %s is not valid\n", nm); continue; }
@@ -520,7 +489,7 @@ static void SBScrLoad(UINT8 *crom)
 	for (int c = 0; c < kSBSets; c++)
 	{
 		char nm[260]; SBSetFile(nm, sizeof(nm), c, "sbscr");
-		FILE *f = SBFile(nm);
+		Pak::Stream *f = SBFile(nm);
 		if (!f) continue;
 		UINT32 h[2] = {}, e[2];
 		if (fread(h, 4, 2, f) == 2 && h[0] == 0x31434253 && h[1] <= 200)
@@ -656,6 +625,20 @@ static void SBEndTurn(std::vector<UINT8> &r, UINT32 at, UINT32 angle)	// r = the
 	const UINT8 turn[4] = { 0x07, 0x00, (UINT8) (angle >> 8), (UINT8) angle };
 	r.insert(r.begin() + 2 * at, turn, turn + 4);
 }
+// 12/31 (owner: "B-B from the front hold: an enemy with energy left lies there at once and gets up"): the one held by Shenlong or Akemi, their
+// second hit (3450 in v16; found by its form, the ids moved before). Word 3 = 3 is "lies on the ground when the motion is over", for an enemy with energy left too; and part 0x0A03 (no energy
+// left: from this frame on that motion) was lost, a part 0x0D00 made of the turn stood there instead. The game's own Akemi has the very same
+// hit (3371 / 3372): word 3 = 0, the turn in part 0x0600, falling (3373) only without energy. A pack that has it right stays as it is
+static void SBHeldSecond(std::vector<UINT8> &r)	// r = the record, big-endian
+{
+	auto w = [&](size_t k) { return r[2 * k] << 8 | r[2 * k + 1]; };
+	if (r.size() < 46 || w(1) != 0x1000 || w(3) != 3 || w(6) != 0xD00 || w(7) != 0xDC71 || w(16) != 0x600 || w(22) != 0x800) return;
+	printf("SB hits: the second hit of Shenlong's front hold corrected\n");
+	static const UINT8 part[20] = { 0x06,0x00, 0x00,0x11, 0xDC,0x71, 0x00,0x12, 0x00,0x12, 0x00,0x00,   0x0A,0x03, 0x00,0x12, 0x4D,0x2D, 0x00,0x00 };
+	r[7] = 0;
+	r.erase(r.begin() + 12, r.begin() + 44);
+	r.insert(r.begin() + 12, part, part + 20);
+}
 static void SBHitLoad(UINT8 *crom)
 {
 	UINT32 at = 0x080000;
@@ -675,7 +658,7 @@ static void SBHitLoad(UINT8 *crom)
 			if (!e) { printf("SB hits: the CROM space at 1C0000 is not empty - set 3 not used\n"); break; }
 		}
 		char nm[260]; SBSetFile(nm, sizeof(nm), c, "sbhit");
-		FILE *f = SBFile(nm);
+		Pak::Stream *f = SBFile(nm);
 		UINT32 h[2] = {}, e[2];
 		if (f && fread(h, 4, 2, f) == 2 && h[0] == 0x31484253 && h[1] <= 200)
 			for (UINT32 i = 0; i < h[1] && fread(e, 4, 2, f) == 2; i++)
@@ -703,7 +686,7 @@ static void SBHitLoad(UINT8 *crom)
 			for (int c2 = c - 3; c2 <= c; c2++)	// n x (u32 motion id, u32 bytes, big-endian data)
 	{
 		char nm[260]; SBSetFile(nm, sizeof(nm), c2, "sbthr");
-		FILE *f = SBFile(nm);
+		Pak::Stream *f = SBFile(nm);
 		if (!f) continue;
 		UINT32 h[2] = {}, e[2];
 		if (fread(h, 4, 2, f) == 2 && h[0] == 0x31544253 && h[1] <= 200)
@@ -715,6 +698,8 @@ static void SBHitLoad(UINT8 *crom)
 				if (c2 == 6 && e[0] >= 2084 && e[0] <= 2086) SBKittyJump(rec, e[0], crom);
 				if (c2 == 7 && (e[0] == 2977 || e[0] == 3456)) SBShenlongStock(rec, e[0]);
 				if (c2 == 7 && e[0] == 1974) SBEndTurn(rec, 14, 0x6000);
+				if (c2 == 7 && e[0] == 1972) SBEndTurn(rec, 14, 0x5C71);	// 12/31: and their second hit, with the held one's
+				if (c2 == 7 && e[0] > 3400) SBHeldSecond(rec);
 				if ((c2 == 10 && e[0] == 2027) || (c2 == 9 && e[0] == 2072)) SBEndTurn(rec, 18, 0xB1C7);
 				// 12/28 (owner: Hikaru's body broke after the pick): her pose there is 594 frames long and from ~500 on her arms, then all of
 				// her, are lost. It ends at 250, where she stands straight (the longest of the others is 252); word 9 = the length
@@ -774,7 +759,7 @@ static void SBSkelLoad()
 			for (int c = 0; c < 4; c++)
 			{
 				char nm[64]; snprintf(nm, sizeof(nm), v == 4 ? "partover/v4/sbskel_%d.bin" : v == 3 ? "partover/v3/sbskel_%d.bin" : v == 2 ? "partover/v2/sbskel_%d.bin" : v ? "partover/sbskel_%d.bin" : "partover/base/sbskel_%d.bin", c);
-				if (FILE *f = SBFile(nm))
+				if (Pak::Stream *f = SBFile(nm))
 				{
 					UINT32 tag = 0;
 					if (fread(&tag, 4, 1, f) == 1 && tag == 0x314B5342 && fread(g_sbSkel[v][c], 4, 66, f) == 66) g_sbSkelHas[v][c] = true;
@@ -886,8 +871,9 @@ static bool SBTallRead(const UINT8 *ram, UINT32 addr, UINT32 *out)
 	memcpy(out, &v, 4);
 	return true;
 }
-static bool g_spikeoutAIRandSel = true;   // AIrandSel (11/17): 1 = a continue's select picks a character at random (LEFT 0-3
-                                          // times), 0 = keep the same one. Only without AIChar (a set AIChar never picks at random)
+static bool g_spikeoutAIRandSel = true;   // AIrandSel: 1 = a bot without AIChar picks a character at random when a game starts (12/31; on a
+                                          // continue it stays the same one), 0 = the one under the cursor
+static bool g_botContinue = true;         // BotContinue (12/31): 0 = a beaten bot does not continue, it is out until the next game (link and SOLO)
 static bool g_spikeoutAIShift = false;  // AIShift=1: hold Shift next to an enemy (off for now)
 static int g_spikeoutAIRoute = -1;       // AIRoute=0..3 (11/10): force the Diesel Town branches - 0 front Mall, 1 back Mall,
                                          // 2 front Shipyard, 3 back Shipyard; -1 (default) = cabinet 02 picks at random
@@ -1866,7 +1852,7 @@ static void SBVoiceLoad(void)
 	for (int c = 0; c < kSBIdx; c++)
 	{
 		char nm[260]; SBSetFile(nm, sizeof(nm), c, "sbvoc");
-		FILE *f = SBFile(nm);
+		Pak::Stream *f = SBFile(nm);
 		if (!f) continue;
 		UINT32 h[2] = {}, e[3];
 		bool ok = fread(h, 4, 2, f) == 2 && h[0] == 0x31564253 && h[1] <= 64 && fread(g_sbVoc[c].slot, 1, 48, f) == 48 && fread(g_sbVoc[c].dm, 1, 8, f) == 8 && fread(g_sbVoc[c].ov, 1, 8, f) == 8;
@@ -1899,7 +1885,7 @@ static bool SBNameSay(const UINT8 *ram, int idx)
 	if (!s_load)
 	{
 		s_load = true;
-		if (FILE *f = SBFile("partover/sbname.bin"))
+		if (Pak::Stream *f = SBFile("partover/sbname.bin"))
 		{
 			UINT32 h = 0, e[3];
 			s_ok = fread(&h, 4, 1, f) == 1 && h == 0x314E4253;
@@ -1913,7 +1899,7 @@ static bool SBNameSay(const UINT8 *ram, int idx)
 			fclose(f);
 		}
 		for (int i : { 12, 15 })
-			if (FILE *f = SBFile(i == 12 ? "partover/v4/sbname_0.bin" : "partover/v4/sbname_3.bin"))
+			if (Pak::Stream *f = SBFile(i == 12 ? "partover/v4/sbname_0.bin" : "partover/v4/sbname_3.bin"))
 			{
 				UINT32 e[3];
 				if (fread(e, 4, 3, f) == 3 && e[0] >= 4000 && e[0] <= 48000 && e[1] <= 127 && e[2] <= 0x100000)
@@ -2106,28 +2092,6 @@ static bool SpikeoutSelfDownGo(UINT8 *ram, UINT32 headv)
 	ppc_jump(0x0EB0);
 	return true;
 }
-static const Spikeout8LinkPatch s_selfDownCave[] =
-{
-	{ 0x00EB0, 0x00000000, 0x7C0802A6 },   // mflr r0
-	{ 0x00EB4, 0x00000000, 0x9421FF80 },   // stwu r1,-0x80(r1)
-	{ 0x00EB8, 0x00000000, 0x90010004 },   // stw r0,4(r1)
-	{ 0x00EBC, 0x00000000, 0xBC410008 },   // stmw r2,8(r1)
-	{ 0x00EC0, 0x00000000, 0x81C00FD8 },   // lwz r14,0x0FD8(0)    our Rob
-	{ 0x00EC4, 0x00000000, 0xA08E3F02 },   // lhz r4,0x3F02(r14)   its HP
-	{ 0x00EC8, 0x00000000, 0x480216F1 },   // bl 0x225B8           the damage routine
-	{ 0x00ECC, 0x00000000, 0xA06E3F02 },   // lhz r3,0x3F02(r14)
-	{ 0x00ED0, 0x00000000, 0x7C630735 },   // extsh. r3,r3
-	{ 0x00ED4, 0x00000000, 0x41810010 },   // bgt 0xEE4            HP left (no damage here): no fall
-	{ 0x00ED8, 0x00000000, 0x3C600603 },   // lis r3,0x603
-	{ 0x00EDC, 0x00000000, 0x60630196 },   // ori r3,r3,0x196
-	{ 0x00EE0, 0x00000000, 0x906E0034 },   // stw r3,0x34(r14)     action: motion 406 (the fall)
-	{ 0x00EE4, 0x00000000, 0xB8410008 },   // lmw r2,8(r1)
-	{ 0x00EE8, 0x00000000, 0x80010004 },   // lwz r0,4(r1)
-	{ 0x00EEC, 0x00000000, 0x7C0803A6 },   // mtlr r0
-	{ 0x00EF0, 0x00000000, 0x38210080 },   // addi r1,r1,0x80
-	{ 0x00EF4, 0x00000000, 0x80600F78 },   // lwz r3,0x0F78(0)     the queue's head the hook left there
-	{ 0x00EF8, 0x00000000, 0x48059CC0 },   // b 0x5ABB8
-};
 // 12/22 (owner: the name of the gauge top right): the gauge of the one we hit (0x1B2B8 on; r15 = its Rob, r28 = its slot) shows
 // a player as "PLAYER:", its face (4 x 5 tiles at column 0x39, row 2 + 5 x r21 of layer 0) and the name from the game's
 // table (CROM 0xFFF80A60 + Rob +0x15C x 4, printed "%+12s" - WHITE, LINDA ...). Its "lwzx r3,r3,r4" (0x1B4B0, the
@@ -2244,9 +2208,29 @@ static void ArenaDummyQueue(UINT8 *ram, UINT32 scen)
 	}
 	w(scen + 0x48) = head;
 }
+// 12/30 (hell's cauldron in the middle of the arena): the area's first enemy comes 4 m from the middle, inside the walls round the
+// cauldron. An enemy waiting in the spawn queue whose place is there comes 6.6 m from the middle instead, the same way out
+static UINT8 *g_kamaRam = nullptr;
+static void ArenaKamaQueue(UINT8 *ram, UINT32 scen)
+{
+	if (!ArenaDummyArea(ram) || scen < 0x10000 || scen > 0x7FF000) return;
+	auto w = [ram](UINT32 a) -> UINT32 & { return *(UINT32 *) &ram[a & 0x7FFFFC]; };
+	const UINT32 ring = scen + 0x58, end = scen + 0x198, tail = w(scen + 0x198); UINT32 head = w(scen + 0x48);
+	if (head < ring || head >= end || (head - ring) % 0x28 || tail < ring || tail >= end) return;
+	for (int k = 0; k < 8 && head; k++)
+	{
+		float &x = *(float *) &ram[head + 4], &z = *(float *) &ram[head + 0xC];
+		const float dx = x - g_arena.kamaAt[0], dz = z - g_arena.kamaAt[2], d = std::sqrt(dx * dx + dz * dz);
+		if (d < 6.6f) { x = g_arena.kamaAt[0] + (d > 0.01f ? dx / d : 1.0f) * 6.6f; z = g_arena.kamaAt[2] + (d > 0.01f ? dz / d : 0.0f) * 6.6f; }
+		head += 0x28;
+		if (head == end) head = ring;
+		if (head == tail) break;
+	}
+}
 static bool SpikeoutEnemyCloneHook(UINT32 pc)
 {
 	if (pc == 0x5ABB4 && g_dummyRam) ArenaDummyQueue(g_dummyRam, ppc_get_gpr(12) & 0x7FFFFF);
+	if (pc == 0x5ABB4 && g_kamaRam) ArenaKamaQueue(g_kamaRam, ppc_get_gpr(12) & 0x7FFFFF);
 	if (pc == 0x27BC4 && g_sbVoiceRam) { SBHitRadius(g_sbVoiceRam, 26, 14, 15, 21, 29); return true; }
 	if ((pc == 0x27C58 || pc == 0x27CA4) && g_sbVoiceRam) { SBHitRadius(g_sbVoiceRam, 14, 15, 14, 22, 30); return true; }
 	if (pc == 0x1B4B0 && g_sbVoiceRam) { SBPanelName(g_sbVoiceRam, g_sbVoiceCrom); return true; }
@@ -2300,6 +2284,10 @@ static bool SpikeoutEnemyCloneHook(UINT32 pc)
 		return true;
 	}
 	if (g_sbVoiceRam && (pc == 0x1AC58 || pc == 0x1AC5C)) { SBListName(g_sbVoiceRam); ppc_jump(0x1ACE4); return true; }
+	// 12/31 (owner: on a continue the move sound was heard twice too): its select (0x4B818) sounds at every tap that leads the game's own
+	// cursor. Those two calls are left out while our cursor is there; SBContSound asks for the sound when ours has moved
+	if (g_sbVoiceRam && (pc == 0x5858 || pc == 0x585C) && ppc_get_gpr(3) == 0xA01832 && (ppc_get_lr() == 0x4B864 || ppc_get_lr() == 0x4B88C)
+		&& s_sel8Kind == 2 && g_sel8Cell >= 0) { ppc_jump(0x5A04); return true; }
 	if (g_sbVoiceRam && (pc == 0x5858 || pc == 0x585C)) { ppc_jump(SBVoiceSend(g_sbVoiceRam) ? 0x5A04 : 0x5910); return true; }
 	if (pc == 0x0E04 && g_genStopRam) { SpikeoutGenStopList(g_genStopRam); return true; }
 	if ((pc == 0x34D0 || pc == 0x7352C) && g_colourRam) { ppc_set_gpr(4, SpikeoutColourBody(g_colourRam, ppc_get_gpr(3), ppc_get_gpr(22))); return true; }	// 12/29: their "lbz r4,0x25(r3)"
@@ -2364,62 +2352,6 @@ static bool SpikeoutEnemyCloneHook(UINT32 pc)
 	ppc_set_gpr(3, headv);
 	return true;
 }
-static const Spikeout8LinkPatch s_enemyClonePatch[] =
-{
-	{ 0x5ABB4, 0x806C0048, 0x44000002 },   // lwz r3,0x48(r12) -> sc
-	{ 0x5DD04, 0x3A52FFFC, 0x44000002 },   // 12/06: 02 28 00 "addi r18,r18,-4" -> sc (the list's length; the hook does the addi)
-	{ 0x5C450, 0x808C019C, 0x44000002 },   // 12/06: generators-done check "lwz r4,0x19C(r12)" -> sc (copies count as their original)
-	{ 0x5A810, 0x80010004, 0x44000002 },   // 12/11: the join sync's "lwz r0,4(r1)" before its return -> sc (the bookkeeping starts again)
-	// 12/05: the copies holding a picture place an enemy waits for are beaten here (list at 0x0F80, 0 at its end; the
-	// hook jumps here instead of doing the lwz). 0x5ABB4 is a routine's entry (r12 / r13 / LR in use): r2-r31 / LR kept.
-	{ 0x00E5C, 0x00000000, 0x7C0802A6 },   // mflr r0
-	{ 0x00E60, 0x00000000, 0x9421FF80 },   // stwu r1,-0x80(r1)
-	{ 0x00E64, 0x00000000, 0x90010004 },   // stw r0,4(r1)
-	{ 0x00E68, 0x00000000, 0xBC410008 },   // stmw r2,8(r1)
-	{ 0x00E6C, 0x00000000, 0x3DE00000 },   // lis r15,0
-	{ 0x00E70, 0x00000000, 0x61EF0F7C },   // ori r15,r15,0xF7C
-	{ 0x00E74, 0x00000000, 0x85CF0004 },   // loop: lwzu r14,4(r15)
-	{ 0x00E78, 0x00000000, 0x2C0E0000 },   // cmpwi r14,0
-	{ 0x00E7C, 0x00000000, 0x4182001C },   // beq 0xE98
-	{ 0x00E80, 0x00000000, 0xA08E3F02 },   // lhz r4,0x3F02(r14)   its HP
-	{ 0x00E84, 0x00000000, 0x48021735 },   // bl 0x225B8           the damage routine
-	{ 0x00E88, 0x00000000, 0x3C600603 },   // lis r3,0x603
-	{ 0x00E8C, 0x00000000, 0x60630196 },   // ori r3,r3,0x196
-	{ 0x00E90, 0x00000000, 0x906E0034 },   // stw r3,0x34(r14)     action: motion 406 (the fall)
-	{ 0x00E94, 0x00000000, 0x4BFFFFE0 },   // b loop
-	{ 0x00E98, 0x00000000, 0xB8410008 },   // lmw r2,8(r1)
-	{ 0x00E9C, 0x00000000, 0x80010004 },   // lwz r0,4(r1)
-	{ 0x00EA0, 0x00000000, 0x7C0803A6 },   // mtlr r0
-	{ 0x00EA4, 0x00000000, 0x38210080 },   // addi r1,r1,0x80
-	{ 0x00EA8, 0x00000000, 0x80600F78 },   // lwz r3,0x0F78(0)     the queue's head the hook left there (0 = held)
-	{ 0x00EAC, 0x00000000, 0x48059D0C },   // b 0x5ABB8
-};
-static const Spikeout8LinkPatch s_genStopPatch[] =
-{
-	{ 0x5DD58, 0x38600000, 0x4BFA30AC },   // 02 28 03 handler: li r3,0 -> b 0xE04
-	{ 0x00E04, 0x00000000, 0x44000002 },   // sc: SpikeoutGenStopList (the enemies -> 0xF04..)
-	{ 0x00E08, 0x00000000, 0x7C0802A6 },   // mflr r0
-	{ 0x00E0C, 0x00000000, 0x9421FFA0 },   // stwu r1,-0x60(r1)
-	{ 0x00E10, 0x00000000, 0x90010004 },   // stw r0,4(r1)
-	{ 0x00E14, 0x00000000, 0xBD810008 },   // stmw r12,8(r1)
-	{ 0x00E18, 0x00000000, 0x3DE00000 },   // lis r15,0
-	{ 0x00E1C, 0x00000000, 0x61EF0F00 },   // ori r15,r15,0xF00
-	{ 0x00E20, 0x00000000, 0x85CF0004 },   // loop: lwzu r14,4(r15)
-	{ 0x00E24, 0x00000000, 0x2C0E0000 },   // cmpwi r14,0
-	{ 0x00E28, 0x00000000, 0x4182001C },   // beq 0xE44
-	{ 0x00E2C, 0x00000000, 0xA08E3F02 },   // lhz r4,0x3F02(r14)   its HP
-	{ 0x00E30, 0x00000000, 0x48021789 },   // bl 0x225B8           the damage routine
-	{ 0x00E34, 0x00000000, 0x3C600603 },   // lis r3,0x603
-	{ 0x00E38, 0x00000000, 0x60630196 },   // ori r3,r3,0x196
-	{ 0x00E3C, 0x00000000, 0x906E0034 },   // stw r3,0x34(r14)     action: motion 406 (the fall of one with no HP left)
-	{ 0x00E40, 0x00000000, 0x4BFFFFE0 },   // b loop
-	{ 0x00E44, 0x00000000, 0xB9810008 },   // lmw r12,8(r1)
-	{ 0x00E48, 0x00000000, 0x80010004 },   // lwz r0,4(r1)
-	{ 0x00E4C, 0x00000000, 0x7C0803A6 },   // mtlr r0
-	{ 0x00E50, 0x00000000, 0x38210060 },   // addi r1,r1,0x60
-	{ 0x00E54, 0x00000000, 0x38600000 },   // li r3,0              (the replaced instruction)
-	{ 0x00E58, 0x00000000, 0x4805CF04 },   // b 0x5DD5C
-};
 extern bool g_texGhost;   // Real3D.cpp: Spikeout costumes 4-7 in ghost texture pages (New3D)
 #include "Model3/SpikeoutAI.inl"	// the bot AI
 static bool SpikeoutEveryoneBot(const UINT8 *ram) { return *(const UINT32 *) &ram[0x140100 + 0x2FC] == SPIKEOUT_BOT_MARK && SpikeoutAllBots(ram); }
@@ -2618,7 +2550,7 @@ UINT8 CModel3::ReadInputs(unsigned reg)
   // 11/20 satellite clone (Stream/Satellite.h): every linked cabinet records what the game read from port
   // 0x04 (bank 0), 0x08 and 0x0C this frame; the clone replays the followed cabinet's record instead.
   static bool s_satInner = false;
-  if (g_spikeofe8task && !s_satInner)
+  if (m_game.name == "spikeofe" && !s_satInner)   // 12/30: without spkpatch.pak too (a joining client got no inputs)
   {
     int p = SatInputPort(reg & 0x3F);
     if (p == 0 && (inputBank & 1))
@@ -2751,6 +2683,7 @@ UINT8 CModel3::ReadInputs(unsigned reg)
 
       data &= ~SpikeoutSelfDownPadBits();   // 12/13 (owner): Start held 5 s - the four lever directions (every cabinet puts us down)
       SpikeoutSBInput(ram, data);   // 12/20 SBChars: Shift on the select screen
+      if (SBContSound(ram)) Write8(0xFE080004, 0x27);   // 12/31: the queue was empty: the sound board is to fetch
       if (g_spikeoutInputLog && !g_spikeoutAI) SpikeoutInputLogFrame(ram, (UINT8) ~data);   // 11/14 InputLog
 
       if (g_spikeoutAI && !SpkHumanHere() && !(Sel8Test() && (ram[0x140104 ^ 3] == 2 || g_cont8Row >= 0)))   // AI player: override stick/beat for this cabinet (P4: stops for good once a streaming client took the slot)
@@ -4616,7 +4549,7 @@ void CModel3::LoadState(CBlockFile *SaveState)
   if (g_sbChars)
   {
     SBPreload(crom);
-    s_sel8New = true; s_sel8Load = 0; s_sel8Done = false; s_sel8Snd = -1; g_sel8Cell = -1;   // what this run was at no longer counts
+    s_sel8New = true; s_sel8Load = 0; s_sel8Done = false; s_sel8Snd = -1; g_sel8Cell = -1; g_sel8Picked = 0; g_sel8Loaded = true;   // what this run was at no longer counts
     UINT32 ver = 0;
     if (Result::OKAY == SaveState->FindBlock("SBChars"))
       SaveState->Read(&ver, sizeof(ver));
@@ -4952,12 +4885,12 @@ static void SatelliteCloneApply(UINT8 *ram)
 	if (c.switched && ram[0x10065A ^ 3] == n)
 	{
 		c.switched = false;
-		auto rec = [&](int node) { return 0x150400u + (UINT32) (((n - 1 + me - node) % n + n) % n) * 0x300u; };
+		auto rec = [&](int node) { return SpkNodeRecs() + (UINT32) (((n - 1 + me - node) % n + n) % n) * 0x300u; };
 		ram[0x10065B ^ 3] = (UINT8) me;
 		if (c.havePacket)                                                      // our link sequence (0x140048, +1 a frame into
 			*(UINT32 *) &ram[0x140048] = c.packet[0x58 / 4];                   // block +0x58, 0x6D9DC) is the followed node's
 		*(UINT32 *) &ram[0x104024] = 0x1A0000u + (UINT32) (me - 1) * 0x4000u;   // my Rob (SDA -0x3FDC, 0x11C3C / 0x513D4)
-		*(UINT32 *) &ram[0x106008] = 0x106DFEu + (UINT32) me * 2u;             // SDA -0x1FF8 (0x11C64)
+		*(UINT32 *) &ram[0x106008] = SpkTimers() - 2u + (UINT32) me * 2u;             // SDA -0x1FF8 (0x11C64)
 		UINT32 cam = *(const UINT32 *) &ram[0x104150] & 0x7FFFFF;              // the camera follows player cam+0x4A (set from 0x10065B - 1
 		if (cam >= 0x100000 && cam < 0x7FF000)                                // only at an area's start, 0x4B428)
 			ram[(cam + 0x4A) ^ 3] = (UINT8) (me - 1);
@@ -4965,9 +4898,9 @@ static void SatelliteCloneApply(UINT8 *ram)
 		*(UINT32 *) &ram[0x140008] = rec(me);
 		*(UINT32 *) &ram[0x14000C] = rec(1);
 		for (int node = 1; node <= n; node++)
-			*(UINT32 *) &ram[0x150060 + 4 * node] = rec(node);
+			*(UINT32 *) &ram[SpkNodeTab() + 4 * node] = rec(node);
 		for (int i = 0; i < n; i++)
-			*(UINT32 *) &ram[0x152000 + i * 0x900 + 0x58] = 0;
+			*(UINT32 *) &ram[(g_spikeofe8task ? 0x152000 : 0x142000) + i * 0x900 + 0x58] = 0;
 	}
 	for (int k = 1; k <= 8; k++)
 	{
@@ -5735,7 +5668,7 @@ static void SBContSelect(const UINT8 *ram)
 }
 // 12/22 (owner: all 8 on one screen): our own cursor on Spikers Battle's grid of 4 x 2; the game's cursor (4 faces) is led to the body
 // that belongs to it, a button counts only when it is there. PONMI_SELTEST: a made-up player for the test
-volatile int g_sel8Cell = -1; extern volatile int g_selBody, g_sel8Picked; extern volatile bool g_sel8On;
+volatile int g_sel8Cell = -1; extern volatile int g_selBody; extern volatile bool g_sel8On;
 static bool Sel8Test() { static const bool s = DevEnv("PONMI_SELTEST") != nullptr; return s; }
 static void Sel8Input(UINT8 &data, bool cont)
 {
@@ -5744,7 +5677,7 @@ static void Sel8Input(UINT8 &data, bool cont)
 	UINT8 in = (UINT8) ~data;
 	if (g_ppcTraceFrame != lastF)
 	{
-		if (g_ppcTraceFrame - lastF > 30 || s_sel8New) { s_sel8New = false; g_sel8Cell = -1; held = 0xFF; phase = 0; fire = 0; wait = 0; t = 0; done = false;	// a new select
+		if (g_ppcTraceFrame - lastF > 30 || s_sel8New) { s_sel8New = false; g_sel8Cell = -1; held = 0xFF; phase = 0; fire = 0; wait = 0; t = 0; done = false; s_sel8Snd = -1;	// a new select
 			if (s_sel8Load) { g_sel8Cell = (s_sel8Load & 0xFF) - 1; done = (s_sel8Load >> 8) != 0; s_sel8Load = 0; } }	// or the loaded one
 		lastF = g_ppcTraceFrame; t++;
 		if (Sel8Test())
@@ -5794,6 +5727,20 @@ static void SpikeoutSBInput(const UINT8 *ram, UINT8 &data)
 	if (g_spikeoutAI && !SpkHumanHere()) { if (!s_sbOwnKeep || ram[0x140104 ^ 3] == 2) s_sbOwn = (UINT8) g_sbBotPick; return; }	// 12/29: (not the set that came with a state)
 	// 12/22 (owner): Shift no longer switches old / new characters (all 8 are on the select screen)
 }
+// 12/31: our cursor on a continue has moved: its move sound (0xA01832) once, into the game's queue as 0x59B4 does it (control word 0x100074:
+// count, place << 16; the 32 words at 0x100200). true = it was empty
+static bool SBContSound(UINT8 *ram)
+{
+	if (s_sel8Kind != 2 || !g_sbVoiceRam) return false;
+	const int c = g_sel8Cell; const bool moved = c >= 0 && s_sel8Snd >= 0 && c != s_sel8Snd;
+	s_sel8Snd = c;
+	UINT32 &ctl = *(UINT32 *) &ram[0x100074];
+	const UINT32 n = ctl & 0xFF, at = (ctl >> 16) & 0x7C;
+	if (!moved || n >= 32) return false;
+	*(UINT32 *) &ram[0x100200 + at] = 0xA01832;
+	ctl = (ctl & 0xFF00FF00u) | (((at + 4) & 0x7F) << 16) | (n + 1);
+	return n == 0;
+}
 // every frame: our choice into our link record, and every slot's choice for the renderer
 // 12/22 (owner: "SB's hands open and close"): Spikers Battle's grip, ported. Each hand has a value 0-255 (0 = the fist) that
 // moves to a target in a number of frames along a 3-key curve (SB 0x0C03E2F0: the middle key at (0.5 + ease / 256) of the
@@ -5816,7 +5763,7 @@ static void SBGripTick(UINT8 *ram, const UINT8 *sl)
 		bool &s_ok = s_oks[set];
 		SBGripBody *s_b = s_bs[set];
 		char nm[260]; snprintf(nm, sizeof(nm), set == 3 ? "%s/v4/sbgrip.bin" : set == 2 ? "%s/v3/sbgrip.bin" : set ? "%s/v2/sbgrip.bin" : "%s/sbgrip.bin", SBDataDir());
-		if (FILE *f = SBFile(nm))
+		if (Pak::Stream *f = SBFile(nm))
 		{
 			UINT32 h[2] = {}, nb = 0;
 			bool ok = fread(h, 4, 2, f) == 2 && h[0] == 0x31474253 && h[1] <= 64 && fread(s_pre, 4, h[1], f) == h[1] && fread(&nb, 4, 1, f) == 1 && nb <= 4;
@@ -6116,7 +6063,7 @@ static void SpikeoutSBCharsTick(UINT8 *ram)
 	if (s_sbOwnLoad >= 0) { s_pub = (UINT8) s_sbOwnLoad; s_sbOwnLoad = -1; }
 	// picked anew. 12/29 (owner: names showed only "_BOT"): not on the continue of a bot with a set character - it takes the same body again,
 	// so the launcher's set on the body of the state's character made one that does not exist (AKEMI's set on White / Linda)
-	if (ram[0x140104 ^ 3] == 2 || (s_sbContRow >= 0 && !(g_spikeoutAI && !SpkHumanHere() && g_spikeoutAIChar >= 0))) s_sbOwnKeep = false;
+	if (ram[0x140104 ^ 3] == 2 || (s_sbContRow >= 0 && !(g_spikeoutAI && !SpkHumanHere()))) s_sbOwnKeep = false;	// 12/31: no bot changes on a continue
 	if (netClient)
 	{
 		const UINT32 w = *(const UINT32 *) &ram[0x140100 + 0x2F8];	// (until the first segment: from the host's state)
@@ -6132,6 +6079,7 @@ static void SpikeoutSBCharsTick(UINT8 *ram)
 		s_sbOwn = s_pub; g_sel8Cell = cell >= 0 && cell < kSel8Cells ? cell : -1;
 		if (g_sel8Cell >= 0) { int st, bd; SB12Of(g_sel8Cell, st, bd); s_sbOwn = (UINT8) st; }
 	}
+	if (g_spikeoutAI && SpkHumanHere() && g_spikeoutAIChar < 0) g_sbBotPick = s_sbOwn;	// 12/31: the bot that takes over from a player stays that character
 	if (g_spikeoutAI && !SpkHumanHere() && !Sel8Test() && !s_sbOwnKeep) s_sbOwn = (UINT8) g_sbBotPick;
 	{	// 12/21 (owner: the close-up after the pick showed the old character): the own link state leaves 2 at the pick, the
 		// game's select mode (0x104008 = 5) lasts until the close-up is over
@@ -6163,8 +6111,8 @@ static void SpikeoutSBCharsTick(UINT8 *ram)
 			UINT32 rec = 0x140100;
 			if (n)
 			{
-				rec = *(const UINT32 *) &ram[0x150060 + 4 * n];
-				if (rec < 0x150000 || rec > 0x160000 - 0x300 || (rec & 3)) continue;
+				rec = *(const UINT32 *) &ram[SpkNodeTab() + 4 * n];
+				if (!SpkNodeRecOk(rec)) continue;
 			}
 			const unsigned node = ((self - 1 + 8 * total - n) % total) + 1;
 			UINT8 f = 0;
@@ -6415,8 +6363,8 @@ static void SpikeoutNameTagsUpdate(const UINT8 *ram, const UINT8 *crom)
 		UINT32 rec = 0x140100;
 		if (n)
 		{
-			rec = *(const UINT32 *) &ram[0x150060 + 4 * n];
-			if (rec < 0x150000 || rec > 0x160000 - 0x300 || (rec & 3)) continue;
+			rec = *(const UINT32 *) &ram[SpkNodeTab() + 4 * n];
+			if (!SpkNodeRecOk(rec)) continue;
 		}
 		if (ram[(rec + 4) ^ 3] != 4) continue;                                 // not in a game
 		const unsigned node = ((self - 1 + 8 * total - n) % total) + 1;
@@ -6700,7 +6648,7 @@ static void SatelliteHudUpdate(const UINT8 *ram, const UINT8 *crom)
 	auto isBot = [&](int nd) -> bool {
 		if (nm_ < 1 || nd < 1 || nd > nm_) return false;
 		const int me_ = g_satClone.node;   // 11/22: the record layout is the clone's own node's, not the shown player's
-		const UINT32 rec = 0x150400u + (UINT32) (((nm_ - 1 + me_ - nd) % nm_ + nm_) % nm_) * 0x300u;
+		const UINT32 rec = SpkNodeRecs() + (UINT32) (((nm_ - 1 + me_ - nd) % nm_ + nm_) % nm_) * 0x300u;
 		return *(const UINT32 *) &ram[rec + 0x2FC] == SPIKEOUT_BOT_MARK;
 	};
 	h.selfBot = isBot(node);
@@ -7928,7 +7876,7 @@ Result CModel3::Init(const Game &game, const ROMSet &rom_set)
   }
   g_spikeoutAICalib = (game.name == "spikeofe" && m_config["AICalib"].ValueAsDefault<bool>(false));
   g_taskArrayLog = m_config["TaskArrayLog"].ValueAsDefault<bool>(false);
-  g_spikeofe8task = (game.name == "spikeofe" && m_config["Spikeout8Link"].ValueAsDefault<bool>(false)
+  g_spikeofe8task = (game.name == "spikeofe" && SpkPatch::Loaded() && m_config["Spikeout8Link"].ValueAsDefault<bool>(false)
                      && m_config["Spikeout8Players"].ValueAsDefault<bool>(false));
   if (g_spikeofe8task) {
     memset(g_taskShadow, 0, sizeof(g_taskShadow));
@@ -7972,19 +7920,24 @@ Result CModel3::Init(const Game &game, const ROMSet &rom_set)
       InfoLog("%s: applied %zu patches.", name, count);
       return true;
     };
-    bool linkApplied = applyPatches("Spikeout8Link", s_spikeout8LinkPatches, sizeof(s_spikeout8LinkPatches) / sizeof(s_spikeout8LinkPatches[0]));
+    // 12/30 (owner: "separate the patches from the emulator"): the tables stand in spkpatch.pak (SpkPatch.h), which the player makes from the own ROM
+    auto applySet = [&applyPatches](const char *name, std::initializer_list<UINT32> values = {}) -> bool
+    {
+      const std::vector<Spikeout8LinkPatch> p = SpkPatch::Set(name, values);
+      return !p.empty() && applyPatches(name, p.data(), p.size());
+    };
+    bool linkApplied = applySet("Link8");
     // 12/05 EnemyClone: its hook in the queue routine (copies only come with 5+ players, so only with the 8-link patches)
     g_ppcScHook = nullptr; g_enemyCloneRam = nullptr; g_genStopRam = nullptr; g_costumeRandRam = nullptr; g_selfDownRam = nullptr; g_colourRam = nullptr;
-    if (linkApplied && g_spikeoutEnemyClone && applyPatches("EnemyClone", s_enemyClonePatch, sizeof(s_enemyClonePatch) / sizeof(s_enemyClonePatch[0])))
+    if (linkApplied && g_spikeoutEnemyClone && applySet("EnemyClone"))
     {
       g_enemyCloneRam = ram;
       g_ppcScHook = SpikeoutEnemyCloneHook;
     }
     // 12/13 (owner) SelfDown: Start held 5 s -> our player down. The cave, and the 0x5ABB4 hook if EnemyClone did not put it in
-    if (linkApplied && applyPatches("SelfDown", s_selfDownCave, sizeof(s_selfDownCave) / sizeof(s_selfDownCave[0])))
-    {
-      static const Spikeout8LinkPatch s_selfDownHook[] = { { 0x5ABB4, 0x806C0048, 0x44000002 } };   // lwz r3,0x48(r12) -> sc
-      if (g_enemyCloneRam || applyPatches("SelfDownHook", s_selfDownHook, 1))
+    if (linkApplied && applySet("SelfDown"))
+    {   // lwz r3,0x48(r12) -> sc
+      if (g_enemyCloneRam || applySet("SelfDownHook"))
       {
         g_selfDownRam = ram;
         g_ppcScHook = SpikeoutEnemyCloneHook;
@@ -7992,40 +7945,38 @@ Result CModel3::Init(const Game &game, const ROMSet &rom_set)
     }
     // 12/11 (owner): GreatTyphoon = the 4-player enemy lists at any player count (s_fullListPatch)
     g_fullListsOn = linkApplied && g_spikeoutEnemyClone &&
-      applyPatches("GreatTyphoonFullLists", s_fullListPatch, sizeof(s_fullListPatch) / sizeof(s_fullListPatch[0]));
+      applySet("FullLists");
     // 12/05 (owner): "stop all generators" beats the live enemies but the bosses (SpikeoutGenStopKill)
-    if (linkApplied && applyPatches("GenStopKill", s_genStopPatch, sizeof(s_genStopPatch) / sizeof(s_genStopPatch[0])))
+    if (linkApplied && applySet("GenStop"))
     {
       g_genStopRam = ram;
       g_ppcScHook = SpikeoutEnemyCloneHook;
     }
+    // 12/30: the cauldron's (ArenaKamaQueue; the same hook)
+    g_kamaRam = nullptr;
+    if (linkApplied && g_ppcScHook && (g_enemyCloneRam || g_selfDownRam) && g_arena.ok && g_arena.kama && m_config["ArenaTest"].ValueAsDefault<int>(0) > 0) g_kamaRam = ram;
     // 12/24 (owner) ArenaTest = 2: one fry that comes back (ArenaDummyQueue; it needs the 0x5ABB4 hook)
     g_dummyRam = nullptr;
     if (linkApplied && g_ppcScHook && (g_enemyCloneRam || g_selfDownRam) && g_arena.ok && m_config["ArenaTest"].ValueAsDefault<int>(0) == 2)
       g_dummyRam = ram;
-    static const Spikeout8LinkPatch s_sbVoicePatch[] = { { 0x05858, 0x480000B8, 0x44000002 }, { 0x1AC58, 0x4800008C, 0x44000002 }, { 0x1B4B0, 0x7C63202E, 0x44000002 },
-      { 0x27BC4, 0x7F551C2E, 0x44000002 }, { 0x27C58, 0x7DD61C2E, 0x44000002 }, { 0x27CA4, 0x7DD61C2E, 0x44000002 },
-      { 0x75F10, 0x3C6000A0, 0x44000002 }, { 0x75F60, 0x4BFACD25, 0x44000002 }, { 0x75E18, 0x80710000, 0x44000002 }, { 0x76044, 0x4BF8F7ED, 0x44000002 } };
     g_sbVoiceRam = nullptr;
     g_sbHitScale = m_config["SBHitScale"].ValueAsDefault<float>(1.0f);   // 12/22 (owner): the attack spheres of the Spikers Battle players
-    if (linkApplied && g_sbChars && applyPatches("SBVoice", s_sbVoicePatch, sizeof(s_sbVoicePatch) / sizeof(s_sbVoicePatch[0]))) { g_sbVoiceRam = ram; g_sbVoiceCrom = crom; g_ppcScHook = SpikeoutEnemyCloneHook; }
+    if (linkApplied && g_sbChars && applySet("SBVoice")) { g_sbVoiceRam = ram; g_sbVoiceCrom = crom; g_ppcScHook = SpikeoutEnemyCloneHook; }
     g_spikeoutFriendly = g_spikeoutFriendlyAll = false;
     if (linkApplied && m_config["Spikeout8Players"].ValueAsDefault<bool>(false))
     {
-      const bool p8 = applyPatches("Spikeout8Players", s_spikeout8PlayersPatches, sizeof(s_spikeout8PlayersPatches) / sizeof(s_spikeout8PlayersPatches[0]));
+      const bool p8 = applySet("Players8");
       // 12/11 (owner) FriendlyAttack=1: players 0-3 against 4-7 (s_friendlyPatch) - on top of the 8-player patches (it
       // replaces their target masks; 12/11 later: before them it never went in - "unexpected value")
       // 12/26 (owner): only with the arena on (ArenaTest); 1 = 1-4 against 5-8, 2 = everybody against everybody
       const int friendly = m_config["ArenaTest"].ValueAsDefault<int>(0) > 0 && g_arena.ok ? m_config["FriendlyAttack"].ValueAsDefault<int>(0) : 0;
       if (p8 && friendly == 2)
-        g_spikeoutFriendly = g_spikeoutFriendlyAll = applyPatches("FriendlyAttack", s_friendlyAllPatch, sizeof(s_friendlyAllPatch) / sizeof(s_friendlyAllPatch[0]));
+        g_spikeoutFriendly = g_spikeoutFriendlyAll = applySet("FriendlyAll");
       else if (p8 && friendly == 1)
-        g_spikeoutFriendly = applyPatches("FriendlyAttack", s_friendlyPatch, sizeof(s_friendlyPatch) / sizeof(s_friendlyPatch[0]));
+        g_spikeoutFriendly = applySet("Friendly");
       printf("FriendlyAttack: %s\n", g_spikeoutFriendlyAll ? "on (everybody)" : g_spikeoutFriendly ? "on (players 1-4 against 5-8)" : "off");
       // 12/29 (owner): the costume colours are counted by character, not by body (SpikeoutColourBody)
-      static const Spikeout8LinkPatch s_colourPatch[] = { { 0x034D0, 0x88830025, 0x44000002 }, { 0x7352C, 0x88830025, 0x44000002 },
-        { 0x03530, 0x5463077E, 0x44000002 }, { 0x03DD4, 0x7E439378, 0x44000002 } };
-      if (p8 && applyPatches("CostumeCount", s_colourPatch, 4)) { g_colourRam = ram; g_ppcScHook = SpikeoutEnemyCloneHook; }
+      if (p8 && applySet("CostumeCount")) { g_colourRam = ram; g_ppcScHook = SpikeoutEnemyCloneHook; }
       // 12/06 CostumeRandom (see SpikeoutCostumeRandom): the col8 cave's "li r0,0" -> sc
       static const Spikeout8LinkPatch s_costumeRandPatch[] = { { 0x03DC8, 0x38000000, 0x44000002 }, { 0x03DD4, 0x7E439378, 0x44000002 } };
       g_costumeRandRam = nullptr;
@@ -8267,34 +8218,11 @@ Result CModel3::Init(const Game &game, const ROMSet &rom_set)
     // attacker a player (0 <= +0x1BD0 < player count). Done in ROM so every cabinet computes the same damage:
     // MUST be the same on all 8 cabinets.
     // Not in the final area (Michael's rooftop, area 53): the boss fight stays at normal damage (11/08).
-    #define SPIKEOUT_ATKMUL_OFF_AREA 53u
     int atkMul = m_config["PlayerAttackMul"].ValueAsDefault<int>(1);
     if (atkMul > 32767) atkMul = 32767;
     if (linkApplied && atkMul >= 2)
     {
-      const Spikeout8LinkPatch atkMulPatches[] =
-      {
-        { 0x225E0, 0x2C840014, 0x4BFE1820 },  // cmpwi cr1,r4,0x14 -> b 0x3E00
-        { 0x03E00, 0x00000000, 0x3C600010 },  // lis   r3,0x10
-        { 0x03E04, 0x00000000, 0x8863065A },  // lbz   r3,0x65A(r3)      player count
-        { 0x03E08, 0x00000000, 0x880E0072 },  // lbz   r0,0x72(r14)      victim slot
-        { 0x03E0C, 0x00000000, 0x7C001800 },  // cmpw  r0,r3
-        { 0x03E10, 0x00000000, 0x41800030 },  // blt   0x3E40            victim is a player: as is
-        { 0x03E14, 0x00000000, 0x880E1BD0 },  // lbz   r0,0x1BD0(r14)    attacker slot
-        { 0x03E18, 0x00000000, 0x7C000774 },  // extsb r0,r0
-        { 0x03E1C, 0x00000000, 0x2C000000 },  // cmpwi r0,0
-        { 0x03E20, 0x00000000, 0x41800020 },  // blt   0x3E40            no attacker
-        { 0x03E24, 0x00000000, 0x7C001800 },  // cmpw  r0,r3
-        { 0x03E28, 0x00000000, 0x40800018 },  // bge   0x3E40            attacker is an enemy
-        { 0x03E2C, 0x00000000, 0x3C600010 },  // lis   r3,0x10
-        { 0x03E30, 0x00000000, 0x8863402D },  // lbz   r3,0x402D(r3)     area id (0x10402D)
-        { 0x03E34, 0x00000000, 0x2C030000u | SPIKEOUT_ATKMUL_OFF_AREA },   // cmpwi r3,53   Michael's rooftop (final area)
-        { 0x03E38, 0x00000000, 0x41820008 },  // beq   0x3E40            there: x1 (11/08)
-        { 0x03E3C, 0x00000000, 0x1C840000u | (UINT32) atkMul },   // mulli r4,r4,N
-        { 0x03E40, 0x00000000, 0x2C840014 },  // cmpwi cr1,r4,0x14       (the replaced instruction)
-        { 0x03E44, 0x00000000, 0x4801E7A0 },  // b     0x225E4
-      };
-      applyPatches("SpikeoutPlayerAttackMul", atkMulPatches, sizeof(atkMulPatches) / sizeof(atkMulPatches[0]));
+      applySet("PlayerAttackMul", { (UINT32) atkMul });
     }
     // EnemyKnockMul=X (float, default 1.0 = off, 11/10): enemies fly X times as far / high when hit. The hit physics
     // at 0x266AC (victim Rob r15): mass f3 = weight(+0x58) x 0.15 + 20.25, f13 = power f12 / f3, v = sqrt(f13)
@@ -8315,21 +8243,7 @@ Result CModel3::Init(const Game &game, const ROMSet &rom_set)
     {
       float ratio = knockMulY / knockMulXZ;
       UINT32 ratioBits; memcpy(&ratioBits, &ratio, 4);
-      const Spikeout8LinkPatch knockYPatches[] =
-      {
-        { 0x266F4, 0xD0AF0088, 0x4BFDD79C },  // stfs f5,0x88(r15) -> b 0x3E90
-        { 0x03E90, 0x00000000, 0x3C600010 },  // lis   r3,0x10
-        { 0x03E94, 0x00000000, 0x8863065A },  // lbz   r3,0x65A(r3)      player count
-        { 0x03E98, 0x00000000, 0x880F0072 },  // lbz   r0,0x72(r15)      victim slot
-        { 0x03E9C, 0x00000000, 0x7C001800 },  // cmpw  r0,r3
-        { 0x03EA0, 0x00000000, 0x4180000C },  // blt   0x3EAC            a player: as is
-        { 0x03EA4, 0x00000000, 0xC0003EB8 },  // lfs   f0,0x3EB8(0)      Y / XZ
-        { 0x03EA8, 0x00000000, 0xECA50032 },  // fmuls f5,f5,f0          an enemy: Vy x Y / XZ
-        { 0x03EAC, 0x00000000, 0xD0AF0088 },  // stfs  f5,0x88(r15)      (the replaced instruction)
-        { 0x03EB0, 0x00000000, 0x48022848 },  // b     0x266F8
-        { 0x03EB8, 0x00000000, ratioBits },   // .float Y / XZ
-      };
-      applyPatches("SpikeoutEnemyKnockMulY", knockYPatches, sizeof(knockYPatches) / sizeof(knockYPatches[0]));
+      applySet("EnemyKnockMulY", { ratioBits });
     }
     if (linkApplied && knockMulY != 1.0f && knockMulXZ == 1.0f)
       InfoLog("SpikeoutEnemyKnockMul: enemies knocked up x%.2f, sideways x1.00.", knockMulY);
@@ -8337,21 +8251,7 @@ Result CModel3::Init(const Game &game, const ROMSet &rom_set)
     if (linkApplied && knockMul != 1.0f)
     {
       UINT32 knockBits; memcpy(&knockBits, &knockMul, 4);
-      const Spikeout8LinkPatch knockPatches[] =
-      {
-        { 0x266D0, 0xFDA00890, 0x4BFDD7F0 },  // fmr f13,f1 -> b 0x3EC0
-        { 0x03EC0, 0x00000000, 0x3C600010 },  // lis   r3,0x10
-        { 0x03EC4, 0x00000000, 0x8863065A },  // lbz   r3,0x65A(r3)      player count
-        { 0x03EC8, 0x00000000, 0x880F0072 },  // lbz   r0,0x72(r15)      victim slot
-        { 0x03ECC, 0x00000000, 0x7C001800 },  // cmpw  r0,r3
-        { 0x03ED0, 0x00000000, 0x4180000C },  // blt   0x3EDC            a player: as is
-        { 0x03ED4, 0x00000000, 0xC0003EF0 },  // lfs   f0,0x3EF0(0)      X
-        { 0x03ED8, 0x00000000, 0xEC210032 },  // fmuls f1,f1,f0          an enemy: v x X
-        { 0x03EDC, 0x00000000, 0xFDA00890 },  // fmr   f13,f1            (the replaced instruction)
-        { 0x03EE0, 0x00000000, 0x480227F4 },  // b     0x266D4
-        { 0x03EF0, 0x00000000, knockBits },   // .float X
-      };
-      if (applyPatches("SpikeoutEnemyKnockMul", knockPatches, sizeof(knockPatches) / sizeof(knockPatches[0])))
+      if (applySet("EnemyKnockMul", { knockBits }))
         InfoLog("SpikeoutEnemyKnockMul: enemies knocked up x%.2f, sideways x%.2f.", knockMulY, knockMulXZ);
     }
     // 11/26 (owner: "enemies bounce when they hit the ground - make them bounce higher"): EnemyBounceMul=X (float,
@@ -8387,129 +8287,10 @@ Result CModel3::Init(const Game &game, const ROMSet &rom_set)
       const float touchHi = 0.3f, touchLo = 0.05f;
       UINT32 smallBits, touchHiBits, touchLoBits;
       memcpy(&smallBits, &smallX, 4); memcpy(&touchHiBits, &touchHi, 4); memcpy(&touchLoBits, &touchLo, 4);
-      const Spikeout8LinkPatch bouncePatches[] =
-      {
-        { 0x63570, 0xD20E2408, 0x4BF9D495 },  // stfs f16,0x2408(r14) -> bl 0xA04
-        { 0x65CC8, 0xD20E2408, 0x4BF9AD3D },  // stfs f16,0x2408(r14) -> bl 0xA04
-        { 0x00A04, 0x00000000, 0x3C600010 },  // lis   r3,0x10
-        { 0x00A08, 0x00000000, 0x8863065A },  // lbz   r3,0x65A(r3)      player count
-        { 0x00A0C, 0x00000000, 0x880E0072 },  // lbz   r0,0x72(r14)      slot
-        { 0x00A10, 0x00000000, 0x7C001800 },  // cmpw  r0,r3
-        { 0x00A14, 0x00000000, 0x41800064 },  // blt   0xA78             a player: as is
-        { 0x00A18, 0x00000000, 0x54031838 },  // slwi  r3,r0,3
-        { 0x00A1C, 0x00000000, 0x38630B04 },  // addi  r3,r3,0xB04       this slot's record
-        { 0x00A20, 0x00000000, 0x880E0038 },  // lbz   r0,0x38(r14)      action
-        { 0x00A24, 0x00000000, 0x2C000007 },  // cmpwi r0,7              motion-driven?
-        { 0x00A28, 0x00000000, 0x408202DC },  // bne   0xD04             (11/26: not 7 -> the action 6 check, was bne 0xA70)
-        { 0x00A2C, 0x00000000, 0x800E0044 },  // lwz   r0,0x44(r14)      mot_kind
-        { 0x00A30, 0x00000000, 0x74000002 },  // andis. r0,r0,2          down?
-        { 0x00A34, 0x00000000, 0x4182003C },  // beq   0xA70
-        { 0x00A38, 0x00000000, 0xA00E003C },  // lhz   r0,0x3C(r14)      motion
-        { 0x00A3C, 0x00000000, 0xA0830006 },  // lhz   r4,6(r3)          (11/26: the motion, lower half - was lwz r4,4(r3))
-        { 0x00A40, 0x00000000, 0x7C002000 },  // cmpw  r0,r4
-        { 0x00A44, 0x00000000, 0x4182000C },  // beq   0xA50
-        { 0x00A48, 0x00000000, 0x48000314 },  // b     0xD5C             a new motion (11/26: was stw r0,4(r3); 0xD5C stores it, min, mark)
-        { 0x00A4C, 0x00000000, 0xD2030000 },  // stfs  f16,0(r3)         min = y
-        { 0x00A50, 0x00000000, 0xC0030000 },  // lfs   f0,0(r3)
-        { 0x00A54, 0x00000000, 0xEC300028 },  // fsubs f1,f16,f0
-        { 0x00A58, 0x00000000, 0xFC01802E },  // fsel  f0,f1,f0,f16      min = min(min, y)
-        { 0x00A5C, 0x00000000, 0xD0030000 },  // stfs  f0,0(r3)
-        { 0x00A60, 0x00000000, 0xEC300028 },  // fsubs f1,f16,f0         y - min
-        { 0x00A64, 0x00000000, 0x4800031C },  // b     0xD80             X or Xs (11/26: was lfs f2,0xA80(0))
-        { 0x00A68, 0x00000000, 0xEE0100BA },  // fmadds f16,f1,f2,f0     y = min + (y - min) x X
-        { 0x00A6C, 0x00000000, 0x4800000C },  // b     0xA78
-        { 0x00A70, 0x00000000, 0x3800FFFF },  // li    r0,-1             not bouncing: forget the motion
-        { 0x00A74, 0x00000000, 0x90030004 },  // stw   r0,4(r3)
-        { 0x00A78, 0x00000000, 0xD20E2408 },  // stfs  f16,0x2408(r14)   (the replaced instruction)
-        { 0x00A7C, 0x00000000, 0x4E800020 },  // blr
-        { 0x00A80, 0x00000000, bounceBits },  // .float X
-        // 11/26: chest / head landings (see smallX above)
-        { 0x00D04, 0x00000000, 0x2C000006 },  // cmpwi r0,6              flying (action 6)?
-        { 0x00D08, 0x00000000, 0x4082FD68 },  // bne   0xA70             no: forget the motion
-        { 0x00D0C, 0x00000000, 0x800E0044 },  // lwz   r0,0x44(r14)      mot_kind
-        { 0x00D10, 0x00000000, 0x74000002 },  // andis. r0,r0,2          down?
-        { 0x00D14, 0x00000000, 0x4182FD5C },  // beq   0xA70
-        { 0x00D18, 0x00000000, 0xA00E003C },  // lhz   r0,0x3C(r14)      motion
-        { 0x00D1C, 0x00000000, 0x2C00019B },  // cmpwi r0,411            only the flights that land and bounce in themselves: 411 / 150
-        { 0x00D20, 0x00000000, 0x4182000C },  // beq   0xD2C
-        { 0x00D24, 0x00000000, 0x2C000096 },  // cmpwi r0,150
-        { 0x00D28, 0x00000000, 0x4082FD48 },  // bne   0xA70             (a launch from the floor, 1076 / 1092 / 1662, must not be scaled)
-        { 0x00D2C, 0x00000000, 0xA0830006 },  // lhz   r4,6(r3)
-        { 0x00D30, 0x00000000, 0x7C002000 },  // cmpw  r0,r4
-        { 0x00D34, 0x00000000, 0x4182FD1C },  // beq   0xA50             on the floor already in this motion: scale
-        { 0x00D38, 0x00000000, 0xC0000DA4 },  // lfs   f0,0xDA4(0)       0.3
-        { 0x00D3C, 0x00000000, 0xFC100000 },  // fcmpu cr0,f16,f0
-        { 0x00D40, 0x00000000, 0x4080FD30 },  // bge   0xA70             still in the air
-        { 0x00D44, 0x00000000, 0xC0000DA8 },  // lfs   f0,0xDA8(0)       0.05
-        { 0x00D48, 0x00000000, 0xFC100000 },  // fcmpu cr0,f16,f0
-        { 0x00D4C, 0x00000000, 0x4180FD24 },  // blt   0xA70             below the floor line (a one-frame dip): not yet
-        { 0x00D50, 0x00000000, 0x90030004 },  // stw   r0,4(r3)          touched down: min = y, small-bounce mark
-        { 0x00D54, 0x00000000, 0xD2030000 },  // stfs  f16,0(r3)
-        { 0x00D58, 0x00000000, 0x4800001C },  // b     0xD74
-        { 0x00D5C, 0x00000000, 0x90030004 },  // stw   r0,4(r3)          (from 0xA48) a new landing motion: min = y
-        { 0x00D60, 0x00000000, 0xD2030000 },  // stfs  f16,0(r3)
-        { 0x00D64, 0x00000000, 0x2C000197 },  // cmpwi r0,407            the small-bounce landings 407 / 415
-        { 0x00D68, 0x00000000, 0x4182000C },  // beq   0xD74
-        { 0x00D6C, 0x00000000, 0x2C00019F },  // cmpwi r0,415
-        { 0x00D70, 0x00000000, 0x4082FCE0 },  // bne   0xA50
-        { 0x00D74, 0x00000000, 0x38000001 },  // li    r0,1
-        { 0x00D78, 0x00000000, 0xB0030004 },  // sth   r0,4(r3)          small-bounce mark (upper half of +4)
-        { 0x00D7C, 0x00000000, 0x4BFFFCD4 },  // b     0xA50
-        { 0x00D80, 0x00000000, 0xA0830004 },  // lhz   r4,4(r3)          (from 0xA64) the mark
-        { 0x00D84, 0x00000000, 0xC0400A80 },  // lfs   f2,0xA80(0)       X
-        { 0x00D88, 0x00000000, 0x2C040000 },  // cmpwi r4,0
-        { 0x00D8C, 0x00000000, 0x4182FCDC },  // beq   0xA68
-        { 0x00D90, 0x00000000, 0xC0400DA0 },  // lfs   f2,0xDA0(0)       small bounce: Xs
-        { 0x00D94, 0x00000000, 0x4BFFFCD4 },  // b     0xA68
-        { 0x00DA0, 0x00000000, smallBits },   // .float Xs
-        { 0x00DA4, 0x00000000, touchHiBits }, // .float 0.3
-        { 0x00DA8, 0x00000000, touchLoBits }, // .float 0.05
-      };
-      if (applyPatches("SpikeoutEnemyBounceMul", bouncePatches, sizeof(bouncePatches) / sizeof(bouncePatches[0])))
+      if (applySet("EnemyBounceMul", { bounceBits, smallBits, touchHiBits, touchLoBits }))
         InfoLog("SpikeoutEnemyBounceMul: enemies bounce x%.2f (chest / head landings x%.2f).", bounceMul, smallX);
       // the walls only with EnemyBounceMul (11/26: split out so EnemyBounceMulChest alone leaves the walls as they were)
-      const Spikeout8LinkPatch wallPatches[] =
-      {
-        // 11/26 (owner: "they bounce on the floor but not when the head hits a wall - bounce off the wall too"): a flying
-        // Rob that touches a wall goes through 0x50594 once per flight (+0x48 bit 31): head or back to the wall -> a
-        // wall-hit motion (0x404F / 0x4096 / 0x4097, it sticks and slides down), else Vx / Vz x 0.4. For an enemy moving
-        // into the wall, the horizontal velocity is reflected instead, v -= (1 + e) (v.p / p.p) p with p the push-out
-        // from the wall (+0x1D28 / +0x1D2C, worked out at 0x51150) and e = X - 1 (2.0: as fast as it came, 1.5: half),
-        // and the wall-hit motion is skipped (on to 0x5070C, r31 stays 0, so the flight goes on; also when it is not
-        // moving into the wall, e.g. sliding along it: no reflection then, but no sticking either). r0 / r3 / f0-f7 are
-        // free there (the callers 0x200D0 / 0x20104 / 0x20758 use no FP register after it).
-        { 0x50608, 0x56009801, 0x4BFB047C },  // rlwinm. r0,r16,19,0,0 -> b 0xA84   (11/26 wall)
-        { 0x00A84, 0x00000000, 0x3C600010 },  // lis r3, 0x10
-        { 0x00A88, 0x00000000, 0x8863065A },  // lbz r3, 0x65a(r3)
-        { 0x00A8C, 0x00000000, 0x880E0072 },  // lbz r0, 0x72(r14)
-        { 0x00A90, 0x00000000, 0x7C001800 },  // cmpw r0, r3
-        { 0x00A94, 0x00000000, 0x41800058 },  // blt 0xaec               a player: as is
-        { 0x00A98, 0x00000000, 0xC02E1D28 },  // lfs f1, 0x1d28(r14)
-        { 0x00A9C, 0x00000000, 0xC04E1D2C },  // lfs f2, 0x1d2c(r14)
-        { 0x00AA0, 0x00000000, 0xEC610072 },  // fmuls f3, f1, f1        p.p (p = the push-out from the wall, +0x1D28 / +0x1D2C)
-        { 0x00AA4, 0x00000000, 0xEC6218BA },  // fmadds f3, f2, f2, f3
-        { 0x00AA8, 0x00000000, 0xC0001500 },  // lfs f0, 0x1500(0)
-        { 0x00AAC, 0x00000000, 0xFC030000 },  // fcmpu cr0, f3, f0
-        { 0x00AB0, 0x00000000, 0x4081003C },  // ble 0xaec               no push-out: as is
-        { 0x00AB4, 0x00000000, 0xC08E001C },  // lfs f4, 0x1c(r14)
-        { 0x00AB8, 0x00000000, 0xC0AE0024 },  // lfs f5, 0x24(r14)
-        { 0x00ABC, 0x00000000, 0xECC40072 },  // fmuls f6, f4, f1        v.p (v = Vx / Vz, +0x1C / +0x24)
-        { 0x00AC0, 0x00000000, 0xECC530BA },  // fmadds f6, f5, f2, f6
-        { 0x00AC4, 0x00000000, 0xFC060000 },  // fcmpu cr0, f6, f0
-        { 0x00AC8, 0x00000000, 0x40800020 },  // bge 0xae8               not moving into the wall: no reflection, but no wall-hit motion either
-        { 0x00ACC, 0x00000000, 0xECC61824 },  // fdivs f6, f6, f3
-        { 0x00AD0, 0x00000000, 0xC0E00AF4 },  // lfs f7, 0xaf4(0)        1 + e
-        { 0x00AD4, 0x00000000, 0xECC601F2 },  // fmuls f6, f6, f7
-        { 0x00AD8, 0x00000000, 0xEC86207C },  // fnmsubs f4, f6, f1, f4  v -= (1 + e) (v.p / p.p) p
-        { 0x00ADC, 0x00000000, 0xECA628BC },  // fnmsubs f5, f6, f2, f5
-        { 0x00AE0, 0x00000000, 0xD08E001C },  // stfs f4, 0x1c(r14)
-        { 0x00AE4, 0x00000000, 0xD0AE0024 },  // stfs f5, 0x24(r14)
-        { 0x00AE8, 0x00000000, 0x4804FC24 },  // b 0x5070c               past the wall-hit motion (r31 stays 0)
-        { 0x00AEC, 0x00000000, 0x56009801 },  // rlwinm. r0, r16, 0x13, 0, 0(the replaced instruction)
-        { 0x00AF0, 0x00000000, 0x4804FB1C },  // b 0x5060c
-        { 0x00AF4, 0x00000000, wallBits },  // .float 1 + e
-      };
-      if (bounceMul != 1.0f && applyPatches("SpikeoutEnemyBounceWall", wallPatches, sizeof(wallPatches) / sizeof(wallPatches[0])))
+      if (bounceMul != 1.0f && applySet("EnemyBounceWall", { wallBits }))
         InfoLog("SpikeoutEnemyBounceWall: enemies bounce off walls, e = %.2f.", wallE - 1.0f);
     }
     // 11/27 (owner: NORAH's "ballerina throw" = hold a player from the front, then B+C+J - only seen by players who
@@ -8600,24 +8381,24 @@ Result CModel3::Init(const Game &game, const ROMSet &rom_set)
     // garage stays open. The close after the fight (0xA87E8 / 0xA87F0) is left. MUST be the same on all cabinets.
     if (m_config["A4ShutterOpen"].ValueAsDefault<bool>(true))
     {
-      const Spikeout8LinkPatch a4Patches[] =
-      {
-        { 0xA865C, 0x02030809, 0x02030808 },  // shutter 0: close -> open
-        { 0xA8664, 0x02030809, 0x02030808 },  // shutter 1: close -> open
-      };
-      if (applyPatches("A4ShutterOpen", a4Patches, sizeof(a4Patches) / sizeof(a4Patches[0])))
+      if (applySet("A4Shutter"))
         InfoLog("A4ShutterOpen: area 4's garage shutter stays open once NORAH has opened it.");
+    }
+    // 12/30 (owner): HPLow=1 - the players start in the HELP state (HP 100 of the full HP, HELP = 1-149), and come back so
+    // after a continue. Put in where the game itself fills the HP, so it is the same on all cabinets: all players, the
+    // bots too. It MUST be the same on all cabinets.
+    if (m_config["HPLow"].ValueAsDefault<bool>(false))
+    {
+      const UINT32 firstEnemy = g_spikeofe8task ? 0x1Cu : 0x1Bu;   // with 8 players the enemies begin at Rob 8, else 4
+      if (applySet("HPLow", { firstEnemy }))
+        InfoLog("SpikeoutHPLow: the players start with HP 100 (HELP).");
     }
     // 11/23 (owner): InfiniteSpecial=1 - the special attack does not use up the lightning (SP, Rob +0x3F25). The only
     // place that takes one away is 0x21FBC..0x21FC8 in the motion-command loop (SP - 1, unless SDA -0x4000 & 0x3000
     // or SP is 0); its store is made a nop. SP is kept per Rob on each cabinet, so it MUST be the same on all cabinets.
     if (m_config["InfiniteSpecial"].ValueAsDefault<bool>(false))
     {
-      const Spikeout8LinkPatch infSpPatches[] =
-      {
-        { 0x21FC8, 0x988E3F25, 0x60000000 },  // stb r4,0x3f25(r14) (SP - 1) -> nop
-      };
-      if (applyPatches("SpikeoutInfiniteSpecial", infSpPatches, sizeof(infSpPatches) / sizeof(infSpPatches[0])))
+      if (applySet("InfiniteSpecial"))
         InfoLog("SpikeoutInfiniteSpecial: the special attack does not use up SP.");
     }
     // 11/23 (owner): SpikeJr=1 crashed at the stage start ("CMODEL3 : Unknown R16 (PC=0x5F2A8)", the map was the
@@ -8629,86 +8410,8 @@ Result CModel3::Init(const Game &game, const ROMSet &rom_set)
     {
       for (UINT32 k = 0; k < 8; k++) ram[(0x0FE8 + k) ^ 3] = g_spikeoutSpikeJr ? 4 : 0;
       // (11/23: the costume table 0xFFF6C878 has entries for characters 0-3 only; [4] = 0. Jr has no costume of his own.)
-      const Spikeout8LinkPatch jrPatches[] =
-      {
-        { 0x5E83C, 0x88A53F00, 0x4BFA560D },  // lbz r5,0x3f00(r5) -> bl 0x3E48
-        { 0x5E878, 0x88A53F00, 0x4BFA55D1 },  // lbz r5,0x3f00(r5) -> bl 0x3E48
-        { 0x5E90C, 0x88833F00, 0x4BFA55D9 },  // lbz r4,0x3f00(r3) -> bl 0x3EE4
-        { 0x03E48, 0x00000000, 0x88A53F00 },  // lbz   r5,0x3f00(r5)
-        { 0x03E4C, 0x00000000, 0x70A50003 },  // andi. r5,r5,3
-        { 0x03E50, 0x00000000, 0x4E800020 },  // blr
-        { 0x03EE4, 0x00000000, 0x88833F00 },  // lbz   r4,0x3f00(r3)
-        { 0x03EE8, 0x00000000, 0x70840003 },  // andi. r4,r4,3
-        { 0x03EEC, 0x00000000, 0x4E800020 },  // blr
-        // 11/23 (owner, 8 links): right after a join everyone was Spike (the model is made when the Rob is set up;
-        // the once-a-frame 0 -> 4 came too late) until a gate scene made the models again. The two places that set
-        // a player's character from the link (+0x25) now give 4 for Spike:
-        // game start / join 0x7338C (stb r4,0x3f00(r5)), and a (re)spawn 0x5B3AC (the set-up record +0x14; r24
-        // itself stays 0, it picks the costume and is compared with the old character just after).
-        { 0x7338C, 0x98853F00, 0x4BF903BC },  // stb r4,0x3f00(r5) -> b 0x3748
-        { 0x03748, 0x00000000, 0x2C040000 },  // cmpwi r4,0
-        { 0x0374C, 0x00000000, 0x40820008 },  // bne   +8
-        { 0x03750, 0x00000000, 0x88920FE8 },  // lbz   r4,0x0FE8(r18)     Spike -> 0, or 4 = Jr (r18 = the slot)
-        { 0x03754, 0x00000000, 0x98853F00 },  // stb   r4,0x3f00(r5)      (the replaced instruction)
-        { 0x03758, 0x00000000, 0x4806FBEC },  // b     0x73344            (the original next instruction)
-        { 0x5B3AC, 0x9B030014, 0x4BFA826C },  // stb r24,0x14(r3) -> b 0x3618
-        { 0x03618, 0x00000000, 0x2C180000 },  // cmpwi r24,0
-        { 0x0361C, 0x00000000, 0x88040FE8 },  // lbz   r0,0x0FE8(r4)      (r4 = the slot)
-        { 0x03620, 0x00000000, 0x41820008 },  // beq   +8
-        { 0x03624, 0x00000000, 0x7F00C378 },  // mr    r0,r24
-        { 0x03628, 0x00000000, 0x98030014 },  // stb   r0,0x14(r3)
-        { 0x0362C, 0x00000000, 0x48057D84 },  // b     0x5B3B0
-        // 11/23 (8 links): players who joined later were still Spike. The join set-up record (0x73670, r18 = the
-        // record, +0x14 = character from the link) is the third place: Spike -> 4 here too.
-        { 0x73718, 0x98920014, 0x4BF8FB24 },  // stb r4,0x14(r18) -> b 0x323C
-        { 0x0323C, 0x00000000, 0x2C040000 },  // cmpwi r4,0
-        { 0x03240, 0x00000000, 0x40820008 },  // bne   +8
-        { 0x03244, 0x00000000, 0x88910FE8 },  // lbz   r4,0x0FE8(r17)     (r17 = the slot)
-        { 0x03248, 0x00000000, 0x98920014 },  // stb   r4,0x14(r18)     (the replaced instruction)
-        { 0x0324C, 0x00000000, 0x480704D0 },  // b     0x7371C
-        // 11/23 (owner, 8 links): only 01's Jr looked right. Jr has one texture of his own (one colour) at slot 0's
-        // place; a player model is drawn with a per-slot texture offset (the 8-slot table 0x3608 by Rob +4 = slot,
-        // 0x34EF4 / 0x36130, and slots 6-7 on page 0 in caves A / B 0x3964 / 0x3994), so slots 1-7 read other
-        // costume texels. For a Jr (Rob +0x3F00 = 4) both now take slot 0: offset (0,0), page 1.
-        { 0x34EF4, 0x886E0004, 0x4BFCECC9 },  // lbz r3,4(r14) -> bl 0x3BBC
-        { 0x36130, 0x886E0004, 0x4BFCDA8D },  // lbz r3,4(r14) -> bl 0x3BBC
-        { 0x03964, 0x880E0004, 0x48000271 },  // cave A: lbz r0,4(r14) -> bl 0x3BD4
-        { 0x03994, 0x880E0004, 0x48000241 },  // cave B: lbz r0,4(r14) -> bl 0x3BD4
-        { 0x03BBC, 0x00000000, 0x886E0004 },  // lbz   r3,4(r14)         slot
-        { 0x03BC0, 0x00000000, 0x880E3F00 },  // lbz   r0,0x3f00(r14)    character
-        { 0x03BC4, 0x00000000, 0x2C000004 },  // cmpwi r0,4
-        { 0x03BC8, 0x00000000, 0x4C820020 },  // bnelr
-        { 0x03BCC, 0x00000000, 0x38600000 },  // li    r3,0              Jr: slot 0's offset
-        { 0x03BD0, 0x00000000, 0x4E800020 },  // blr
-        { 0x03BD4, 0x00000000, 0x880E0004 },  // lbz   r0,4(r14)         slot
-        { 0x03BD8, 0x00000000, 0x88AE3F00 },  // lbz   r5,0x3f00(r14)    character (r5 is free here)
-        { 0x03BDC, 0x00000000, 0x2C050004 },  // cmpwi r5,4
-        { 0x03BE0, 0x00000000, 0x4C820020 },  // bnelr
-        { 0x03BE4, 0x00000000, 0x38000000 },  // li    r0,0              Jr: page 1 as slot 0
-        { 0x03BE8, 0x00000000, 0x4E800020 },  // blr
-      };
-      applyPatches("SpikeoutSpikeJr", jrPatches, sizeof(jrPatches) / sizeof(jrPatches[0]));
-      const Spikeout8LinkPatch jrColour[] =
-      {
-        // 11/23 (owner): every Jr in the 1P colour. The costume loader 0x733DC gets the colour from 0x7347C (r3,
-        // 0-7 by pick order, kept at fa_player +0xA0 + slot) and loads table[character][colour] (bl 0x3C44). Right
-        // after it, the colour is made 0 when the link character (+0x25 of the node record r18) is Spike (0):
-        // r3 &= (char == 0 ? 0 : -1). fa_player +0xA0 is left alone, so the name colours stay different.
-        { 0x73430, 0x88920025, 0x4BF902F1 },  // lbz r4,0x25(r18) -> bl 0x3720
-        { 0x03720, 0x00000000, 0x88920025 },  // lbz   r4,0x25(r18)    (the replaced instruction)
-        { 0x03724, 0x00000000, 0x7C0400D0 },  // neg   r0,r4
-        { 0x03728, 0x00000000, 0x7C00FE70 },  // srawi r0,r0,31         Spike: 0, others: -1
-        { 0x0372C, 0x00000000, 0x7C630038 },  // and   r3,r3,r0
-        { 0x03730, 0x00000000, 0x4E800020 },  // blr
-        // The same for the one-player costume load at a (re)spawn (0x5B3E0 bl 0x7347C, character r24).
-        { 0x5B3E4, 0x38980000, 0x4BFA8351 },  // addi r4,r24,0 -> bl 0x3734
-        { 0x03734, 0x00000000, 0x38980000 },  // addi  r4,r24,0         (the replaced instruction)
-        { 0x03738, 0x00000000, 0x7C0400D0 },  // neg   r0,r4
-        { 0x0373C, 0x00000000, 0x7C00FE70 },  // srawi r0,r0,31
-        { 0x03740, 0x00000000, 0x7C630038 },  // and   r3,r3,r0
-        { 0x03744, 0x00000000, 0x4E800020 },  // blr
-      };
-      if (g_spikeoutSpikeJr) applyPatches("SpikeoutSpikeJrColour", jrColour, sizeof(jrColour) / sizeof(jrColour[0]));
+      applySet("SpikeJr");
+      if (g_spikeoutSpikeJr) applySet("SpikeJrColour");
     }
     // StartStage=S / StartArea=A (both 1..255, default 0 = off): when the prologue (stage 7 SPKHOME) ends, go to
     // stage S, area A instead of Diesel Town. The stage-change script command (group 1 op 0x17, 0x5CEC8: arg byte 3
@@ -8720,24 +8423,7 @@ Result CModel3::Init(const Game &game, const ROMSet &rom_set)
     int startArea = m_config["StartArea"].ValueAsDefault<int>(0);
     if (linkApplied && startStage >= 1 && startStage <= 255 && startArea >= 1 && startArea <= 255)
     {
-      const Spikeout8LinkPatch startPatches[] =
-      {
-        { 0x5CEC8, 0x8A3F0003, 0x4BFA6F98 },  // lbz r17,3(r31) -> b 0x3E60
-        { 0x5CEE8, 0x8A5F0004, 0x4BFA6F90 },  // lbz r18,4(r31) -> b 0x3E78
-        { 0x03E60, 0x00000000, 0x8A3F0003 },  // lbz   r17,3(r31)        stage from the script
-        { 0x03E64, 0x00000000, 0x880DC02C },  // lbz   r0,-0x3FD4(r13)   current stage (0x10402C)
-        { 0x03E68, 0x00000000, 0x2C000007 },  // cmpwi r0,7              prologue?
-        { 0x03E6C, 0x00000000, 0x40820008 },  // bne   0x3E74
-        { 0x03E70, 0x00000000, 0x3A200000u | (UINT32) startStage },   // li r17,S
-        { 0x03E74, 0x00000000, 0x48059058 },  // b     0x5CECC
-        { 0x03E78, 0x00000000, 0x8A5F0004 },  // lbz   r18,4(r31)        area from the script
-        { 0x03E7C, 0x00000000, 0x880DC02C },  // lbz   r0,-0x3FD4(r13)
-        { 0x03E80, 0x00000000, 0x2C000007 },  // cmpwi r0,7
-        { 0x03E84, 0x00000000, 0x40820008 },  // bne   0x3E8C
-        { 0x03E88, 0x00000000, 0x3A400000u | (UINT32) startArea },    // li r18,A
-        { 0x03E8C, 0x00000000, 0x48059060 },  // b     0x5CEEC
-      };
-      applyPatches("SpikeoutStartArea", startPatches, sizeof(startPatches) / sizeof(startPatches[0]));
+      applySet("StartArea", { (UINT32) startStage, (UINT32) startArea });
     }
     // StageTestMenu=1 (default 0, 11/20, owner): the Test button opens the developers' test menu, at STAGE TEST.
     // The game runs on a major state (0x104008, next one in 0x10400A; names at 0x7EEF0, functions at 0xA0458 + n x 4):
@@ -8763,19 +8449,7 @@ Result CModel3::Init(const Game &game, const ROMSet &rom_set)
         InfoLog("SpikeoutStageTest: not on a streaming server (Streaming = 1). Not applied.");
       else
       {
-        const Spikeout8LinkPatch dbgTestPatches[] =
-        {
-          { 0x120B8, 0x4182005C, 0x60000000 },  // link: beq 0x12114 (debug bit clear -> record +0xC bit 4, TEST) -> nop
-          { 0x12248, 0x41820034, 0x60000000 },  // no link: beq 0x1227C (debug bit clear -> TEST_INT) -> nop
-          { 0x4C4CC, 0x38000000, 0x38000008 },  // DBG_TEST_INT (0x4C38C): first step 0 (unlabelled character test) -> 8 (STAGE TEST)
-          // STAGE TEST's MONO AREA keys were on P2, which Spikeout does not wire (no joystick2): moved to P1 buttons
-          { 0x6891C, 0x57C04801, 0x57C0B801 },  // MONO + 1: P2 right (0x400000) -> P1 Beat (0x100)
-          { 0x68924, 0x57C05001, 0x57C0B801 },  // MONO + 1: P2 up (0x200000) -> P1 Beat
-          { 0x68930, 0x57C04001, 0x57C0B001 },  // MONO - 1: P2 left (0x800000) -> P1 Charge (0x200)
-          { 0x68938, 0x57C05801, 0x57C0B001 },  // MONO - 1: P2 down (0x100000) -> P1 Charge
-          { 0x68968, 0x77C00008, 0x73C00400 },  // MONO load: andis. 0x80000 (P2 Jump) -> andi. 0x400 (P1 Shift)
-        };
-        applyPatches("SpikeoutStageTest", dbgTestPatches, sizeof(dbgTestPatches) / sizeof(dbgTestPatches[0]));
+        applySet("StageTest");
       }
     }
   }

@@ -83,6 +83,41 @@ namespace Ticket
     return false;
   }
 
+  Fetch LobbyPass(const std::string &discordToken, std::string &customToken, std::string &uid)
+  {
+    std::wstring whost;
+    std::string path;
+    if (!Configured() || !SplitUrl(StreamSecrets::Get().ticketUrl, whost, path))
+      return Fetch::NotConfigured;
+    const std::string body = "{\"token\":\"" + JsonEscape(discordToken) + "\"}";
+    std::string resp;
+    int status = 0;
+    // up to 8 slots of one host ask at the same moment: Discord's rate limit (503 with retry_after) is waited out
+    for (int attempt = 0; attempt < 4; attempt++)
+    {
+      resp.clear();
+      status = StreamHttp::Request(whost.c_str(), L"POST", "/lobby", "Content-Type: application/json\r\n", body, &resp, 8000);
+      if (status != 503)
+        break;
+      MiniJson::Value e;
+      const double wait = MiniJson::Parse(resp, e) ? e.GetNumber("retry_after", 0.0) : 0.0;
+      if (wait <= 0.0 || wait > 10.0)
+        break;
+      Sleep((DWORD) (wait * 1000.0) + 200);
+    }
+    if (status != 200)
+    {
+      printf("[Ticket] lobby: HTTP %d\n", status);
+      return status == 401 ? Fetch::LoginInvalid : status == 403 ? Fetch::NotMember : Fetch::Unavailable;
+    }
+    MiniJson::Value v;
+    if (!MiniJson::Parse(resp, v) || v.GetString("token").empty() || v.GetString("uid").empty())
+      return Fetch::Unavailable;
+    customToken = v.GetString("token");
+    uid = v.GetString("uid");
+    return Fetch::Ok;
+  }
+
   Fetch Request(const std::string &discordToken, const std::string &host, int slot, uint32_t nonce,
                 std::string &payload, std::string &sig)
   {

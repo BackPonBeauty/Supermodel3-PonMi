@@ -163,9 +163,9 @@ static void WarmPartOver()
 		std::vector<char> buf(1 << 20);
 		unsigned files = 0; unsigned long long bytes = 0;
 		const auto t0 = std::chrono::steady_clock::now();
-		if (!SBChars::g_pack.path.empty())	// 12/24: one file
+		if (!SBChars::g_pack.file.path.empty())	// 12/24: one file
 		{
-			if (FILE *f = fopen(SBChars::g_pack.path.c_str(), "rb"))
+			if (FILE *f = fopen(SBChars::g_pack.file.path.c_str(), "rb"))
 			{
 				while (const size_t n = fread(buf.data(), 1, buf.size(), f)) bytes += n;
 				fclose(f);
@@ -519,10 +519,10 @@ bool CNew3D::RenderScene(int priority, bool renderOverlay)
 		glViewport(n.viewport.x, n.viewport.y, n.viewport.width, n.viewport.height);
 
 		m_r3dShader.SetViewportUniforms(&n.viewport);
-		const bool shadowed = m_shadowMapDrawn && !renderOverlay && m_effects.Sun() > 0.0f && R3DEffects::IsWorldViewport(n.viewport);
-		m_r3dShader.SetShadow(shadowed ? g_r3dEffects.shadowStrength * (1.0f - 0.6f * m_effects.Mist()) * m_effects.Sun() : 0.0f, m_effects.ShadowMatrix(), m_effects.SunView());
+		const bool shadowed = m_shadowMapDrawn && !renderOverlay && R3DEffects::IsWorldViewport(n.viewport);
+		m_r3dShader.SetShadow(shadowed ? g_r3dEffects.shadowStrength * (1.0f - 0.6f * m_effects.Mist()) : 0.0f, m_effects.ShadowMatrix(), m_effects.SunView());
 		const bool roofed = m_roofShadows && !renderOverlay && R3DEffects::IsWorldViewport(n.viewport);
-		m_r3dShader.SetRoof(roofed ? g_r3dEffects.shadowStrength : 0.0f, R3DEffects::RoofMargin(), m_effects.RoofMatrix(), m_effects.UpView());
+		m_r3dShader.SetRoof(roofed ? g_r3dEffects.shadowStrength : 0.0f, R3DEffects::RoofMargin(), R3DEffects::IsNight(), m_effects.RoofMatrix(), m_effects.UpView());
 
 		// PRO-1000: layered polygons (decals) go after all non-layered geometry in the viewport, so they are
 		// tested against the surface they sit on
@@ -554,6 +554,7 @@ bool CNew3D::RenderScene(int priority, bool renderOverlay)
 					}
 
 					m_r3dShader.SetOvalShadow(mesh.ovalShadow && roofed);
+					m_r3dShader.SetPaintedShadow(R3DEffects::PaintedShadow(mesh, shadowed));
 					m_r3dShader.SetWaterMark(mesh.water ? 1.0f : m.shines ? 0.7f : m.lava ? 0.6f : person ? (m.scenery ? 0.35f : 0.2f) : m.scenery ? 0.5f : 0.0f);
 					const bool slowed = mesh.flowing && g_r3dEffects.water;
 					m_r3dShader.SetWaterFlow(slowed ? m_effects.FlowUV()[0] : 0.0f, slowed ? m_effects.FlowUV()[1] : 0.0f);
@@ -673,19 +674,23 @@ static bool SBAkemiTextures(std::vector<UINT16> &out)
 			}
 	return true;
 }
+// 12/30 (owner: "put hell's cauldron in the middle of the arena"): its seven textures: the place in the texture memory where the opera has
+// them, the size, where each lies in the CROM's banks, and its place here (in the 256 x 256 right of the arena's own)
+static const struct { int tx, ty, w, h; UINT32 rom; int x, y; } s_kamaTex[] = { { 576, 256, 64, 128, 0x4D30938, 0, 0 }, { 512, 384, 32, 128, 0x4D38540, 64, 0 }, { 1536, 256, 32, 64, 0x4DB05B8, 96, 0 },
+	{ 1568, 256, 32, 32, 0x4DB07B8, 96, 64 }, { 384, 384, 64, 64, 0x4D28530, 128, 0 }, { 448, 384, 64, 64, 0x4D28930, 192, 0 }, { 384, 320, 128, 32, 0x4D24528, 128, 64 } };
 static void LoadSBTextures()
 {
 	static bool tried = false;
 	if (tried) return;
 	tried = true;
-	if (FILE *f = SBFile("partover/page.bin"))
+	if (Pak::Stream *f = SBFile("partover/page.bin"))
 	{
 		// 12/21: two sheets (2048x2048: y 1024-2047 is bank 5) since the 8 characters' textures do not fit one
 		s_sbPage.assign(2048 * 2048, 0);
 		const size_t got = fread(s_sbPage.data(), 2, s_sbPage.size(), f);
 		if (got < 2048 * 1024) s_sbPage.clear();
 		fclose(f);
-		if (FILE *g = s_sbPage.empty() ? nullptr : SBFile("partover/mapicon.bin"))	// 12/22
+		if (Pak::Stream *g = s_sbPage.empty() ? nullptr : SBFile("partover/mapicon.bin"))	// 12/22
 		{
 			std::vector<UINT16> ic(16 * 32 * 32);	// 12/22: 8 (4-7 the third set); an older file's 4 still serve
 			const size_t got = fread(ic.data(), 2, ic.size(), g);
@@ -698,7 +703,7 @@ static void LoadSBTextures()
 			fclose(g);
 		}
 	}
-	if (FILE *f = SBFile("partover/texinfo.bin"))
+	if (Pak::Stream *f = SBFile("partover/texinfo.bin"))
 	{
 		unsigned n = 0;
 		if (fread(&n, 4, 1, f) == 1 && n < 1024)
@@ -708,26 +713,26 @@ static void LoadSBTextures()
 		}
 		fclose(f);
 	}
-	if (FILE *f = SBFile("partover/cpage.bin"))
+	if (Pak::Stream *f = SBFile("partover/cpage.bin"))
 	{
 		s_sbClothes.resize(2048 * 4096);
 		if (fread(s_sbClothes.data(), 2, s_sbClothes.size(), f) != s_sbClothes.size()) s_sbClothes.clear();
 		fclose(f);
 	}
-	if (FILE *f = s_sbClothes.empty() ? nullptr : SBFile("partover/cinfo.bin"))
+	if (Pak::Stream *f = s_sbClothes.empty() ? nullptr : SBFile("partover/cinfo.bin"))
 	{
 		unsigned n = 0; int e[3];
 		if (fread(&n, 4, 1, f) == 1)
 			for (unsigned i = 0; i < n && i < 256 && fread(e, 4, 3, f) == 3; i++) s_sbClothesAt[e[0]] = { e[1], e[2] };
 		fclose(f);
 	}
-	if (FILE *f = SBFile("partover/cpage2.bin"))
+	if (Pak::Stream *f = SBFile("partover/cpage2.bin"))
 	{
 		s_sbClothes2.resize(2048 * 4096);
 		if (fread(s_sbClothes2.data(), 2, s_sbClothes2.size(), f) != s_sbClothes2.size()) s_sbClothes2.clear();
 		fclose(f);
 	}
-	if (FILE *f = s_sbClothes2.empty() ? nullptr : SBFile("partover/cinfo2.bin"))
+	if (Pak::Stream *f = s_sbClothes2.empty() ? nullptr : SBFile("partover/cinfo2.bin"))
 	{
 		unsigned n = 0; int e[3];
 		if (fread(&n, 4, 1, f) == 1)
@@ -750,6 +755,14 @@ static void LoadSBTextures()
 			for (int v : { t * S, 1728, S, S, 0 }) s_sbTexInfo.push_back(v);
 		}
 	}
+	if (g_arena.ok && g_arena.kama && g_sbCrom)
+		for (const auto &k : s_kamaTex)	// 12/30: hell's cauldron: tiles of 8 x 8, 16 in a row, from the game's own CROM
+			for (int y = 0; y < k.h; y++) for (int x = 0; x < k.w; x++)
+			{
+				static const int dec[16] = { 1, 0, 5, 4, 9, 8, 13, 12, 3, 2, 7, 6, 11, 10, 15, 14 };	// two rows of a tile (Real3D.cpp decode8x8)
+				const int i = (y & 7) * 8 + (x & 7);
+				s_sbPage[(size_t) (1728 + k.y + y) * 2048 + 1792 + k.x + x] = *(const UINT16 *) (g_sbCrom + 0x800000 + k.rom + (y >> 3) * 0x800 + (x >> 3) * 0x80 + ((i & ~15) + dec[i & 15]) * 2);
+			}
 	fprintf(stderr, "partover textures: page %s, %u entries, %u clothes\n", s_sbPage.empty() ? "none" : "loaded", (unsigned)(s_sbTexInfo.size() / 5), (unsigned) s_sbClothesAt.size()); fflush(stderr);
 }
 static const std::vector<float> *s_partOverCur = nullptr;
@@ -809,7 +822,7 @@ static const SBWeldSet &SBWeldData(int variant)
 	SBWeldSet &w = s_sbWeld[SBV(variant)];
 	if (w.loaded) return w;
 	w.loaded = true;
-	FILE *f = SBFile(SBPath(variant, "sbweld.bin").c_str());
+	Pak::Stream *f = SBFile(SBPath(variant, "sbweld.bin").c_str());
 	if (!f) return w;
 	UINT32 h[2] = {};
 	bool ok = fread(h, 4, 2, f) == 2 && h[0] == 0x31574253 && h[1] < 10000;
@@ -846,7 +859,7 @@ static const std::vector<int> *FindVof(UINT32 addr, int variant)
 		std::shared_ptr<std::vector<int>> v;
 		char name[64];
 		sprintf(name, "%s%06X.vof", SBDirOf(variant), addr);
-		if (FILE *f = SBFile(name))
+		if (Pak::Stream *f = SBFile(name))
 		{
 			UINT32 h[2] = {};
 			if (fread(h, 4, 2, f) == 2 && h[0] == 0x31464F56 && h[1] < 300000)
@@ -895,7 +908,7 @@ static const std::vector<float> *FindPartOver(UINT32 addr, int variant)
 		std::shared_ptr<std::vector<float>> v;
 		char name[64];
 		sprintf(name, "%s%06X.bin", SBDirOf(variant), addr);
-		if (FILE *f = SBFile(name))
+		if (Pak::Stream *f = SBFile(name))
 		{
 			unsigned n = 0;
 			if (fread(&n, 4, 1, f) == 1)
@@ -1410,6 +1423,28 @@ void CNew3D::ArenaPass()
 		s_partOverCur = nullptr;
 	}
 	m_nodes[s_worldNode].models.push_back(m);
+	if (!g_arena.kama || !g_sbCrom) return;
+	// 12/30: hell's cauldron, the opera's own five models (its four pillars are not here: they are higher than the ceiling), y as there
+	static const struct { UINT32 addr; float y; } kKama[] = { { 0x5D8ED8, 0.5f }, { 0x5D90E8, -1.5f }, { 0x5D9198, -1.0f }, { 0x5D9360, 0.45f }, { 0x5D9CE0, -0.5f } };
+	for (const auto &k : kKama)
+	{
+		Model c;
+		c.dynamic = false;
+		memcpy(c.modelMat, g_spkEyeMat, sizeof(c.modelMat));
+		for (int i = 0; i < 3; i++) c.modelMat[12 + i] += g_spkEyeMat[i] * g_arena.kamaAt[0] + g_spkEyeMat[4 + i] * (g_arena.kamaAt[1] + k.y) + g_spkEyeMat[8 + i] * g_arena.kamaAt[2];
+		c.lava = g_r3dEffects.bloom || g_r3dEffects.lights;
+		auto &kept = m_romMap[0x08000000u | k.addr];
+		if (!kept)
+		{
+			kept = std::make_shared<std::vector<Mesh>>();
+			c.meshes = kept;
+			CacheModel(&c, TranslateModelAddress(k.addr));
+			for (Mesh &e : *kept)	// its textures are not in the texture memory here
+				for (const auto &t : s_kamaTex) if (e.x == t.tx && e.y == t.ty && e.width == t.w && e.height == t.h) { e.x = 1792 + t.x; e.y = 704 + t.y; e.page = 5; break; }
+		}
+		c.meshes = kept;
+		m_nodes[s_worldNode].models.push_back(c);
+	}
 }
 
 // a piece of the stage beside the picture, for the roof map only
@@ -2686,7 +2721,7 @@ void CNew3D::CacheModel(Model *m, const UINT32 *data)
 			{
 				s_arenaMapDone = true;
 				const std::vector<float> &W = g_arena.walls;
-				for (size_t k = 6; k + 6 <= W.size(); k += 6)
+				for (size_t k = 6; k + 6 <= W.size() && k < (size_t) g_arena.outer * 6; k += 6)
 				{
 					const float c[3][2] = { { W[0], W[1] }, { W[k], W[k + 1] }, { W[k + 2], W[k + 3] } };
 					R3DPoly t = p;
@@ -2885,7 +2920,7 @@ static const SBBraidSet &SBBraidData(int variant)
 	SBBraidSet &b = s_sbBraid[SBV(variant)];
 	if (b.loaded) return b;
 	b.loaded = true;
-	if (FILE *f = SBFile(SBPath(variant, "sbbraid.bin").c_str()))
+	if (Pak::Stream *f = SBFile(SBPath(variant, "sbbraid.bin").c_str()))
 	{
 		UINT32 h[2] = {};
 		bool ok = fread(h, 4, 2, f) == 2 && h[0] == 0x32424253 && h[1] < 16;
@@ -2913,7 +2948,7 @@ static const SBBraidSet &SBBraidData(int variant)
 		fclose(f);
 		if (!ok) b.defs.clear();
 	}
-	if (FILE *f = SBFile(SBPath(variant, "sbpart.bin").c_str()))
+	if (Pak::Stream *f = SBFile(SBPath(variant, "sbpart.bin").c_str()))
 	{
 		UINT32 n = 0;
 		if (fread(&n, 4, 1, f) == 1 && n < 10000)
@@ -2939,7 +2974,7 @@ static const std::vector<SBBrdV> *FindBrd(UINT32 addr, int variant)
 		std::shared_ptr<std::vector<SBBrdV>> v;
 		char name[64];
 		sprintf(name, "%s%06X.brd", SBDirOf(variant), addr);
-		if (FILE *f = SBFile(name))
+		if (Pak::Stream *f = SBFile(name))
 		{
 			UINT32 h[2] = {};
 			if (fread(h, 4, 2, f) == 2 && h[0] == 0x31445242 && h[1] < 300000)
@@ -3135,7 +3170,7 @@ static const float *SBSkelK(int variant, int body)
 		std::shared_ptr<std::array<float, 66>> k;
 		char name[64];
 		sprintf(name, "%ssbskel_%d.bin", SBDirOf(variant), body);
-		if (FILE *f = SBFile(name))
+		if (Pak::Stream *f = SBFile(name))
 		{
 			UINT32 h = 0;
 			k = std::make_shared<std::array<float, 66>>();
@@ -3158,6 +3193,131 @@ struct SBSkin
 	std::vector<std::array<float, 34>> v;
 	std::vector<Group> g;
 };
+// 12/30 (owner: "Akemi's lower body as Hikaru's, the textures Akemi's"): Hikaru's hip, legs and feet (her own set in sbchars.pak; Akemi stands on
+// her bones) in Akemi's textures. Trousers: the game has a picture of the front and one of the back; each goes round its half of the cloth,
+// from side to side, and down it by the height. Shoes: each triangle takes the plane of Akemi's nearest one. Hikaru's own welds close the
+// joints: a welded vertex is the other part's. S, t: Akemi's skin with her own legs, which are taken out. false = as it was
+static bool SBAkemiLegs(SBSkin &S, std::vector<int> &t)
+{
+	static const struct { int name; UINT32 addr; } kLeg[] = { { 0, 0x16AD40 }, { 3, 0x16B159 }, { 4, 0x16AFBD }, { 5, 0x16967A }, { 6, 0x1693CF }, { 7, 0x16915C }, { 8, 0x168EDE }, { 15, 0x16BB5A }, { 16, 0x16BA2E } };
+	struct Tri { int tex; float p[3][3], n[3][3]; int vof[3]; };
+	std::vector<Tri> T[19];
+	const SBBraidSet &PS = SBBraidData(1); const SBWeldSet &W = SBWeldData(1); const float *K = SBSkelK(1, 2);
+	if (!K) return false;
+	for (const auto &l : kLeg)
+	{
+		const std::vector<float> *v = FindPartOver(l.addr, 1); const std::vector<int> *vo = FindVof(l.addr, 1); const auto c = PS.partC.find(l.addr);
+		if (!v || v->empty() || !vo || vo->size() * 25 != v->size() * 3 || c == PS.partC.end()) return false;
+		for (size_t i = 0; i < v->size() / 25; i++)
+		{
+			const float *f = v->data() + i * 25; Tri a; a.tex = (int) f[0];
+			for (int k = 0; k < 3; k++) { for (int j = 0; j < 3; j++) { a.p[k][j] = f[1 + k * 8 + j] - c->second[j]; a.n[k][j] = f[4 + k * 8 + j]; } a.vof[k] = (*vo)[i * 3 + k]; }
+			T[l.name].push_back(a);
+		}
+	}
+	// where a part's vertex (its place in Hikaru's data) really is: part, position, normal
+	struct At { int name; float v[6]; };
+	std::unordered_map<int, At> at[19];
+	for (const auto &l : kLeg) for (const Tri &a : T[l.name]) for (int k = 0; k < 3; k++) if (a.vof[k] >= 0)
+		{ At q; q.name = l.name; for (int j = 0; j < 3; j++) { q.v[j] = a.p[k][j]; q.v[3 + j] = a.n[k][j]; } at[l.name].emplace(a.vof[k], q); }
+	for (const SBWeldRec &w : W.recs)
+		if (w.body == 2 && w.a < 19 && w.b < 19)
+			for (size_t i = 0; i < w.src.size(); i++) { const auto s = at[w.a].find((int) w.src[i]); if (s != at[w.a].end()) { const At q = s->second; at[w.b][(int) w.dst[i]] = q; } }
+	auto face = [](const float p[3][3], const float n[3][3], float *o)	// the triangle's own normal, to the side its vertices' point to
+	{
+		float a[3], c[3], l = 0, d = 0;
+		for (int j = 0; j < 3; j++) { a[j] = p[1][j] - p[0][j]; c[j] = p[2][j] - p[0][j]; }
+		for (int j = 0; j < 3; j++) { const int e = (j + 1) % 3, f = (j + 2) % 3; o[j] = a[e] * c[f] - a[f] * c[e]; l += o[j] * o[j]; d += o[j] * (n[0][j] + n[1][j] + n[2][j]); }
+		l = std::sqrt(l); if (l < 1e-12f) l = 1; if (d < 0) l = -l;
+		for (int j = 0; j < 3; j++) o[j] /= l;
+	};
+	std::vector<int> keep; std::vector<std::array<float, 34>> v2 = S.v;
+	struct Shoe { float p[3][3], uv[3][2], n[3], c[3]; }; std::vector<Shoe> shoe[2];
+	for (size_t i = 0; i < t.size(); i += 4)
+	{
+		const int nm = (int) S.v[t[i + 1]][2];
+		if (nm == 7 || nm == 8)
+		{
+			Shoe s; float n[3][3];
+			for (int k = 0; k < 3; k++) { const auto &a = S.v[t[i + 1 + k]]; for (int j = 0; j < 3; j++) { s.p[k][j] = a[4 + j]; n[k][j] = a[7 + j]; } s.uv[k][0] = a[0]; s.uv[k][1] = a[1]; }
+			face(s.p, n, s.n); for (int j = 0; j < 3; j++) s.c[j] = (s.p[0][j] + s.p[1][j] + s.p[2][j]) / 3;
+			shoe[nm - 7].push_back(s);
+		}
+		if ((nm == 0 && t[i] != 10) || (nm >= 3 && nm <= 8)) continue;	// (10: the skin above the trousers)
+		keep.insert(keep.end(), t.begin() + i, t.begin() + i + 4);
+	}
+	if (shoe[0].empty() || shoe[1].empty()) return false;
+	auto add = [&](const Tri &a, int nm, int tex, const float uv[3][2])
+	{
+		keep.push_back(tex | 0x10000);	// 12/31 (owner: Akemi's inner thighs are not there): both sides, as Hikaru's own; bent at the hip a triangle can turn against its vertices' normals
+		for (int k = 0; k < 3; k++)
+		{
+			std::array<float, 34> o = {};
+			o[0] = uv[k][0]; o[1] = uv[k][1]; o[2] = (float) nm; o[3] = 1.0f; o[10] = o[18] = o[26] = -1.0f;
+			for (int j = 0; j < 3; j++) { o[4 + j] = a.p[k][j]; o[7 + j] = a.n[k][j]; }
+			const auto q = at[nm].find(a.vof[k]);
+			if (a.vof[k] >= 0 && q != at[nm].end()) { o[2] = (float) q->second.name; for (int j = 0; j < 6; j++) o[4 + j] = q->second.v[j]; }
+			keep.push_back((int) v2.size()); v2.push_back(o);
+		}
+	};
+	for (int nm : { 0, 3, 4, 5, 6 })
+		for (const Tri &a : T[nm])
+		{
+			float n[3], uv[3][2];
+			face(a.p, a.n, n);
+			const float side = n[1] > 0 ? 1.0f : -1.0f;
+			for (int k = 0; k < 3; k++)
+			{
+				const float x = a.p[k][0];
+				float lo[2] = { 9, 9 }, hi[2] = { -9, -9 };	// how wide the part is there
+				for (const Tri &b : T[nm]) for (int e = 0; e < 3; e++)
+				{
+					const float *p = b.p[e], *q = b.p[(e + 1) % 3];
+					if (b.tex < 0 || (p[0] - x) * (q[0] - x) > 0) continue;
+					for (int h = 0; h < 2; h++)
+					{
+						const float f = p[0] != q[0] ? (x - p[0]) / (q[0] - p[0]) : (float) h;
+						for (int j = 0; j < 2; j++) { const float z = p[1 + j] + f * (q[1 + j] - p[1 + j]); lo[j] = std::min(lo[j], z); hi[j] = std::max(hi[j], z); }
+					}
+				}
+				float w = std::atan2((a.p[k][1] - (hi[0] + lo[0]) / 2) / std::max((hi[0] - lo[0]) / 2, 1e-4f) * side, (a.p[k][2] - (hi[1] + lo[1]) / 2) / std::max((hi[1] - lo[1]) / 2, 1e-4f));
+				if (w < -1.5707963f) w += 6.2831853f;
+				uv[k][0] = std::clamp(0.06f + 0.88f * w / 3.1415927f, 0.02f, 0.98f);
+				uv[k][1] = std::clamp(nm == 0 ? (x - 0.022f) / 0.308f : nm < 5 ? 0.08f + x * 1.1316f : 0.555f + x * 0.7107f, 0.01f, 0.99f);
+				if (a.tex < 0) { uv[k][0] = 0.3f + a.p[k][2]; uv[k][1] = 0.5f + a.p[k][1]; }	// the inside of the waist
+			}
+			add(a, nm, nm == 0 ? (side > 0 && a.tex >= 0 ? 12 : 11) : side > 0 ? 1 : 2, uv);
+		}
+	for (int f = 0; f < 2; f++)
+		for (int nm : { 7 + f, 15 + f })
+			for (const Tri &a : T[nm])
+			{
+				float p[3][3], n[3], c[3], uv[3][2];
+				for (int k = 0; k < 3; k++) for (int j = 0; j < 3; j++) p[k][j] = a.p[k][j] + (nm >= 15 ? K[(f ? 21 : 17) * 3 + j] : 0);
+				face(p, a.n, n); for (int j = 0; j < 3; j++) c[j] = (p[0][j] + p[1][j] + p[2][j]) / 3;
+				const Shoe *best = nullptr; float bd = 1e9f;
+				for (const Shoe &s : shoe[f])
+				{
+					float d = 0, e = 1;
+					for (int j = 0; j < 3; j++) { d += (s.c[j] - c[j]) * (s.c[j] - c[j]); e -= s.n[j] * n[j]; }
+					d = std::sqrt(d) + 0.3f * e;
+					if (d < bd) { bd = d; best = &s; }
+				}
+				float e1[3], e2[3], a11 = 0, a12 = 0, a22 = 0;
+				for (int j = 0; j < 3; j++) { e1[j] = best->p[1][j] - best->p[0][j]; e2[j] = best->p[2][j] - best->p[0][j]; a11 += e1[j] * e1[j]; a12 += e1[j] * e2[j]; a22 += e2[j] * e2[j]; }
+				const float D = std::max(a11 * a22 - a12 * a12, 1e-12f);
+				for (int k = 0; k < 3; k++)
+				{
+					float r1 = 0, r2 = 0;
+					for (int j = 0; j < 3; j++) { r1 += (p[k][j] - best->p[0][j]) * e1[j]; r2 += (p[k][j] - best->p[0][j]) * e2[j]; }
+					const float s = (r1 * a22 - r2 * a12) / D, u = (r2 * a11 - r1 * a12) / D;
+					for (int i = 0; i < 2; i++) uv[k][i] = std::clamp(best->uv[0][i] + s * (best->uv[1][i] - best->uv[0][i]) + u * (best->uv[2][i] - best->uv[0][i]), 0.02f, 0.98f);
+				}
+				add(a, nm, 0, uv);
+			}
+	S.v = std::move(v2); t = std::move(keep);
+	return true;
+}
 // Akemi from the game's own ROM (owner: "Akemi's parts and looks, Hikaru's base and stance, Shenlong's moves"): the enemy Akemi's parts (her
 // elbows and forearms are apart). The place is where a part's joint is in it (measured from the game's own drawing); her bones are not as long
 // as Hikaru's, on whose skeleton she stands, so each part is made longer or shorter along its bone
@@ -3202,8 +3362,9 @@ static const SBSkin *SBAkemiSkin(const std::function<void(UINT32)> &cache)
 		}
 	}
 	if (g.t.empty()) return nullptr;
+	if (!SBAkemiLegs(s_skin, g.t)) printf("Akemi: her own legs (Hikaru's are not in the pack)\n");
 	s_skin.g.push_back(std::move(g)); s_state = 1;
-	printf("Akemi: %u triangles from the game's ROM\n", (unsigned) (s_skin.v.size() / 3));
+	printf("Akemi: %u triangles from the game's ROM\n", (unsigned) (s_skin.g[0].t.size() / 4));
 	return &s_skin;
 }
 struct SBSkinState { float rel[19][16] = {}; bool known[19] = {}; UINT64 frame = 0; float eye[16] = {}; float pos[2][3][3] = {}, vel[2][3][3] = {}; };
@@ -3372,7 +3533,7 @@ static const SBCaps *FindCaps(UINT32 addr, int variant)
 		std::shared_ptr<SBCaps> c;
 		char name[64];
 		sprintf(name, "%s%06X.lwk", SBDirOf(variant), addr);
-		if (FILE *f = SBFile(name))
+		if (Pak::Stream *f = SBFile(name))
 		{
 			UINT32 h[2] = {};
 			c = std::make_shared<SBCaps>();
@@ -3899,7 +4060,7 @@ void CNew3D::SBWeldPass()
 			if (!s_hl)
 			{
 				s_hl = true;
-				if (FILE *f = SBFile(SBPath(variant, "sbhand.bin").c_str()))
+				if (Pak::Stream *f = SBFile(SBPath(variant, "sbhand.bin").c_str()))
 				{
 					UINT32 h = 0, n = 0;
 					bool ok = fread(&h, 4, 1, f) == 1 && h == 0x31484253;

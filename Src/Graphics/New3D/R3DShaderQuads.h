@@ -352,6 +352,7 @@ float Sqr(float a);
 float SqrLength(vec2 a);
 void ComputeSpotlight(vec4 spotEllipse, vec2 spotRange, float viewZ, out float lobeEffect, out float lobeFogEffect);
 float SunShadow(vec3 normal, float alpha);
+float PaintedShadow(float colour, bool small);
 vec3 RoofLight(vec3 sun);
 
 // The polygon's nearest edge, as the Real3D's anti-aliasing writes it: its
@@ -591,7 +592,10 @@ void main()
 	vec3 faceNormal = cross(fs_in.viewVertex[1] / fs_in.oneOverW[1] - corner0, fs_in.viewVertex[2] / fs_in.oneOverW[2] - corner0);
 
 	// The sun's shadow (R3DEffects.h; 1.0 when off)
-	finalData.rgb *= SunShadow(faceNormal, finalData.a);
+	// (a small rectangle: a step of the darkness in a doorway, no painted shadow)
+	vec2 halves = vec2(length(faceNormal), length(cross(fs_in.viewVertex[2] / fs_in.oneOverW[2] - corner0, fs_in.viewVertex[3] / fs_in.oneOverW[3] - corner0)));
+	bool small = halves.x < 0.6 && abs(halves.x - halves.y) < 0.02;
+	finalData.rgb *= SunShadow(faceNormal, finalData.a) * PaintedShadow(fsColor.r, small);
 
 	// Spotlight on fog
 	vec3 lSpotFogColor = spotFogColor * fogAttenuation * fogColour.rgb * lobeFogEffect;

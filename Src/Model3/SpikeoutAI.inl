@@ -2050,6 +2050,9 @@ static void ArenaLoad()
 		a.walls.resize(n[3] * 6); a.tris.resize(n[2] * 25); a.tex.resize((size_t) n[0] * n[1] * n[1]);
 		a.ok = fread(a.walls.data(), 4, a.walls.size(), f) == a.walls.size() && fread(a.tris.data(), 4, a.tris.size(), f) == a.tris.size()
 			&& fread(a.tex.data(), 2, a.tex.size(), f) == a.tex.size();
+		a.outer = (int) n[3];
+		UINT32 k[2];
+		if (a.ok && fread(k, 4, 2, f) == 2 && k[0] == 0x414D414Bu && k[1] <= n[3] && fread(a.kamaAt, 4, 3, f) == 3) { a.kama = true; a.outer = (int) k[1]; }
 	}
 	fclose(f);
 	fprintf(stderr, "ArenaTest: arena.bin %s\n", a.ok ? "loaded" : "is broken - off");
@@ -2193,8 +2196,8 @@ static void SpikeoutSessionTick(const UINT8 *ram)
 		UINT32 rec = 0x140100;
 		if (n)
 		{
-			rec = *(const UINT32 *) &ram[0x150060 + 4 * n];
-			if (rec < 0x150000 || rec > 0x160000 - 0x300 || (rec & 3)) continue;
+			rec = *(const UINT32 *) &ram[SpkNodeTab() + 4 * n];
+			if (!SpkNodeRecOk(rec)) continue;
 		}
 		if (ram[(rec + 4) ^ 3] != 4) continue;
 		const unsigned id = *(const UINT16 *) &ram[(rec + 0x3C) ^ 2];
@@ -2256,9 +2259,10 @@ static void SpikeoutP1StateTick(UINT8 *ram)   // every frame: mark (bot) or unma
 		for (unsigned i = 0; i < 25; i++)
 			ram[(0x140100 + 0x2DC + i) ^ 3] = av[i];   // 12/11: the Discord avatar
 	}
-	if (!g_spikeofe8task || g_satClone.on) return;   // 11/20: the satellite clone keeps the followed node's mark
+	if (g_satClone.on || (!g_spikeofe8task && !g_spikeoutAI)) return;   // 11/20: the satellite clone keeps the followed node's mark
 	bool bot = g_spikeoutAI && !SpkHumanHere();   // a streaming client that took this slot is a human
 	*(UINT32 *) &ram[0x140100 + 0x2FC] = bot ? SPIKEOUT_BOT_MARK : 0;
+	if (!g_spikeofe8task) return;   // the original game: only the mark (the bots look for a human that has started)
 	// 12/05: our player's name (a bot: none - the others show "<character>_BOT")
 	std::string nm; uint8_t av[25] = {};
 	if (!bot)
@@ -2280,8 +2284,8 @@ static bool SpikeoutP1Started(const UINT8 *ram)   // a human on another linked c
 	if (total > 8) total = 8;
 	for (unsigned n = 1; n < total; n++)
 	{
-		UINT32 rec = *(const UINT32 *) &ram[0x150060 + 4 * n];
-		if (rec < 0x150000 || rec > 0x160000 - 0x300 || (rec & 3)) continue;   // the records live at 0x150400 + k*0x300
+		UINT32 rec = *(const UINT32 *) &ram[SpkNodeTab() + 4 * n];
+		if (!SpkNodeRecOk(rec)) continue;   // the records live at 0x150400 + k*0x300
 		unsigned st = ram[(rec + 4) ^ 3];
 		UINT32 mark = *(const UINT32 *) &ram[rec + 0x2FC];
 		if ((st == 2 || st == 4) && mark != SPIKEOUT_BOT_MARK) return true;
@@ -2298,8 +2302,8 @@ static bool SpikeoutAllBots(const UINT8 *ram)
 	if (total > 8) total = 8;
 	for (unsigned n = 1; n < total; n++)
 	{
-		UINT32 rec = *(const UINT32 *) &ram[0x150060 + 4 * n];
-		if (rec < 0x150000 || rec > 0x160000 - 0x300 || (rec & 3)) return false;   // not there yet
+		UINT32 rec = *(const UINT32 *) &ram[SpkNodeTab() + 4 * n];
+		if (!SpkNodeRecOk(rec)) return false;   // not there yet
 		if (*(const UINT32 *) &ram[rec + 0x2FC] != SPIKEOUT_BOT_MARK) return false;
 	}
 	return true;
@@ -2310,8 +2314,8 @@ static bool SpikeoutAnyStarted(const UINT8 *ram)   // another cabinet (bot or no
 	if (total > 8) total = 8;
 	for (unsigned n = 1; n < total; n++)
 	{
-		UINT32 rec = *(const UINT32 *) &ram[0x150060 + 4 * n];
-		if (rec < 0x150000 || rec > 0x160000 - 0x300 || (rec & 3)) continue;
+		UINT32 rec = *(const UINT32 *) &ram[SpkNodeTab() + 4 * n];
+		if (!SpkNodeRecOk(rec)) continue;
 		unsigned st = ram[(rec + 4) ^ 3];
 		if (st == 2 || st == 4) return true;
 	}
@@ -2336,6 +2340,7 @@ static bool SpikeoutAllBotStart(const UINT8 *ram, unsigned node)
 static bool SpikeoutAIWantsStart(const UINT8 *ram)
 {
 	static bool played = false;
+	static bool leftGame = false;             // 12/31 BotContinue = 0: beaten and out, until that game is over for everybody
 	static UINT32 deadSince = 0;
 	unsigned node = ram[0x10065B ^ 3];
 	if (node < 1 || node > 8) return false;   // 01 too when it is an AI (11/09)
@@ -2349,9 +2354,12 @@ static bool SpikeoutAIWantsStart(const UINT8 *ram)
 	UINT32 mask = *(const UINT32 *) &ram[0x14002C];
 	unsigned mode = ram[0x10402C ^ 3];
 	bool hasSelf = (mask & (0x80000000u >> (node - 1))) != 0;
+	const bool ownPlay = ram[0x140104 ^ 3] == 2 || ram[0x140104 ^ 3] == 4;
+	if (leftGame && !ownPlay && !SpikeoutAnyStarted(ram)) { leftGame = false; played = false; }   // nobody plays any more: the next game counts
 	if (SpikeoutAttract(ram))   // attract (stage id 6 outside a game; the real Shipyard is also 6)
 	{
 		played = false;
+		if (leftGame) return false;
 		return hasSelf && (SpikeoutP1Started(ram) || SpikeoutAllBotStart(ram, node));   // a human on any cabinet has started (11/11: was 01 only; 11/16: from the link records, no file); 11/21: all bots -> 01 starts
 	}
 	UINT32 rob = 0x1A0000 + (node - 1) * 0x4000;
@@ -2359,7 +2367,7 @@ static bool SpikeoutAIWantsStart(const UINT8 *ram)
 	if ((*(const UINT32 *) &ram[rob + 0x00] & 1) && energy > 0 && SpikeoutInStage(ram))   // alive AND in a live stage (ignore stale Rob during attract/join)
 	{
 		if (hasSelf) played = true;
-		deadSince = 0;
+		deadSince = 0; leftGame = false;
 		return false;
 	}
 	if (played)                                   // was in play
@@ -2370,6 +2378,7 @@ static bool SpikeoutAIWantsStart(const UINT8 *ram)
 		const bool timeOver = ram[0x140104 ^ 3] == 1;
 		if (energy > 0 && !timeOver) { deadSince = 0; return false; }   // still has HP: an area-move cutscene / gate transition / brief invuln, NOT a death - just wait, don't mash continue
 		if (!deadSince) deadSince = g_ppcTraceFrame;        // real death (HP gone) or time over
+		if (!g_botContinue) { leftGame = true; return false; }   // 12/31 (owner): BOT CONTINUE off: no continue, out of the game as in SOLO
 		// Continue while anyone (01-08) is still in the game session (11/09): a player alive in a stage. With
 		// nobody left, the old 30s window from our death.
 		bool anyone = false;
@@ -2387,6 +2396,7 @@ static bool SpikeoutAIWantsStart(const UINT8 *ram)
 		played = false;
 		return false;
 	}
+	if (leftGame) return false;
 	return hasSelf && (SpikeoutP1Started(ram) || SpikeoutAllBotStart(ram, node));   // join only once a human has started (the mask alone is just "link up"); 11/21: or all bots
 }
 
@@ -4323,7 +4333,7 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 				unsigned total = ram[0x10065A ^ 3]; if (total > 8) total = 8;
 				for (unsigned n2 = 1; n2 < total; n2++)
 				{
-					const UINT32 rec = *(const UINT32 *) &ram[0x150060 + 4 * n2];
+					const UINT32 rec = *(const UINT32 *) &ram[SpkNodeTab() + 4 * n2];
 					if (rec < 0x100000 || rec >= 0x7FF000) continue;
 					if ((*(const UINT32 *) &ram[rec + 0x2D8] & 0xFF) == (UINT32) (sl + 1)) return true;
 				}
@@ -9426,7 +9436,7 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 		g_stValid = false;
 	}
 	bool wantsStart = SpikeoutAIWantsStart(ram);
-	// 11/14 (user): starting - no lever (on a continue's select: LEFT 0-3 times at random, below). On the
+	// 11/14 (user): starting - no lever. On the
 	// character select of a NEW session (started from the attract; own link state 0x140104 = 2), AIChar picks the
 	// character: L L U U always lands on Spike (top left); Spike -> right Linda, down Tenshin; Linda -> down White.
 	// Taps 4 on / 4 off from 30 frames into the screen, then Beat; Beat again once a second if it did not take.
@@ -9436,18 +9446,34 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 	const bool onSelect = ram[0x140104 ^ 3] == 2;
 	{
 		static bool newSession = false; static UINT32 selT0 = 0;
+		// 12/31 (owner: "link ORIGINAL: random at the start, the same one on a continue", as SOLO): one of all 18 (without sbchars.pak of
+		// the game's four), picked once a game - a bot that comes back into the same game after its time ran out stays who it was
+		static int randChr = -1;               // set * 4 + body
+		if (!onSelect && (SpikeoutAttract(ram) || ram[0x140104 ^ 3] == 1) && !SpikeoutAnyStarted(ram)) randChr = -1;
+#ifndef SPK_AI_COPY
+		if (onSelect && newSession && randChr < 0 && g_spikeoutAIChar < 0 && g_spikeoutAIRandSel)
+		{
+			// rand() is never seeded here (the same on all 8 processes): mix the clock, node and frame instead
+			uint32_t x = (uint32_t) time(NULL) ^ ((uint32_t) ram[0x10065B ^ 3] * 2654435761u) ^ (g_ppcTraceFrame * 40503u);
+			for (int k = 0; k < 3; k++) { x ^= x << 13; x ^= x >> 17; x ^= x << 5; if (!x) x = 1; }
+			randChr = (int) ((x >> 8) % (g_sbChars ? 18 : 4));
+			if (randChr == 17) randChr = 19;   // (Junior is 16, Akemi 19)
+			g_sbBotPick = randChr >> 2;
+		}
+#endif
+		const int pickBody = g_spikeoutAIChar >= 0 ? g_spikeoutAIChar : randChr >= 0 ? (randChr & 3) : -1;
 		if (SpikeoutAttract(ram) || ram[0x140104 ^ 3] == 1) newSession = true;   // seen the title / attract: the next select is a new session's
 		if (wantsStart || onSelect)
 		{
 			bits &= (UINT8) ~0xF0;
-			if (ram[0x140104 ^ 3] == 2 && newSession && g_spikeoutAIChar >= 0)
+			if (ram[0x140104 ^ 3] == 2 && newSession && pickBody >= 0)
 			{
 				if (!selT0) selT0 = g_ppcTraceFrame ? g_ppcTraceFrame : 1;
 				UINT8 seq[6]; int n = 0;
 				seq[n++] = LEFT; seq[n++] = LEFT; seq[n++] = UP; seq[n++] = UP;   // -> Spike
-				if (g_spikeoutAIChar == 2) seq[n++] = RIGHT;                      // Linda
-				else if (g_spikeoutAIChar == 3) seq[n++] = DOWN;                  // Tenshin
-				else if (g_spikeoutAIChar == 1) { seq[n++] = RIGHT; seq[n++] = DOWN; }   // White (Linda, then down)
+				if (pickBody == 2) seq[n++] = RIGHT;                      // Linda
+				else if (pickBody == 3) seq[n++] = DOWN;                  // Tenshin
+				else if (pickBody == 1) { seq[n++] = RIGHT; seq[n++] = DOWN; }   // White (Linda, then down)
 				unsigned t = g_ppcTraceFrame - selT0;
 				if (t < 30u + 8u * (unsigned) n)
 				{
@@ -9463,27 +9489,12 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 			}
 			else if (ram[0x140104 ^ 3] == 2 && !newSession)
 			{
-				// 11/14 (user): a continue's select: LEFT 0-3 times at random (picked once per screen, per cabinet - the
-				// pick itself reaches the others through the game like a player's), 4 on / 4 off from 30 frames into
-				// the screen, then Beat 10 frames after the last tap's slot, again once a second if it did not take.
-				static unsigned nLeft = 0;
-				if (!selT0)
-				{
-					selT0 = g_ppcTraceFrame ? g_ppcTraceFrame : 1;
-					// rand() is never seeded here (the same on all 8 processes): mix the clock, node and frame instead
-					uint32_t x = (uint32_t) time(NULL) ^ ((uint32_t) ram[0x10065B ^ 3] * 2654435761u) ^ (g_ppcTraceFrame * 40503u);
-					x ^= x << 13; x ^= x >> 17; x ^= x << 5; x ^= x >> 11;
-					nLeft = x % 4;
-					if (g_spikeoutAIChar >= 0 || !g_spikeoutAIRandSel) nLeft = 0;   // 11/17: AIChar set / AIrandSel=0: same character
-				}
+				// a continue's select: the same character (12/31 owner; it was LEFT 0-3 times at random). Beat 10 frames after
+				// the first 30, again once a second if it did not take.
+				if (!selT0) selT0 = g_ppcTraceFrame ? g_ppcTraceFrame : 1;
 				unsigned t = g_ppcTraceFrame - selT0;
 				selDone = false;
-				if (t < 30u + 8u * nLeft) { if (t >= 30 && ((t - 30) % 8) < 4) bits |= LEFT; }
-				else
-				{
-					unsigned c = t - (30u + 8u * nLeft);
-					if (c >= 10 && ((c - 10) % 60) < 4) bits |= BEAT;
-				}
+				if (t >= 40 && ((t - 40) % 60) < 4) bits |= BEAT;
 			}
 			else selT0 = 0;
 		}
@@ -9495,24 +9506,18 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 	}
 	// 11/15 (user: still fixed before the lever): on a continue the own link state stays 4 (charsel.txt) - the select
 	// screen can't be told from the state. So a continue runs on time, one attempt per 300 frames: coin at 0-3 and
-	// Start at 20-23 (input code, g_aiContT0), LEFT 0-3 times at random from 80 (4 on / 4 off), Beat 10 frames after
-	// the last tap's slot - and no once-a-second Beat meanwhile (it confirmed the character ~20 frames after Start).
+	// Start at 20-23 (input code, g_aiContT0), Beat at 90 (12/31 owner: no lever, the same character) - and no once-a-second Beat meanwhile (it confirmed the character ~20 frames after Start).
 	{
-		static UINT32 contT0 = 0; static unsigned contN = 0;
+		static UINT32 contT0 = 0;
 		const bool contMode = wantsStart && !SpikeoutAttract(ram) && !onSelect;
 		if (contMode)
 		{
 			if (!contT0 || g_ppcTraceFrame - contT0 >= 300)
 			{
 				contT0 = g_ppcTraceFrame ? g_ppcTraceFrame : 1;
-				uint32_t x = (uint32_t) time(NULL) ^ ((uint32_t) ram[0x10065B ^ 3] * 2654435761u) ^ (g_ppcTraceFrame * 40503u);
-				x ^= x << 13; x ^= x >> 17; x ^= x << 5; x ^= x >> 11;
-				contN = x % 4;
-				if (g_spikeoutAIChar >= 0 || !g_spikeoutAIRandSel) contN = 0;    // 11/15 (user): AIChar set - 11/17: or AIrandSel=0 - no random pick on a continue
 			}
-			const unsigned t = g_ppcTraceFrame - contT0, tb = 80u + 8u * contN + 10u;
+			const unsigned t = g_ppcTraceFrame - contT0, tb = 90u;
 			bits &= (UINT8) ~0xF0;
-			if (t >= 80 && t < 80u + 8u * contN && ((t - 80) % 8) < 4) bits |= LEFT;
 			if (t >= tb && t < tb + 4) bits |= BEAT;
 			selDone = false;
 		}

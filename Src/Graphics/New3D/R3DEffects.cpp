@@ -40,6 +40,7 @@ namespace New3D {
 static const int	SHADOW_SIZE		= 4096;
 static const float	SHADOW_RADIUS	= 26.0f;		// what the map covers, in the game's units (metres)
 static const float	SHADOW_AHEAD	= 18.0f;		// its centre, in front of the camera
+static const float	BLOCK_REACH		= 45.0f;		// DrawShadowMap()
 static const float	SHADOW_DEPTH	= 90.0f;		// casters up to this far towards the sun
 static const float	SUN_MIN_HEIGHT	= 0.34f;		// the sine of the sun's lowest angle (20 degrees)
 static const float	SCENERY_SIZE	= 2.0f;			// IsScenery()
@@ -233,7 +234,8 @@ void R3DEffects::InitShadow()
 	uniform mat4 modelMat;
 	uniform vec3 sun;				// towards the sun, view space
 	uniform bool roof;				// from above: every side of everything
-	uniform bool block;				// as the sun sees the stage, no further than 45 m
+	uniform bool block;				// as the sun sees the stage
+	uniform vec4 cut;				// block: only what is below this height in the world
 	out float gl_ClipDistance[1];
 
 	in vec4 inVertex;
@@ -249,7 +251,7 @@ void R3DEffects::InitShadow()
 		}
 		gl_Position = lightMat * (modelMat * inVertex);
 		if (block) {
-			gl_ClipDistance[0] = gl_Position.z + 0.5;
+			gl_ClipDistance[0] = cut.w - dot(cut.xyz, (modelMat * inVertex).xyz);
 		}
 		if (!roof) {
 			gl_Position.z = max(gl_Position.z, -1.0);	// nearer the sun than the map: still casts
@@ -268,6 +270,7 @@ void R3DEffects::InitShadow()
 	m_shadowShader.uniformLoc[2] = m_shadowShader.GetUniformLocation("sun");
 	m_shadowShader.uniformLoc[3] = m_shadowShader.GetUniformLocation("roof");
 	m_shadowShader.uniformLoc[4] = m_shadowShader.GetUniformLocation("block");
+	m_shadowShader.uniformLoc[5] = m_shadowShader.GetUniformLocation("cut");
 	const int locVertex = m_shadowShader.GetAttributeLocation("inVertex");
 	const int locNormal = m_shadowShader.GetAttributeLocation("inFaceNormal");
 
@@ -344,8 +347,7 @@ void R3DEffects::UpdateMist(const std::vector<Node>& nodes, bool rain)
 		}
 	}
 	if (!main) {
-		m_mist = m_rain = -1.0f;
-		m_rainHold = 0;
+		m_mist = -1.0f;
 		return;
 	}
 	// Looking down there is no drop in the picture, for many seconds at times. In Diesel Town the game itself says when it rains
@@ -356,10 +358,6 @@ void R3DEffects::UpdateMist(const std::vector<Node>& nodes, bool rain)
 	float mist = std::clamp((main->viewport.fogDensity * 25.0f - 0.05f) / 0.35f, 0.0f, 1.0f);
 	mist = rain ? 1.0f : mist * mist * (3.0f - 2.0f * mist);
 	m_mist = m_mist < 0.0f ? mist : m_mist + (mist - m_mist) * 0.04f;
-	// 12/29 (owner): the sun goes out when it starts to rain
-	m_rainHold = rain ? (g_r3dEffects.stage == 3 ? 1 : 120) : std::max(m_rainHold - 1, 0);
-	const float wet = m_rainHold > 0 ? 1.0f : 0.0f;
-	m_rain = m_rain < 0.0f ? wet : m_rain + (wet - m_rain) * 0.04f;
 }
 
 // The scene's vertex buffer must be bound
@@ -449,6 +447,14 @@ bool R3DEffects::DrawShadowMap(const std::vector<Node>& nodes, const std::vector
 	}
 
 	DrawCasters(nodes, eye, quads, m_shadowFBO, 0, 0, SHADOW_SIZE, clip, sun, CAST_SUN);
+	// A wall's shadow is at most BLOCK_REACH long, along the sun: what stands higher is cut off. At a height that stays: it went with the
+	// camera, and the ends of the high buildings' shadows moved as the camera turned (12/30)
+	if (std::fabs(cam[1] - m_cutGround) > 6.0f) {
+		m_cutGround = std::round(cam[1] / 8.0f) * 8.0f;
+	}
+	const float cut[4] = { right[1], up[1], back[1], m_cutGround + BLOCK_REACH * s[1] - cam[1] };
+	m_shadowShader.EnableShader();
+	glUniform4fv(m_shadowShader.uniformLoc[5], 1, cut);
 	DrawCasters(nodes, eye, quads, m_shadowFBO, 0, SHADOW_SIZE + ROOF_SIZE, BLOCK_SIZE, clip, sun, CAST_BLOCK, &more);
 	return true;
 }
@@ -601,7 +607,7 @@ void R3DEffects::DrawCasters(const std::vector<Node>& nodes, const float *eye, b
 				if (mesh.polyAlpha || mesh.layered || mesh.highPriority || (mesh.textureAlpha && !mesh.alphaTest)) {
 					continue;
 				}
-				if (block && mesh.alphaTest) {		// light comes through a wire fence and leaves
+				if ((block || (roof && IsNight())) && mesh.alphaTest) {		// light comes through a wire fence and leaves
 					continue;
 				}
 				if (count && mesh.vboOffset != first + count) {
@@ -887,7 +893,7 @@ void R3DEffects::InitBloom(int width, int height)
 					w = 1.5 * step(0.5, c.a) * clamp(0.7 / max(luma, 0.05), 1.0, 2.8);		// red is a dark colour: as strong as the yellow one
 				}
 				if (a > 0.55 && a < 0.65) {			// hell's cauldron
-					w = 1.5 * Heat(c.rgb); c.g *= 0.45;
+					w = 3.2 * Heat(c.rgb); c.g *= 0.45;
 				}
 				w *= 1.0 - smoothstep(45.0, 80.0, nearPlane / max(texelFetch(depthTex, p, 0).r, 1e-7));		// not the sky
 				float k = 1.0 / (1.0 + 0.3 * luma * w);		// one lonely bright pixel doesn't flicker
@@ -1114,7 +1120,7 @@ void R3DEffects::InitLights(int width, int height)
 					w = 1.0;
 				}
 				if (lava) {
-					w = 1.3 * Heat(c.rgb); c.g *= 0.8;
+					w = 2.8 * Heat(c.rgb); c.g *= 0.8;
 				}
 				w *= 1.0 - smoothstep(30.0, 60.0, dist);
 				if (w <= 0.0) {
@@ -1597,6 +1603,45 @@ bool R3DEffects::IsOvalShadow(const Mesh& mesh, const std::vector<FVertex>& vert
 	return true;
 }
 
+// The surfaces with shadows painted on them, as polygons in a darker colour (12/30): what to do there, and the shadow's colours (R3DShaderCommon.h)
+const float *R3DEffects::PaintedShadow(const Mesh& mesh, bool shadowed)
+{
+	static const float none[3] = { 0.0f, 0.0f, 0.0f };
+	if (g_r3dEffects.stage != 3 || !g_r3dEffects.shadows || !mesh.textured || mesh.page != 0) {
+		return none;
+	}
+	const auto is = [&mesh](int x, int y, int width, int height) {
+		return mesh.x == x && mesh.y == y && mesh.width == width && mesh.height == height;
+	};
+
+	// Diesel Town's areas 5 and 12 (the same yard): the ground, 255 in the sun and 178 in the shadow. Gone where ours is drawn
+	if (g_r3dEffects.area == 5 || g_r3dEffects.area == 12) {
+		static const float yard[3] = { 1.0f, 0.0f, 0.8f };
+		return shadowed && is(384, 640, 128, 128) ? yard : none;
+	}
+
+	// Its area 1 in the rain has no sun (IsNight()), and no shadows of one
+	if (g_r3dEffects.area == 1 && IsNight()) {
+		static const float ground[3] = { 2.0f, 0.68f, 0.81f };		// 178, 191, 204
+		static const float pillar[3] = { 3.0f, 0.59f, 0.61f };		// 153; the darkness in its doorways goes through that too, in small steps
+		static const float wall[3] = { 2.0f, 0.63f, 0.66f };		// 165
+		static const float block[3] = { 2.0f, 0.69f, 0.71f };		// 178
+		if (is(768, 0, 128, 128) || is(768, 128, 128, 128)) {
+			return ground;
+		}
+		if (is(1152, 0, 64, 256)) {
+			return pillar;
+		}
+		if (is(1280, 384, 256, 128)) {
+			return wall;
+		}
+		if (is(1408, 256, 128, 128) || is(1024, 448, 128, 32) || is(1024, 480, 128, 32) || is(1856, 64, 64, 64)) {
+			return block;
+		}
+	}
+	return none;
+}
+
 // Is the place of this model on the shadow map
 bool R3DEffects::HasShadow(const Model& m) const
 {
@@ -2005,7 +2050,8 @@ void R3DEffects::DrawWater(GLuint colourTex, GLuint markTex, GLuint depthTex, GL
 
 bool R3DEffects::IsNight()
 {
-	return g_r3dEffects.stage == 5;		// the opera
+	// the opera, and Diesel Town's area 1 while it rains (12/30, owner: the game's own sun is straight below there)
+	return g_r3dEffects.stage == 5 || (g_r3dEffects.stage == 3 && g_r3dEffects.area == 1 && g_r3dEffects.rain);
 }
 
 bool R3DEffects::HasWetFloor()
@@ -2079,6 +2125,8 @@ void R3DEffects::InitFinish(int width, int height)
 
 	out vec4 fragColor;
 
+	float Heat(vec3 c) { return smoothstep(0.35, 0.9, c.r) * mix(0.3, 1.0, smoothstep(0.1, 0.45, c.g)) * smoothstep(0.1, 0.4, c.r - c.b); }		// hell's cauldron
+
 	void main()
 	{
 		ivec2 hi = textureSize(colourTex, 0) - 1;
@@ -2092,7 +2140,10 @@ void R3DEffects::InitFinish(int width, int height)
 				vec3 seen = mix(texelFetch(skyTex, p, 0).rgb, c.rgb, c.a);
 				float luma = dot(seen, vec3(0.299, 0.587, 0.114));
 				float top = max(c.r, max(c.g, c.b)), low = min(c.r, min(c.g, c.b));
-				if (mark.r > 0.5) {
+				if (mark.a > 0.55 && mark.a < 0.65) {	// hell's cauldron (12/30, owner): the air above it trembles
+					sum.b += 3.0 * Heat(c.rgb);
+				}
+				else if (mark.r > 0.5) {
 					if (mark.a < 0.25) {				// warm and burning
 						sum.b += 2.0 * smoothstep(0.35, 0.8, c.r) * smoothstep(0.1, 0.35, c.r - c.b) * c.a;
 					}
@@ -2115,7 +2166,11 @@ void R3DEffects::InitFinish(int width, int height)
 	static const char *raysFS = R"glsl(
 	#version 410 core
 	uniform sampler2D maskTex;
-	uniform vec4 sun;				// where it is on the mask (0-1), z: how much it is seen, w: moves the beams with the camera
+	uniform sampler2D depthTex;
+	uniform vec4 sun;				// towards it, in view space; w: how much it is seen
+	uniform vec4 across[2];			// where the sunlight through a point meets the ground (x and z in the world, m), from view space
+	uniform vec4 proj;
+	uniform float nearPlane;
 	uniform vec4 area;				// the viewport on the mask (0-1): x, y, width, height
 
 	out vec4 fragColor;
@@ -2126,11 +2181,13 @@ void R3DEffects::InitFinish(int width, int height)
 		return textureLod(maskTex, uv, 0.0).rgb * in01.x * in01.y;
 	}
 
-	float Line(float x)
+	float Hash(vec2 i) { return fract(sin(dot(i, vec2(12.9898, 78.233))) * 43758.5453); }
+
+	float Noise(vec2 x)
 	{
-		float i = floor(x), f = x - i;
+		vec2 i = floor(x), f = x - i;
 		f = f * f * (3.0 - 2.0 * f);
-		return mix(fract(sin(i * 12.9898) * 43758.5453), fract(sin((i + 1.0) * 12.9898) * 43758.5453), f);
+		return mix(mix(Hash(i), Hash(i + vec2(1.0, 0.0)), f.x), mix(Hash(i + vec2(0.0, 1.0)), Hash(i + vec2(1.0, 1.0)), f.x), f.y);
 	}
 
 	void main()
@@ -2141,8 +2198,10 @@ void R3DEffects::InitFinish(int width, int height)
 		vec3 r = vec3(0.0);
 
 		// towards the sun: how much of the way is open sky
-		if (sun.z > 0.0) {
-			vec2 to = sun.xy - uv;
+		if (sun.w > 0.0) {
+			// the way the sunlight comes from, on the screen: to the sun when it is in front, else away from the point opposite it
+			vec2 at = (uv - area.xy) / area.zw * 2.0 - 1.0 + proj.zw;
+			vec2 to = (sun.xy * proj.xy + at * sun.z) / max(-sun.z, 0.02) * 0.5 * area.zw;
 			float len = length(to * vec2(size.x / size.y, 1.0));
 			to *= min(1.0, 0.9 / max(len, 1e-4));
 			float w = 1.0, all = 0.0;
@@ -2152,11 +2211,17 @@ void R3DEffects::InitFinish(int width, int height)
 				w *= 0.965;
 			}
 			r.r /= all;
-			// in beams, side by side as seen from the sun
-			vec2 from = (sun.xy - uv) * vec2(size.x / size.y, 1.0);
-			float side = atan(from.x, from.y) * max(length((sun.xy - 0.5) * vec2(size.x / size.y, 1.0)), 1.0) + sun.w;
-			r.r *= mix(0.25, 1.7, smoothstep(0.3, 0.75, Line(side * 7.0) * 0.6 + Line(side * 17.0 + 5.0) * 0.4));
-			r.r = r.r * (1.0 - 0.4 * min(r.r, 1.0)) * 2.4 * sun.z * exp(-min(len, 1.0) * 0.5);		// (a wide open sky is no shaft)
+			// in beams that stand in the stage, along the sunlight: what of them is between the camera and this pixel
+			float dist = nearPlane / max(texelFetch(depthTex, min(ivec2(gl_FragCoord.xy) * 4 + 2, textureSize(depthTex, 0) - 1), 0).r, 1e-7);
+			vec3 way = vec3(at / proj.xy, -1.0) * clamp(dist, 1.0, 24.0);
+			float beams = 0.0;
+			for (int i = 0; i < 10; i++) {
+				vec3 pos = way * (float(i) + jitter) / 10.0;
+				vec2 x = vec2(dot(pos, across[0].xyz) + across[0].w, dot(pos, across[1].xyz) + across[1].w);
+				beams += Noise(x * 0.45) * 0.65 + Noise(x * 1.1 + 5.0) * 0.35;
+			}
+			r.r *= mix(0.25, 1.7, smoothstep(0.36, 0.64, beams / 10.0));
+			r.r = r.r * (1.0 - 0.4 * min(r.r, 1.0)) * 2.4 * sun.w * exp(-min(len, 1.0) * 0.5);		// (a wide open sky is no shaft)
 		}
 		// a lamp's cone: what shines above this pixel
 		for (int i = 0; i < 20; i++) {
@@ -2293,7 +2358,7 @@ void R3DEffects::InitFinish(int width, int height)
 			}
 		};
 		load(m_maskShader, vs, maskFS, { "colourTex", "skyTex", "markTex", "depthTex", "proj", "nearPlane", "vp", "up" });
-		load(m_raysShader, vs, raysFS, { "maskTex", "sun", "area" });
+		load(m_raysShader, vs, raysFS, { "maskTex", "sun", "area", "depthTex", "across", "proj", "nearPlane" });
 		load(m_finShader, vs, finFS, { "colourTex", "markTex", "depthTex", "raysTex", "nearPlane", "vp", "amounts", "shaftColour", "dark", "bright", "satCon", "light", "seconds", "sky" });
 		glGenVertexArrays(1, &m_finVAO);
 		glGenFramebuffers(1, &m_finFBO);
@@ -2379,30 +2444,43 @@ void R3DEffects::DrawFinish(GLuint colourTex, GLuint markTex, GLuint depthTex, G
 		glUniform3fv(loc[7], 1, up);
 		glDrawArrays(GL_TRIANGLES, 0, 3);
 
-		// where the sun is on the screen
-		float x = 0.0f, y = 0.0f, seen = 0.0f, turn = 0.0f;
-		if (night) {										// only the lamps shine
-			seen = 0.0f;
+		// The sunlight, as for the shadows (DrawShadowMap()): the beams stand in the stage. They were drawn on the
+		// screen, went along with the camera and jumped when the sun left the front (12/30)
+		const float *axis[3] = { &eye[0], &eye[4], &eye[8] };	// the world's axes in view space
+		float light[3];										// in the world
+		for (int i = 0; i < 3; i++) {
+			light[i] = sun[0] * axis[i][0] + sun[1] * axis[i][1] + sun[2] * axis[i][2];
 		}
-		else if (sun[2] < -0.3f) {
-			x = ((sun[0] * proj[0] / -sun[2] - proj[8]) * 0.5f + 0.5f) * vp.width + vp.x;
-			y = ((sun[1] * proj[5] / -sun[2] - proj[9]) * 0.5f + 0.5f) * vp.height + vp.y;
-			seen = std::min(1.0f, 0.55f + (-sun[2] - 0.3f));
+		light[1] = std::max(light[1], SUN_MIN_HEIGHT);
+		if (!Normalise(light)) {
+			light[0] = light[2] = 0.0f;
+			light[1] = 1.0f;
 		}
-		else {											// beside or behind the camera: from that side, all in one direction
-			const float across = std::max(std::sqrt(sun[0]*sun[0] + sun[1]*sun[1]), 1e-3f);
-			x = vp.x + vp.width * 0.5f + sun[0] / across * vp.height * 4.0f;
-			y = vp.y + vp.height * 0.5f + std::max(sun[1] / across, 0.35f) * vp.height * 4.0f;
-			seen = 0.55f;
-			turn = std::atan2(eye[2], eye[10]) * proj[5] * 0.5f * std::max(sun[1] / across, 0.35f);
+		// where the sunlight through a point meets the ground: there the beams stay when the sun rises (the prologue)
+		const float one[3] = { 1.0f, -light[0] / light[1], 0.0f }, two[3] = { 0.0f, -light[2] / light[1], 1.0f };
+		float towards[3] = {}, across[8] = {};
+		for (int i = 0; i < 3; i++) {
+			const float cam = -(axis[i][0] * eye[12] + axis[i][1] * eye[13] + axis[i][2] * eye[14]);
+			for (int k = 0; k < 3; k++) {
+				towards[k] += light[i] * axis[i][k];
+				across[k] += one[i] * axis[i][k];
+				across[4 + k] += two[i] * axis[i][k];
+			}
+			across[3] += one[i] * cam;
+			across[7] += two[i] * cam;
 		}
-		seen *= (1.0f - 0.85f * Mist()) * Sun();		// the sun hardly comes through
+		float seen = night ? 0.0f : std::min(1.0f, 0.55f + std::max(-towards[2] - 0.3f, 0.0f));		// night: only the lamps shine
+		seen *= 1.0f - 0.85f * Mist();					// the sun hardly comes through
 		glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, m_raysTex, 0);
-		bind({ m_maskTex });
+		bind({ m_maskTex, depthTex });
 		loc = m_raysShader.uniformLoc;
 		m_raysShader.EnableShader();
 		glUniform1i(loc[0], 0);
-		glUniform4f(loc[1], x / (smallWidth * 4), y / (smallHeight * 4), seen, turn);
+		glUniform4f(loc[1], towards[0], towards[1], towards[2], seen);
+		glUniform1i(loc[3], 1);
+		glUniform4fv(loc[4], 2, across);
+		glUniform4f(loc[5], proj[0], proj[5], proj[8], proj[9]);
+		glUniform1f(loc[6], proj[14]);
 		glUniform4f(loc[2], (float)vp.x / (smallWidth * 4), (float)vp.y / (smallHeight * 4), (float)vp.width / (smallWidth * 4), (float)vp.height / (smallHeight * 4));
 		glDrawArrays(GL_TRIANGLES, 0, 3);
 	}
@@ -2423,7 +2501,7 @@ void R3DEffects::DrawFinish(GLuint colourTex, GLuint markTex, GLuint depthTex, G
 	}
 	glUniform1f(loc[4], proj[14]);
 	glUniform4f(loc[5], (float)vp.x, (float)vp.y, (float)vp.width, (float)vp.height);
-	glUniform4f(loc[6], fx.rim ? fx.rimStrength * Sun() : 0.0f, fx.haze ? fx.hazeStrength * 2.0f : 0.0f, fx.blur ? fx.blurStrength : 0.0f, fx.colour ? fx.colourStrength : 0.0f);
+	glUniform4f(loc[6], fx.rim ? fx.rimStrength : 0.0f, fx.haze ? fx.hazeStrength * 2.0f : 0.0f, fx.blur ? fx.blurStrength : 0.0f, fx.colour ? fx.colourStrength : 0.0f);
 	glUniform3f(loc[7], shaft * tone.bright[0], shaft * tone.bright[1] * 0.92f, shaft * tone.bright[2] * 0.8f);
 	glUniform3fv(loc[8], 1, tone.dark);
 	glUniform3fv(loc[9], 1, tone.bright);

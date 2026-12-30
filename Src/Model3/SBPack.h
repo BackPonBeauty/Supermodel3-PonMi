@@ -2,10 +2,10 @@
  * SBPack.h
  *
  * The new characters' data stands in one file, sbchars.pak, beside the game's zip (for all cabinets) or in the cabinet's own
- * folder. The emulator only reads it: the player makes it with another program (SBCharMaker). Without it, or with one of
- * another version, the game has its own four characters.
+ * folder. The emulator only reads it: the player makes it with another program (SBCharMaker). Without it the game has its own
+ * four characters. The file is encrypted for the PC it was made on (PakFile.h).
  * SBFile("partover/x.bin") opens the pack at the place where x.bin begins (read it from there on, no seeking).
- * The pack: "SBPK", u32 version, u32 files, u32 size of the list, u64 size of the pack; the list: u64 place, u32 size,
+ * The contents: "SBPK", u32 version, u32 files, u32 size of the list, u64 size of the pack; the list: u64 place, u32 size,
  * u32 length of the name, the name; then the files.
  */
 #ifndef INCLUDED_SBPACK_H
@@ -17,6 +17,7 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include "Model3/PakFile.h"
 
 namespace SBChars
 {
@@ -24,28 +25,19 @@ namespace SBChars
 
   struct Pack
   {
-    std::string path;                                       // empty = no pack
+    Pak::File file;                                         // file.path empty = no pack
     std::unordered_map<std::string, uint64_t> at;
     uint32_t sum = 0;                                       // of the names and sizes of the moves' files (Id)
 
-    static int Seek(FILE *f, uint64_t o)
+    // reads the list; false = of another version. (Before the game starts, so no lock is needed)
+    bool Open(const Pak::File &from)
     {
-#ifdef _WIN32
-      return _fseeki64(f, (long long) o, SEEK_SET);
-#else
-      return fseeko(f, (off_t) o, SEEK_SET);
-#endif
-    }
-
-    // reads the list; false = not there, of another version or not whole. (Before the game starts, so no lock is needed)
-    bool Open(const std::string &file)
-    {
-      FILE *f = fopen(file.c_str(), "rb");
-      if (!f) return false;
+      Pak::Stream *f = new Pak::Stream(from, 0);
+      if (!f->Good()) { fclose(f); return false; }
       uint32_t h[4]; uint64_t size;
-      bool ok = fread(h, 4, 4, f) == 4 && !memcmp(h, "SBPK", 4) && h[1] >= SB_PACK_OLDEST && h[1] <= SB_PACK_NEWEST && h[2] < 100000 && h[3] < 0x1000000 && fread(&size, 8, 1, f) == 1 && size > 24;
+      bool ok = fread(h, 4, 4, f) == 4 && !memcmp(h, "SBPK", 4) && h[1] >= SB_PACK_OLDEST && h[1] <= SB_PACK_NEWEST && h[2] < 100000 && h[3] < 0x1000000 && fread(&size, 8, 1, f) == 1 && size == from.size;
       std::vector<uint8_t> list(ok ? h[3] : 0);
-      ok = ok && fread(list.data(), 1, list.size(), f) == list.size() && !Seek(f, size - 1) && fgetc(f) != EOF && fgetc(f) == EOF;
+      ok = ok && fread(list.data(), 1, list.size(), f) == list.size();
       fclose(f);
       std::unordered_map<std::string, uint64_t> m;
       std::vector<std::string> moves;                       // the files that decide the game, for Id
@@ -62,7 +54,7 @@ namespace SBChars
           moves.push_back(name + " " + std::to_string(e[0]));
       }
       if (!ok) return false;
-      at.swap(m); path = file;
+      at.swap(m); file = from;
       sum = 2166136261u;
       for (const std::string &s : moves) sum = Sum(sum, (const uint8_t *) s.data(), s.size());
       return true;
@@ -78,19 +70,16 @@ namespace SBChars
     // the skeletons, where a player's hits come from. The pack's version and its pictures make no difference. "0" = no pack
     std::string Id() const
     {
-      if (path.empty()) return "0";
-      uint32_t s = sum, h[4] = {};
-      if (FILE *f = fopen(path.c_str(), "rb"))
+      if (file.path.empty()) return "0";
+      uint32_t s = sum;
       {
-        if (fread(h, 4, 4, f) == 4)
           for (const char *dir : { "base/", "", "v2/", "v3/" })
             for (int c = 0; c < 4; c++)
             {
               const auto i = at.find(dir + ("sbskel_" + std::to_string(c)) + ".bin");
               uint8_t b[268] = {};                          // 'BSK1', 22 x vec3
-              if (i != at.end() && !Seek(f, i->second) && fread(b, 1, sizeof(b), f) == sizeof(b)) s = Sum(s, b, sizeof(b));
+              if (i != at.end() && Pak::Stream(file, i->second).Read(b, sizeof(b)) == sizeof(b)) s = Sum(s, b, sizeof(b));
             }
-        fclose(f);
       }
       char text[32];
       snprintf(text, sizeof(text), "15-%08X", s);
@@ -99,25 +88,25 @@ namespace SBChars
   };
   inline Pack g_pack;
 
-  // gameZip = the path of the game's own zip. true = the characters can be used
-  inline bool OpenPack(const std::string &gameZip)
+  // gameZip = the path of the game's own zip. Ok = the characters can be used, Bad = there, but it cannot be used (why)
+  inline Pak::Result OpenPack(const std::string &gameZip, std::string &why)
   {
-    const size_t cut = gameZip.find_last_of("/\\");
-    const std::string beside = (cut == std::string::npos ? "" : gameZip.substr(0, cut + 1)) + "sbchars.pak";
-    if (g_pack.Open(beside) || g_pack.Open("sbchars.pak")) return true;
-    if (FILE *f = fopen(beside.c_str(), "rb"))
-    {
-      fclose(f);
-      printf("[SBChars] sbchars.pak is damaged or of another version: make it again\n");
-    }
-    return false;
+    Pak::File file;
+    const Pak::Result r = Pak::Find(gameZip, "sbchars.pak", file, why);
+    if (r != Pak::Result::Ok) return r;
+    if (!g_pack.Open(file)) { why = "it is of another version"; return Pak::Result::Bad; }
+    return r;
   }
 }
 
-inline FILE *SBFile(const char *name)
+inline Pak::Stream *SBFile(const char *name)
 {
   const SBChars::Pack &p = SBChars::g_pack;
-  if (p.path.empty() || strncmp(name, "partover/", 9)) return fopen(name, "rb");
+  if (p.file.path.empty() || strncmp(name, "partover/", 9))
+  {
+    FILE *f = fopen(name, "rb");
+    return f ? new Pak::Stream(f) : nullptr;
+  }
   // 12/29 (owner: "Akemi's looks, Hikaru's base and stance, Shenlong's moves"; "v15.1 will do"): the set v4 is Akemi on Tenshin's body.
   // Nothing of hers comes from the pack: her model is the enemy's in the game's own ROM (New3D.cpp SBAkemiSkin), the bones are Hikaru's,
   // the names of the body's parts are the same as in Shenlong's set
@@ -128,8 +117,8 @@ inline FILE *SBFile(const char *name)
   if (i == p.at.end() && n == "hud_face_15.rgba") i = p.at.find("hud_face_2.rgba");
   if (i == p.at.end() && !n.compare(0, 5, "team_") && n.size() > 7 && !n.compare(n.size() - 7, 7, "_15.rgb")) i = p.at.find(n.substr(0, n.size() - 7) + "_2.rgb");
   if (i == p.at.end()) return nullptr;
-  FILE *f = fopen(p.path.c_str(), "rb");
-  if (f && SBChars::Pack::Seek(f, i->second)) { fclose(f); f = nullptr; }
+  Pak::Stream *f = new Pak::Stream(p.file, i->second);
+  if (!f->Good()) { fclose(f); f = nullptr; }
   return f;
 }
 

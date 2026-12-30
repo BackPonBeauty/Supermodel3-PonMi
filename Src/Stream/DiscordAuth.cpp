@@ -45,6 +45,11 @@ namespace DiscordAuth
     long long   expiresAt = 0;   // unix seconds
     std::string userId;
     std::string userName;
+    // 12/30 (owner): the launcher asked Discord and the check passed: the cabinets take its answer from the login file and do not
+    // ask again (Discord allows about 5 checks in 5 minutes for one login). The launcher decides when to ask anew
+    long long   memberAt = 0;    // unix seconds, 0 = none
+    std::string memberGuild, memberName, memberAvatar;
+    bool        memberGuildAvatar = false;
   };
 
   static std::mutex          s_lock;
@@ -56,7 +61,7 @@ namespace DiscordAuth
   static std::atomic<bool>   s_cancel{false};
 
   // A finished login leaves its thread joinable, and a joinable std::thread destroyed at program exit ends the
-  // program with "terminate called without an active exception" (the host screen / lobby closed after a login).
+  // program with "terminate called without an active exception" (the lobby closed after a login).
   // Made after the two above, so it is destroyed before them: it stops and joins the thread first.
   static struct LoginThreadAtExit
   {
@@ -118,6 +123,11 @@ namespace DiscordAuth
       else if (k == "ExpiresAt")    s_saved.expiresAt = atoll(v.c_str());
       else if (k == "UserId")       s_saved.userId = v;
       else if (k == "UserName")     s_saved.userName = v;
+      else if (k == "MemberAt")     s_saved.memberAt = atoll(v.c_str());
+      else if (k == "MemberGuild")  s_saved.memberGuild = v;
+      else if (k == "MemberName")   s_saved.memberName = v;
+      else if (k == "MemberAvatar") s_saved.memberAvatar = v;
+      else if (k == "MemberGuildAvatar") s_saved.memberGuildAvatar = v == "1";
     }
     if (!s_saved.refreshToken.empty() || !s_saved.accessToken.empty())
     {
@@ -133,7 +143,12 @@ namespace DiscordAuth
                         "RefreshToken = " + s_saved.refreshToken + "\n" +
                         "ExpiresAt = " + std::to_string(s_saved.expiresAt) + "\n" +
                         "UserId = " + s_saved.userId + "\n" +
-                        "UserName = " + s_saved.userName + "\n";
+                        "UserName = " + s_saved.userName + "\n" +
+                        "MemberAt = " + std::to_string(s_saved.memberAt) + "\n" +
+                        "MemberGuild = " + s_saved.memberGuild + "\n" +
+                        "MemberName = " + s_saved.memberName + "\n" +
+                        "MemberAvatar = " + s_saved.memberAvatar + "\n" +
+                        "MemberGuildAvatar = " + (s_saved.memberGuildAvatar ? "1" : "0") + "\n";
     std::string enc = Protect(plain);
     if (enc.empty())
     {
@@ -467,6 +482,30 @@ namespace DiscordAuth
     s_state = State::LoggedOut;
   }
 
+  // one process at a time (the cabinets and the lobby share one login file)
+  struct NamedLock
+  {
+    HANDLE h = nullptr;
+    void Take(const char *name) { h = CreateMutexA(nullptr, FALSE, name); if (h) WaitForSingleObject(h, 20000); }
+    ~NamedLock() { if (h) { ReleaseMutex(h); CloseHandle(h); } }
+  };
+  static const char *kFileLock = "Local\\SupermodelPonMiDiscordLogin";
+
+  // the login file as it is now; false (and nothing changed) when it is not the login with this token
+  static bool ReloadLocked(const std::string &token)
+  {
+    const Saved before = s_saved;
+    const State state = s_state.load();
+    s_saved = Saved();
+    s_loaded = false;
+    LoadLocked();
+    if (s_saved.accessToken == token)
+      return true;
+    s_saved = before;
+    s_state = state;
+    return false;
+  }
+
   bool GetAccessToken(std::string &token)
   {
     if (!ClientConfigured())
@@ -476,6 +515,15 @@ namespace DiscordAuth
     if (s_state.load() != State::LoggedIn)
       return false;
     long long now = (long long) time(nullptr);
+    // 12/30: several cabinets share one login file and may find it expired at the same moment. A refresh token works once, so one
+    // process renews it and the others read the new file.
+    NamedLock fileLock;
+    if (s_saved.accessToken.empty() || now > s_saved.expiresAt - 600)
+    {
+      fileLock.Take(kFileLock);
+      s_loaded = false;
+      LoadLocked();
+    }
     if (s_saved.accessToken.empty() || now > s_saved.expiresAt - 600)
     {
       std::string err;
@@ -523,6 +571,22 @@ namespace DiscordAuth
       }
     }
 
+    // the launcher's check, or another cabinet's. One asks at a time: the others then find its answer
+    NamedLock memberLock;
+    memberLock.Take("Local\\SupermodelPonMiDiscordMember");
+    {
+      std::lock_guard<std::mutex> lock(s_lock);
+      if (ReloadLocked(token) && s_saved.memberAt > 0 && s_saved.memberGuild == StreamSecrets::Get().discordGuildId)
+      {
+        name = s_saved.memberName;
+        userId = s_saved.userId;
+        if (avatar) *avatar = s_saved.memberAvatar;
+        if (guildAvatar) *guildAvatar = s_saved.memberGuildAvatar;
+        printf("[Discord] Member check: member (checked %lld min ago)\n", ((long long) time(nullptr) - s_saved.memberAt) / 60);
+        return Check::Member;
+      }
+    }
+
     std::string body;
     int st = StreamHttp::Request(L"discord.com", L"GET",
                                  "/api/v10/users/@me/guilds/" + StreamSecrets::Get().discordGuildId + "/member",
@@ -559,6 +623,22 @@ namespace DiscordAuth
       if (cache.size() > 64)
         cache.clear();
       cache[token] = { result, name, userId, GetTickCount(), av, gav };
+    }
+    if (result == Check::Member)
+    {
+      std::lock_guard<std::mutex> lock(s_lock);
+      NamedLock fileLock;
+      fileLock.Take(kFileLock);
+      if (ReloadLocked(token))
+      {
+        s_saved.userId = userId;
+        s_saved.memberAt = (long long) time(nullptr);
+        s_saved.memberGuild = StreamSecrets::Get().discordGuildId;
+        s_saved.memberName = name;
+        s_saved.memberAvatar = av;
+        s_saved.memberGuildAvatar = gav;
+        SaveLocked();
+      }
     }
     if (avatar) *avatar = av;
     if (guildAvatar) *guildAvatar = gav;

@@ -88,11 +88,11 @@
 #include "OSD/FileSystemPath.h"
 #include "GameLoader.h"
 #include "Model3/SBPack.h"
+#include "Model3/SpkPatch.h"
 #include "DATFile.h"
 #include "SDLInputSystem.h"
 #include "Stream/RemoteInputSystem.h"
 #include "Stream/Lobby.h"
-#include "Stream/HostScreen.h"
 #include "Stream/StreamClient.h"
 #include "Stream/Version.h"
 #include "Stream/RoomPassword.h"
@@ -131,8 +131,6 @@
 #include "Gui.h"
 #include "Inputs/ReplayRecorder.h"
 #include "Inputs/ReplayPlayer.h"
-#include "Netplay/DetTest.h"
-#include "Netplay/Netplay.h"
 #include <cstdlib>
 #include <chrono>
 #include <ctime>
@@ -197,26 +195,8 @@ int BarrelStrength = 1;
 bool replayRequested = false;
 bool replayStarted = false;
 std::string replayFile;
-// Netplay step 1: the determinism test (-dettest / -dettest-verify, Netplay/DetTest.h)
-static DetTest::Setup s_detTest;
-// Netplay step 2 (Netplay/Netplay.h): we joined a host as a seat's client (the NVRAM on the disk stays ours)
-static bool s_netplayClient = false;
 static bool lastLoadStatePressed = false;
 static SessionServer s_session;   // P4: this server's slot session
-// Netplay step 2 (Netplay/Netplay.h): the host of a one-cabinet game has one room session per seat (seat n = slot n
-// of the lobby: Discord entry ticket, room password, idle kick, kick) and, online, one lobby entry per seat
-static SessionServer s_npSession[Netplay::kMaxSeats];
-#ifdef SUPERMODEL_WIN32
-static RemoteSlotManager s_npSlot[Netplay::kMaxSeats];
-#endif
-static int s_npSeats = 0;                       // seats whose session was started
-// ... and takes spectators from the internet once it knows its public address (an online room without a password)
-static std::mutex s_npPublicLock;
-static std::string s_npPublicIp;
-static std::thread s_npPublicThread;
-// ... and a seat's client that joined from the lobby is in that seat's room (name / password from the lobby)
-static bool s_netplayRoom = false;
-static std::string s_netplayRoomName, s_netplayRoomPassword;
 
 // --- Debug panel / bitrate overlay ---
 static bool      s_debugPanelVisible = false;
@@ -333,8 +313,7 @@ void RelaunchHidden(int argc, char **argv)
     for (int i = 1; i < argc; i++)
     {
       std::string a = argv[i];
-      // 12/15: the host screens too (with HideCMD on they opened the settings screen instead)
-      if (a.rfind("-netlink-lobby=", 0) == 0 || a.rfind("-ini=", 0) == 0 || a == "-lobby" || a == "-host" || a == "-spikehost")   // 11/24: -lobby too
+      if (a.rfind("-netlink-lobby=", 0) == 0 || a.rfind("-ini=", 0) == 0 || a == "-lobby")   // 11/24: -lobby too
       {
         for (char &c : a)
           if (c == '"') c = '\'';
@@ -913,29 +892,19 @@ static unsigned s_saveSlot = 0;          // save state slot #
 // (left, kicked, the host gone) this process starts itself again with the lobby and why (-netlink-lobby=<why>).
 static bool s_netlinkFromLobby = false;
 static uint64_t s_slotChosenTick = 0;          // 11/24: GetTickCount64() when the NETLINK slot was chosen in the lobby
-static bool s_netlinkHud = false;               // F3: the frame rate, and the latency in a netlink / netplay game
+static bool s_netlinkHud = false;               // F3: the frame rate, and the latency in a netlink game
 static double s_fps = 0.0;                      // measured every second (the number of ShowFrameRate; 0 = not yet)
 static int s_netlinkBuffer = 1;                 // ini NetlinkBuffer: frames kept in hand (0..2, default 1)
 static std::string s_netlinkLeave;              // why we left (empty: the player closed the game)
 static std::thread s_watchMapThread;            // 12/05: opens the spectator port (an online room's node with NetlinkWatchPort)
 static int s_watchMapPort = 0;
 static std::string s_netlinkLobbyMessage;       // -netlink-lobby=: open the lobby with this at start-up
-static bool s_spikeHostAtStart = false;         // 12/15: -spikehost: the host screen's Spikeout mode
-static bool s_hostAtStart = false;              // netplay step 2: -host: open the host screen (Stream/HostScreen.h) at start-up
 static bool s_lobbyAtStart = false;             // 11/24: -lobby: open the lobby at start-up
 static std::vector<std::string> s_netlinkPassArgs;   // our own options to give the new process (-ini=...)
-#ifdef _WIN32
-static HANDLE s_clientMutex = nullptr;          // "one client per PC" (released just before starting the lobby again)
-#endif
 
 static void NetlinkReturnToLobby(const std::string &why)
 {
 #ifdef _WIN32
-  if (s_clientMutex)
-  {
-    CloseHandle(s_clientMutex);
-    s_clientMutex = nullptr;
-  }
   char exe[MAX_PATH] = {};
   GetModuleFileNameA(nullptr, exe, MAX_PATH);
   std::string msg = why.empty() ? std::string("You left the game.") : why;
@@ -961,31 +930,10 @@ extern bool g_skipTileDraw;   // Model3.cpp, 11/27: no 2D line drawing when Head
 extern int g_netStateReq, g_netStateReqSlot;
 extern int g_netStateDo, g_netStateDoSlot;
 
-// Netplay step 1: one emulated frame. The determinism test (Netplay/DetTest.h) records / replaces the inputs
-// before it and hashes the state after it; HOME starts the test.
-// Netplay step 2 (Netplay/Netplay.h): a client sends its controls and plays the frame with the host's record of
-// it - when that has not come yet (waits up to 40 ms) the last picture is drawn again; the host puts the seats'
-// controls on the inputs, sends the record, and after the frame the states / hash checks.
-static void RunEmuFrame(IEmulator *Model3, CInputs *Inputs)
+// One emulated frame
+static void RunEmuFrame(IEmulator *Model3)
 {
-  if (Netplay::ClientOn())
-  {
-    Netplay::ClientSendPad(Inputs);
-    if (!Netplay::ClientReady(40))
-    {
-      Model3->RenderFrame();
-      return;
-    }
-    Netplay::ClientApply(Inputs);
-    Model3->RunFrame();
-    return;
-  }
-  Netplay::HostBeforeFrame(Inputs);
-  DetTest::BeforeFrame(Inputs);
   Model3->RunFrame();
-  if (DetTest::On())
-    DetTest::AfterFrame(SDL_GetKeyboardState(nullptr)[SDL_SCANCODE_HOME] != 0);
-  Netplay::HostAfterFrame();
   if (g_spkResetWanted)
   {
     g_spkResetWanted = false;
@@ -996,15 +944,12 @@ static void RunEmuFrame(IEmulator *Model3, CInputs *Inputs)
 }
 
 // 11/24: mem != nullptr = save into / load from memory (file_path is only a name for the log)
-static int s_sharedNode = 0;	// 12/27 ini SharedNode (the host screen's STANDALONE): this cabinet's number when several run in one folder
-static std::string NodeSuffix() { return s_sharedNode > 1 ? "_" + std::to_string(s_sharedNode) : std::string(); }
-
-static void SaveState(IEmulator *Model3, std::string file_path = std::string(), std::vector<char> *mem = nullptr, bool quiet = false)
+static void SaveState(IEmulator *Model3, std::string file_path = std::string(), std::vector<char> *mem = nullptr)
 {
   CBlockFile SaveState;
 
   if (file_path.empty())
-    file_path = Util::Format() << FileSystemPath::GetPath(FileSystemPath::Saves) << Model3->GetGame().name << NodeSuffix() << ".st" << s_saveSlot;
+    file_path = Util::Format() << FileSystemPath::GetPath(FileSystemPath::Saves) << Model3->GetGame().name << ".st" << s_saveSlot;
   if (Result::OKAY != (mem ? SaveState.Create(*mem, "Supermodel Save State", "Supermodel Version " + SupermodelVersion())
                            : SaveState.Create(file_path, "Supermodel Save State", "Supermodel Version " + SupermodelVersion())))
   {
@@ -1020,19 +965,17 @@ static void SaveState(IEmulator *Model3, std::string file_path = std::string(), 
   // Save state
   Model3->SaveState(&SaveState);
   SaveState.Close();
-  if (quiet)   // (the determinism test saves every few frames)
-    return;
   printf("Saved state to '%s'.\n", file_path.c_str());
   InfoLog("Saved state to '%s'.", file_path.c_str());
 }
 
-static void LoadState(IEmulator *Model3, std::string file_path = std::string(), const std::vector<char> *mem = nullptr, bool quiet = false)
+static void LoadState(IEmulator *Model3, std::string file_path = std::string(), const std::vector<char> *mem = nullptr)
 {
   CBlockFile SaveState;
 
   // Generate file path
   if (file_path.empty())
-    file_path = Util::Format() << FileSystemPath::GetPath(FileSystemPath::Saves) << Model3->GetGame().name << NodeSuffix() << ".st" << s_saveSlot;
+    file_path = Util::Format() << FileSystemPath::GetPath(FileSystemPath::Saves) << Model3->GetGame().name << ".st" << s_saveSlot;
 
   // Open and check to make sure format is correct
   if (Result::OKAY != (mem ? SaveState.Load(*mem) : SaveState.Load(file_path)))
@@ -1058,142 +1001,12 @@ static void LoadState(IEmulator *Model3, std::string file_path = std::string(), 
   // Load
   Model3->LoadState(&SaveState);
   SaveState.Close();
-  if (quiet)
-    return;
   printf("Loaded state from '%s'.\n", file_path.c_str());
   InfoLog("Loaded state from '%s'.", file_path.c_str());
 }
 
-// The whole machine saved into / loaded from memory, between frames (the determinism test, netplay)
-static Netplay::StateIO MakeStateIO(IEmulator *Model3, const char *what)
-{
-  Netplay::StateIO io;
-  io.save = [Model3, what](std::vector<char> &mem)
-  {
-    Model3->PauseThreads();
-    SaveState(Model3, what, &mem, true);
-    Model3->ResumeThreads();
-    return !mem.empty();
-  };
-  io.load = [Model3, what](const std::vector<char> &mem)
-  {
-    if (mem.empty())
-      return false;
-    Model3->PauseThreads();
-    LoadState(Model3, what, &mem, true);
-    Model3->ResumeThreads();
-    return true;
-  };
-  return io;
-}
-
-// Netplay step 2: the rooms of a hosted one-cabinet game - a session per seat and, if the entry-ticket server lets
-// this PC host online, the seats in the lobby (as NETLINK slots of this game) and their ports through UPnP.
-// Without that the host still takes players from this PC and the home network.
-static void NetplayStartRooms(const std::string &gameName, int seats)
-{
-  bool unreadable = false;
-  const std::string pw = RoomPassword::FromIni(s_runtime_config["StreamPassword"].ValueAsDefault<std::string>(""), &unreadable);
-  if (unreadable)
-    printf("[Netplay] StreamPassword cannot be decrypted -> nobody can join. Set it again.\n");
-  const bool online = Ticket::HostAllowed();
-  if (!online)
-    printf("[Netplay] The entry-ticket server did not allow an online host: this PC and the home network only.\n");
-  const std::string serverName = s_runtime_config["ServerName"].ValueAsDefault<std::string>("");
-  for (int seat = 1; seat <= seats && seat <= Netplay::kMaxSeats; seat++)
-  {
-    SessionServer::Callbacks cb;
-    cb.onConnected = [seat](const std::string &name, const std::string &ip) {
-      printf("[Netplay] Seat %d: %s is in the room\n", seat, name.c_str());
-#ifdef SUPERMODEL_WIN32
-      s_npSlot[seat - 1].SetSlotClientCount(seat, 1);
-      s_npSlot[seat - 1].SetSlotPlayer(seat, name);
-      s_npSlot[seat - 1].SetSlotOccupied();
-#endif
-    };
-    cb.onDisconnected = [seat](const char *why) {
-      printf("[Netplay] Seat %d: the player left the room (%s)\n", seat, why ? why : "");
-      Netplay::HostKick(seat);   // the game data stops with the session
-#ifdef SUPERMODEL_WIN32
-      s_npSlot[seat - 1].SetSlotClientCount(seat, 0);
-      s_npSlot[seat - 1].SetSlotPlayer(seat, "");
-      s_npSlot[seat - 1].SetSlotAvailable();
-#endif
-    };
-    SessionServer &ss = s_npSession[seat - 1];
-    ss.SetPassword(pw);
-    ss.SetNetlink(true);   // (the clients say codecs = 0: no video)
-    ss.SetWatch(true);     // the lobby's WATCH (not with a password, SessionServer)
-    const int base = StreamProto::SlotBasePort(seat);
-    if (!ss.Start(seat, base + StreamProto::PORT_SESSION, base + StreamProto::PORT_INPUT, 0, 0, "H264", cb))
-    {
-      printf("[Netplay] Seat %d: the room session could not start (UDP ports %d / %d)\n", seat, base + StreamProto::PORT_INPUT, base + StreamProto::PORT_SESSION);
-      continue;
-    }
-    s_npSeats = seat;
-#ifdef SUPERMODEL_WIN32
-    if (online)
-    {
-      UPnPHelper::netlinkTcp = true;   // TCP base + 2 too: seat 1's is the game data port (Netplay::kDefaultPort)
-      s_npSlot[seat - 1].SetNetlink(true);
-      s_npSlot[seat - 1].SetLocked(!pw.empty());
-      s_npSlot[seat - 1].StartStreaming(seat);
-      s_npSlot[seat - 1].StartFirebaseAsync(gameName, serverName);
-    }
-#endif
-  }
-  // spectators from the internet show an entry ticket that names this address
-  if (online && pw.empty() && Ticket::Configured())
-    s_npPublicThread = std::thread([]() {
-      const std::string ip = FirebaseMatchingCpp::GetExternalIp();
-      std::lock_guard<std::mutex> lk(s_npPublicLock);
-      s_npPublicIp = ip;
-    });
-}
-
-// A spectator from the internet answered the host's nonce with this entry ticket (signature + payload): "" = fine
-static std::string NetplayCheckSpectator(uint32_t nonce, const std::string &ticket, std::string &name)
-{
-  std::string myIp;
-  {
-    std::lock_guard<std::mutex> lk(s_npPublicLock);
-    myIp = s_npPublicIp;
-  }
-  if (myIp.empty())
-    return "this room takes no spectators from the internet";
-  if ((int) ticket.size() <= Ticket::kSigLength)
-    return "please log in to Discord (top of the lobby) to watch over the internet";
-  Ticket::Info info;
-  if (ticket.size() > (size_t) (Ticket::kSigLength + Ticket::kMaxPayload) ||
-      !Ticket::Verify(ticket.substr(Ticket::kSigLength), ticket.substr(0, Ticket::kSigLength), info) || info.nonce != nonce ||
-      info.slot != StreamProto::kWatchTicketSlot || info.host != myIp || (long long) time(nullptr) > info.exp + 300)
-    return "the entry ticket was not accepted, please try again";
-  name = info.name;
-  return std::string();
-}
-
-static void NetplayStopRooms()
-{
-  if (s_npPublicThread.joinable())
-    s_npPublicThread.join();
-  {
-    std::lock_guard<std::mutex> lk(s_npPublicLock);
-    s_npPublicIp.clear();
-  }
-  for (int i = 0; i < s_npSeats; i++)
-  {
-    s_npSession[i].Stop();
-#ifdef SUPERMODEL_WIN32
-    s_npSlot[i].Shutdown();
-#endif
-  }
-  s_npSeats = 0;
-}
-
 static void SaveNVRAM(IEmulator *Model3)
 {
-  if (s_sharedNode > 1)
-    return;   // 12/27: a further cabinet of the host's STANDALONE link runs in slot 1's folder - the file is slot 1's
   CBlockFile NVRAM;
 
   std::string file_path = Util::Format() << FileSystemPath::GetPath(FileSystemPath::NVRAM) << Model3->GetGame().name << s_nvramSuffix << ".nv";
@@ -1936,31 +1749,7 @@ void EndFrameVideo()
   // Show crosshairs for light gun games
   if (videoInputs)
   {
-    // Netplay: a seat's client draws its own gun from its own controls (the inputs hold the host's record, late by
-    // the network's delay)
-    CCrosshair::LocalGun local;
-    const Netplay::Stats np = Netplay::ClientStats();
-    uint16_t v = 0, w = 0;
-    if (np.on && np.seat >= 1 && np.seat <= 2)
-    {
-      if (Netplay::ClientLocalValue("GunX", v) && Netplay::ClientLocalValue("GunY", w))
-      {
-        local.gun = true;
-        local.gunX = v;
-        local.gunY = w;
-        local.gunOffscreen = Netplay::ClientLocalValue("AutoTrigger", v) && (v & 2);
-      }
-      if (Netplay::ClientLocalValue("AnalogGunX", v) && Netplay::ClientLocalValue("AnalogGunY", w))
-      {
-        local.analog = true;
-        local.analogX = v;
-        local.analogY = w;
-        local.analogTrigger = (Netplay::ClientLocalValue("AnalogTriggerLeft", v) && v) || (Netplay::ClientLocalValue("AnalogTriggerRight", w) && w);
-      }
-      if (local.gun || local.analog)
-        local.player = np.seat - 1;
-    }
-    s_crosshair->Update(currentInputs, videoInputs, xOffset, yOffset, xRes, yRes, local.player >= 0 ? &local : nullptr);
+    s_crosshair->Update(currentInputs, videoInputs, xOffset, yOffset, xRes, yRes);
   }
 
   SpikeoutDrawWalls();    // 11/17 AIWallView (does nothing unless a bot filled the wall list lately)
@@ -2305,7 +2094,6 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
   Inputs->GetInputSystem()->SetMouseVisibility(!s_runtime_config["FullScreen"].ValueAs<bool>());
   gameHasLightguns = !!(game.inputs & (Game::INPUT_GUN1 | Game::INPUT_GUN2));
   gameHasLightguns |= game.name == "lostwsga";
-  gameHasLightguns |= Netplay::ClientOn() && !!(game.inputs & (Game::INPUT_ANALOG_GUN1 | Game::INPUT_ANALOG_GUN2));   // netplay: our own crosshair
   currentInputs = game.inputs;
   if (gameHasLightguns)
     videoInputs = Inputs;
@@ -2440,69 +2228,6 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
     NetlinkStats st = NetlinkClientStats();
     const bool hud = s_netlinkHud;                    // 12/29 (owner): the frame rate in every mode
     const bool tags = (s_tagModeLocal < 4 && g_spkNameTags.n > 0) || g_spkHitViz;   // 12/05 (owner): name tags on our window (F4); 12/22 HitSpheres
-    // Netplay step 2: the latency display of a one-cabinet game (F3) - a seat, a spectator, the host
-    const Netplay::Stats np = Netplay::ClientStats();
-    if (s_netlinkHud && (np.on || Netplay::HostOn()))
-    {
-      const bool host = Netplay::HostOn();
-      const Netplay::NetInfo net = host ? Netplay::HostInfo() : np.net;
-      glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo);
-      glViewport(0, 0, w, h);
-      ImGui_ImplOpenGL3_NewFrame();
-      ImGui_ImplSDL2_NewFrame();
-      ImGui::NewFrame();
-      ImGui::SetNextWindowPos(ImVec2(10.0f, 10.0f), ImGuiCond_Always);
-      ImGui::SetNextWindowBgAlpha(0.6f);
-      ImGui::Begin("##netplay_latency", nullptr,
-                   ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_AlwaysAutoResize |
-                   ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoSavedSettings);
-      const ImVec4 head(0.55f, 0.85f, 1.0f, 1.0f), val(1.0f, 1.0f, 1.0f, 1.0f), dim(0.7f, 0.7f, 0.7f, 1.0f);
-      if (host)
-        ImGui::TextColored(head, "NETPLAY  host");
-      else if (np.seat)
-        ImGui::TextColored(head, "NETPLAY  %dP%s", np.seat, s_netplayRoom ? "" : "  (home test)");
-      else
-        ImGui::TextColored(head, "NETPLAY  spectator");
-      if (s_fps > 0.0)
-        ImGui::TextColored(val, "FPS:                 %.3f", s_fps);
-      else
-        ImGui::TextColored(dim, "FPS:                 -");
-      // both seats, as the host tells everybody: round trip to the host, control -> the frame that has it
-      for (int k = 0; k < Netplay::kMaxSeats; k++)
-      {
-        const Netplay::SeatInfo &si = net.seats[k];
-        const char *me = !host && np.seat == k + 1 ? "  (you)" : "";
-        if (si.name.empty())
-          ImGui::TextColored(dim, "%dP  -", k + 1);
-        else if (si.rttMs < 0)
-          ImGui::TextColored(val, "%dP  %-16s ping    - ms%s", k + 1, si.name.c_str(), me);
-        else if (si.buttonMs < 0)
-          ImGui::TextColored(val, "%dP  %-16s ping %4d ms%s", k + 1, si.name.c_str(), si.rttMs, me);
-        else
-          ImGui::TextColored(val, "%dP  %-16s ping %4d ms   button -> game %4d ms%s", k + 1, si.name.c_str(), si.rttMs, si.buttonMs, me);
-      }
-      ImGui::TextColored(net.spectators ? val : dim, "Spectators:          %d of %d", net.spectators, Netplay::kMaxSpectators);
-      if (!host)
-      {
-        if (np.rttMs >= 0)
-          ImGui::TextColored(val, "Round trip (ping):   %d ms", np.rttMs);
-        else
-          ImGui::TextColored(dim, "Round trip (ping):   -");
-        ImGui::TextColored(val, "Buffer:              %d frames, setting %d", np.backlog, s_netlinkBuffer);
-        if (np.seat && np.buttonMs >= 0)
-          ImGui::TextColored(val, "Button -> game:      %d ms  (avg %d)", np.buttonMs, np.buttonAvgMs);
-        else if (np.seat)
-          ImGui::TextColored(dim, "Button -> game:      press a button");
-        if (np.seat)
-          ImGui::TextColored(dim, "  on screen about one frame later");
-        ImGui::TextColored(np.checksBad ? ImVec4(1.0f, 0.75f, 0.3f, 1.0f) : val, "Checks:              %d ok, %d differed, %d resyncs", np.checksOk, np.checksBad, np.resyncs);
-      }
-      ImGui::End();
-      DrawModeNotice(w, h);
-      ImGui::Render();
-      ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
-      return;
-    }
     if (!hud && !tags && !ModeNoticeOn())
       return;
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo);
@@ -2779,78 +2504,9 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
   }
 
 #endif
-  // Netplay step 1: the determinism test saves / loads the whole machine in memory, between frames
-  if (s_detTest.mode != DetTest::MODE_OFF)
-  {
-    if (!Model3->SupportsSaveStates())
-      ErrorLog("-dettest: this game has no save states.");
-    else
-    {
-      s_detTest.dir = FileSystemPath::GetPath(FileSystemPath::Saves);
-      s_detTest.game = game.name;
-      const Netplay::StateIO io = MakeStateIO(Model3, "dettest (memory)");
-      s_detTest.save = io.save;
-      s_detTest.load = io.load;
-      DetTest::Start(s_detTest);
-    }
-  }
-  // Netplay step 2: the host of a one-cabinet game (ini / -set NetplayHost = 1; the host screen starts it so), or
-  // a seat's client (NetplayConnect, joined in main before the game was made)
-  if (s_runtime_config["NetplayHost"].ValueAsDefault<bool>(false) && !Netplay::ClientOn())
-  {
-    if (!Model3->SupportsSaveStates())
-      ErrorLog("Netplay: this game has no save states, it cannot be hosted.");
-    else
-    {
-      Netplay::HostSetup hs;
-      hs.port = s_runtime_config["NetplayPort"].ValueAsDefault<int>(Netplay::kDefaultPort);
-      hs.seats = s_runtime_config["NetplaySeats"].ValueAsDefault<int>(Netplay::kMaxSeats);
-      hs.checkEvery = s_runtime_config["NetplayCheckEvery"].ValueAsDefault<int>(300);
-      for (int i = 0; i < Netplay::kSettingKeyCount; i++)
-      {
-        const std::string v = s_runtime_config[Netplay::kSettingKeys[i]].ValueAsDefault<std::string>("");
-        if (!v.empty())
-          hs.settings += std::string(Netplay::kSettingKeys[i]) + "=" + v + "\n";
-      }
-      hs.io = MakeStateIO(Model3, "netplay (memory)");
-      // a client that names a session key must be the one in that seat's room, at that address
-      hs.room = [](int seat, uint32_t ip, uint32_t key, std::string &name) {
-        if (seat < 1 || seat > s_npSeats)
-          return false;
-        sockaddr_in from = {};
-        from.sin_family = AF_INET;
-        from.sin_addr.s_addr = ip;
-        if (!s_npSession[seat - 1].IsSessionOf(from, key))
-          return false;
-        name = s_npSession[seat - 1].GetPlayerName();
-        return true;
-      };
-      hs.spectator = NetplayCheckSpectator;
-      if (!Netplay::HostStart(hs))
-        ErrorLog("Netplay: the host could not start (is TCP port %d in use?).", hs.port);
-      else
-        NetplayStartRooms(game.name, hs.seats);
-    }
-  }
-  else if (Netplay::ClientOn())
-    Netplay::ClientStart(MakeStateIO(Model3, "netplay (memory)"));
   BOOT_TIME("main loop start");
   while (!quit)
   {
-    // Netplay step 2: the game is over for a seat's client (host gone, kicked)
-    {
-      std::string why;
-      if (Netplay::ClientEnded(why) || (s_netplayRoom && NetlinkRoomEnded(why)))
-      {
-        printf("[Netplay] Client: leaving the game: %s\n", why.c_str());
-        s_netlinkLeave = why;   // (joined from the lobby: shown there)
-        quit = true;
-        break;
-      }
-      // the room's idle kick counts changes of our controls
-      if (s_netplayRoom)
-        NetlinkRoomInput(Netplay::ClientPadSignature());
-    }
     // 11/23 netlink phase 3: our room session / the host's link data is over (BYE, kick, idle kick, host gone):
     // leave the game (Main goes back to the lobby with why)
     {
@@ -3038,13 +2694,13 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
       else
       {
         // Even frame: Emulate next game frame (PPC instruction execution & audio/video update)
-        RunEmuFrame(Model3, Inputs);
+        RunEmuFrame(Model3);
       }
       frameFlip = !frameFlip;
     }
     else
     {
-      RunEmuFrame(Model3, Inputs);
+      RunEmuFrame(Model3);
     }
 
     // 11/24 test (ini MemStateTest = 1): at frame 600, the memory save = the file save, then load it back from memory
@@ -3562,9 +3218,6 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
       int inHand = NetlinkClientIsWatch() ? SatelliteTapBacklog() : SatelliteTapInputsBacklog();
       throttleNow = inHand <= s_netlinkBuffer && s_netlinkBuffer > 0;
     }
-    // Netplay step 2: the same for a seat's client, counted in the host's records not played yet
-    if (Netplay::ClientOn())
-      throttleNow = Netplay::ClientBacklog() <= s_netlinkBuffer && s_netlinkBuffer > 0;
     if (paused || throttleNow)
     {
       SuperSleepUntil(nextTime);
@@ -3623,20 +3276,8 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
   }
 #endif // SUPERMODEL_DEBUGGER
 
-  // Netplay step 2: leave the host / drop the clients. A client's machine holds the host's NVRAM (it came with
-  // the state): it is not written over our own.
-  {
-    const Netplay::Stats st = Netplay::ClientStats();
-    if (s_netplayClient)
-      printf("[Netplay] Client: %u frames, hash checks %d equal / %d different, %d states loaded again\n", st.frame, st.checksOk, st.checksBad, st.resyncs);
-  }
-  Netplay::ClientStop();
-  Netplay::HostStop();
-  NetplayStopRooms();
-
   // Save NVRAM
-  if (!s_netplayClient)
-    SaveNVRAM(Model3);
+  SaveNVRAM(Model3);
 
   // Stop the streaming session before the encoder (superAA) and the audio sender go away
   s_session.Stop();
@@ -3661,15 +3302,6 @@ int Supermodel(const Game &game, ROMSet *rom_set, IEmulator *Model3, CInputs *In
 
     {
       printf("[RELAUNCH] Game quit detected, relaunching...\n");
-#ifdef _WIN32
-      // 11/23: let go of "one client per PC" first, or the new process finds it still held and refuses to start
-      if (s_clientMutex)
-      {
-        CloseHandle(s_clientMutex);
-        s_clientMutex = nullptr;
-      }
-#endif
-
       char *argv[] = {
           (char *)"supermodel3",
           (char *)"--aaaaa", // ← e.g. Launcher startup flag
@@ -3777,8 +3409,9 @@ static const OwnSetting s_ownSettings[] =
   { "LifeUpGreen", "true", nullptr },
   { "PosterSwap", "true", nullptr },
   { "SBChars", "true", nullptr },
+  { "HPLow", "false", nullptr },
   { "SoloLink", "0", "One-cabinet link: 2-8 = P1 is you, P2-P8 are bots that join by themselves (0 = off)" },
-  { "SoloContinue", "true", "A beaten bot continues (1) or leaves the game (0)" },
+  { "BotContinue", "true", "A beaten bot continues (1) or leaves the game (0)" },
   { "SoloChar2", "\"\"", "spike white linda tenshin gorn alberto hikaru fengli rudolf raphael kitty shenlong champ tsuka bullet clay junior akemi, empty = random" },
   { "SoloChar3", "\"\"", nullptr },
   { "SoloChar4", "\"\"", nullptr },
@@ -4447,10 +4080,7 @@ static void Help(void)
   puts("Core Options:");
   puts("  -ppc-frequency=<mhz>    PowerPC frequency (default varies by stepping)");
   puts("  -no-threads             Disable multi-threading entirely");
-  puts("  -host                   Open the netplay host screen");
   puts("  -set=<key>=<value>      Set any configuration key");
-  puts("  -dettest[=frames[,every[,start]]]  Determinism test: HOME (or frame <start>) starts it");
-  puts("  -dettest-verify         Replay the files of the last -dettest and compare");
   puts("  -gpu-multi-threaded     Run graphics rendering in separate thread [Default]");
   puts("  -no-gpu-thread          Run graphics rendering in main thread");
   puts("  -load-state=<file>      Load save state after starting");
@@ -4878,7 +4508,7 @@ static ParsedCommandLine ParseCommandLine(int argc, char **argv)
       }
       else if (arg.find("-set=") == 0)
       {
-        // -set=Key=Value: any config key (the host screen starts the game with its settings this way)
+        // -set=Key=Value: any config key (the launcher starts the game with its settings this way)
         const std::string kv = arg.substr(strlen("-set="));
         const size_t eq = kv.find('=');
         if (eq == std::string::npos || eq == 0)
@@ -4888,30 +4518,6 @@ static ParsedCommandLine ParseCommandLine(int argc, char **argv)
         }
         else
           cmd_line.config.Set(kv.substr(0, eq), kv.substr(eq + 1));
-      }
-      else if (arg == "-dettest-verify")
-      {
-        s_detTest.mode = DetTest::MODE_VERIFY;
-      }
-      else if (arg == "-dettest" || arg.find("-dettest=") == 0)
-      {
-        // -dettest[=frames[,every[,startFrame]]]  (startFrame 0 / none = when HOME is pressed)
-        s_detTest.mode = DetTest::MODE_TEST;
-        if (arg.size() > strlen("-dettest="))
-        {
-          int n[3] = { s_detTest.frames, s_detTest.every, s_detTest.startFrame };
-          if (sscanf(arg.c_str() + strlen("-dettest="), "%d,%d,%d", &n[0], &n[1], &n[2]) < 1 || n[0] < 1 || n[0] > 216000 || n[1] < 1 || n[2] < 0)
-          {
-            ErrorLog("'-dettest' takes frames[,every[,startFrame]] (frames 1-216000).");
-            cmd_line.error = true;
-          }
-          else
-          {
-            s_detTest.frames = n[0];
-            s_detTest.every = n[1];
-            s_detTest.startFrame = n[2];
-          }
-        }
       }
       else if (arg == "-play" || arg.find("-play=") == 0)
       {
@@ -5035,9 +4641,8 @@ static void SaveWindowPosToINI(bool place)
   if (size) InfoLog("Window size saved: %d x %d", w, h);
 }
 
-// 12/29 (owner): a game starts only with a Discord login. The login saved in this folder (the lobby's / the host screen's), else the
-// launcher's (PonMi/Config, one up from the cabinet's folder), else that of the host screen that started this program. Without one:
-// a box, then the browser. A build without Discord keys (Stream/Secrets.h) cannot log in, so it starts no game (owner)
+// 12/29 (owner): a game starts only with a Discord login. The login saved in this folder (the lobby's), else the
+// launcher's (PonMi/Config, one up from the cabinet's folder). Without one: a box, then the browser. A build without Discord keys (Stream/Secrets.h) cannot log in, so it starts no game (owner)
 static bool RequireDiscordLogin(bool ask)
 {
   using DiscordAuth::State;
@@ -5054,15 +4659,12 @@ static bool RequireDiscordLogin(bool ask)
   const auto have = []() { return DiscordAuth::GetState() == State::LoggedIn; };
   if (have())
     return true;
-  char host[MAX_PATH] = {};
-  GetEnvironmentVariableA("PONMI_LOGIN_FILE", host, MAX_PATH);
-  for (const char *file : { "../Config/DiscordLogin.ini", (const char *) host })
-    if (*file && std::ifstream(file).good())
-    {
-      DiscordAuth::SetLoginFile(file);
-      if (have())
-        return true;
-    }
+  if (std::ifstream("../Config/DiscordLogin.ini").good())
+  {
+    DiscordAuth::SetLoginFile("../Config/DiscordLogin.ini");
+    if (have())
+      return true;
+  }
   DiscordAuth::SetLoginFile("Config/DiscordLogin.ini");
   std::string why;
   while (ask)
@@ -5200,19 +4802,6 @@ int main(int argc, char **argv)
       s_lobbyAtStart = true;
       continue;
     }
-    // Netplay step 2: "-host" = the host screen (the launcher inside Supermodel)
-    if (i > 0 && strcmp(argv[i], "-host") == 0)
-    {
-      s_hostAtStart = true;
-      continue;
-    }
-    // 12/15 (owner): "-spikehost" = the Spikeout FE link host screen (the same screen, its Spikeout mode)
-    if (i > 0 && strcmp(argv[i], "-spikehost") == 0)
-    {
-      s_hostAtStart = true;
-      s_spikeHostAtStart = true;
-      continue;
-    }
     const char *optJoin = "-netlink-test-join=";
     if (i > 0 && strncmp(argv[i], optJoin, strlen(optJoin)) == 0)
     {
@@ -5294,84 +4883,21 @@ int main(int argc, char **argv)
       RelaunchHidden(argc, argv);
     }
 
-#ifdef _WIN32
-    // 11/16 (owner): only one client per PC. A start without a ROM (settings GUI -> lobby -> stream client) takes a
-    // named mutex; servers started by the launcher with a ROM never get here, so they stay multi-instance.
-    // Checked after the HideCMD relaunch (the first process exits there). (Distribution build: a player must not take
-    // several slots.) (11/24 ini Admin = 1 lifted it; removed 11/26, owner.)
-    // 12/26 (owner): the host screens may run several times too (one per PC until now)
-    if (false)   // 12/18 (owner): a start without a ROM may run several times too (the "one client per PC" below is off)
-    {
-      // 11/23: a client that has just closed (and started us again: back to the lobby) may still hold it for a
-      // moment while it exits - look again for up to 3 s before saying another client runs
-      HANDLE clientMutex = nullptr;
-      for (int tries = 0; ; tries++)
-      {
-        clientMutex = CreateMutexA(nullptr, FALSE, "Local\\SupermodelPonMi_StreamClient");
-        if (!(clientMutex && GetLastError() == ERROR_ALREADY_EXISTS) || tries >= 30)
-          break;
-        CloseHandle(clientMutex);
-        clientMutex = nullptr;
-        Sleep(100);
-      }
-      if (clientMutex && GetLastError() == ERROR_ALREADY_EXISTS)
-      {
-        HWND other = FindWindowA(nullptr, "Supermodel-PonMi-Edition");
-        if (other)
-        {
-          ShowWindow(other, SW_RESTORE);
-          SetForegroundWindow(other);
-        }
-        MessageBoxA(nullptr, "Supermodel (client / lobby) is already running on this PC.\nOnly one client can run at a time.",
-                    "Supermodel", MB_OK | MB_ICONINFORMATION);
-        CloseHandle(clientMutex);
-        return 0;
-      }
-      // the handle stays open while this process runs (Windows closes it on exit; 11/23 netlink: or just before
-      // this process starts the lobby again)
-      s_clientMutex = clientMutex;
-    }
-#endif
-    if (s_hostAtStart)
-      HostScreen::Open(s_spikeHostAtStart); // netplay step 2: -host (12/15: -spikehost)
-    else if (!s_netlinkLobbyMessage.empty())
+    if (!s_netlinkLobbyMessage.empty())
       Lobby::Open(s_netlinkLobbyMessage);   // 11/23 netlink: back from a NETLINK game, with why
     else if (s_lobbyAtStart)
       Lobby::Open();                        // 11/24: -lobby
 
     // Streaming (P5): GUI -> (spikeofe) lobby -> stream client -> back to the lobby, until a ROM is
-    // launched (normal play, or "skip" in the lobby) or the GUI is closed.
+    // launched (normal play) or the GUI is closed.
     for (;;)
     {
       cmd_line.rom_files = RunGUI(s_configFilePath, fConfig2);
-      HostScreen::Close();   // (the window was closed: stop the hosted game too)
       StreamConnectRequest &request = Lobby::Request();
       if (!request.requested)
         break;
       StreamConnectRequest req = request;
       request.requested = false;
-      // Netplay step 2: a seat of a one-cabinet game - the GUI returned that game's ROM; run it as the seat's client
-      // (main joins the seat's room and the host's game data once the ROM is loaded)
-      if (req.netplay)
-      {
-        if (cmd_line.rom_files.empty())
-        {
-          Lobby::Open("This seat plays from your own ROM: " + req.game + ".zip was not found.");
-          continue;
-        }
-        cmd_line.config.Set("NetplayConnect", req.host + ":" + std::to_string(Netplay::kDefaultPort));
-        cmd_line.config.Set("NetplaySeat", std::to_string(req.watch ? 0 : req.slot));   // WATCH: seat 0 = a spectator
-        // (started from a folder that is also a host node, the ini may have a host role: not here)
-        for (const char *off : { "NetplayHost", "Streaming", "NetlinkServe", "NetlinkWatchPort", "SatelliteClone", "AIPlayer" })
-          cmd_line.config.Set(off, std::string("0"));
-        cmd_line.config.Set("NetlinkConnect", std::string());
-        cmd_line.config.Set("SatelliteConnect", std::string());
-        s_netplayRoom = !req.watch;             // (a spectator is in no room: an entry ticket to the game data itself)
-        s_netplayRoomName = req.name;
-        s_netplayRoomPassword = req.password;   // (in memory only)
-        s_netlinkFromLobby = true;              // back to the lobby when the game ends
-        break;
-      }
       // 11/23 netlink: a NETLINK slot - the GUI returned the game's ROM; run it as that slot's clone
       if (req.netlink)
       {
@@ -5574,15 +5100,43 @@ int main(int argc, char **argv)
   // only: the ini keeps its values.
   if (cmd_line.config_inputs && !rom_specified)
   {
-    for (const char *key : { "Streaming", "NetlinkServe", "SatelliteClone", "NetlinkWatchPort", "NetplayHost", "AIPlayer", "Headless", "StartMinimized" })
+    for (const char *key : { "Streaming", "NetlinkServe", "SatelliteClone", "NetlinkWatchPort", "AIPlayer", "Headless", "StartMinimized" })
       s_runtime_config.Set(key, 0);
-    for (const char *key : { "NetlinkConnect", "SatelliteConnect", "NetplayConnect" })
+    for (const char *key : { "NetlinkConnect", "SatelliteConnect" })
       s_runtime_config.Set(key, std::string());
+  }
+  // 12/30 (owner: "separate the patches from the emulator, and it runs without them too"): spkpatch.pak (Model3/SpkPatch.h). Without it
+  // the game is the original: up to 4 players, its own characters, none of the options that stand on the patches. Runtime only
+  // 12/30 (owner: "a pak made by others must not start"): one that is there but was not made on this PC, or is damaged, stops here
+  const auto pakRefused = [](const char *name, const std::string &why)
+  {
+    const std::string text = std::string(name) + " cannot be used: " + why + ".\n\nMake it again on this PC, or take it out of the ROM folder.";
+    ErrorLog("%s cannot be used: %s. Make it again on this PC, or take it out of the ROM folder.", name, why.c_str());
+#ifdef _WIN32
+    HANDLE one = CreateMutexA(nullptr, TRUE, "Supermodel3-PonMi pak refused");   // several cabinets start at once: one box is enough
+    if (one && GetLastError() != ERROR_ALREADY_EXISTS)
+      MessageBoxA(nullptr, text.c_str(), "Supermodel", MB_OK | MB_ICONERROR | MB_SETFOREGROUND);
+    if (one) CloseHandle(one);
+#endif
+    return 1;
+  };
+  std::string pakWhy;
+  const Pak::Result patchPak = rom_specified && game.name == "spikeofe" ? SpkPatch::Open(*cmd_line.rom_files.begin(), pakWhy) : Pak::Result::Ok;
+  if (patchPak == Pak::Result::Bad)
+    return pakRefused("spkpatch.pak", pakWhy);
+  if (patchPak == Pak::Result::Missing)
+  {
+    printf("[SpkPatch] no spkpatch.pak: the original game, without the 8-player patches\n");
+    for (const char *key : { "Spikeout8Link", "Spikeout8Players", "SoloLink", "SBChars", "ArenaTest", "FriendlyAttack" })
+      s_runtime_config.Set(key, std::string("0"));
   }
   // the new characters' data, sbchars.pak (Model3/SBPack.h): without it the game has its own four
   if (rom_specified && game.name == "spikeofe" && s_runtime_config["SBChars"].ValueAsDefault<bool>(true))
   {
-    if (!SBChars::OpenPack(*cmd_line.rom_files.begin()))
+    const Pak::Result charsPak = SBChars::OpenPack(*cmd_line.rom_files.begin(), pakWhy);
+    if (charsPak == Pak::Result::Bad)
+      return pakRefused("sbchars.pak", pakWhy);
+    if (charsPak == Pak::Result::Missing)
       s_runtime_config.Set("SBChars", std::string("0"));
   }
   if (s_slotChosenTick)
@@ -5658,8 +5212,6 @@ int main(int argc, char **argv)
   else if (selectedInputSystem == "none")
     selectedInputSystem = "sdl";   // 11/24: NONE only means something on a STREAM / NETLINK slot (an old launcher's ini)
 
-  s_sharedNode = s_runtime_config["SharedNode"].ValueAsDefault<int>(0);
-
   // 12/27 SoloLink = 2-8: this cabinet alone is a link, P2-P8 are bots. A real link (Network = 1) and a netlink / satellite
   // client go before it. Runtime only: the ini keeps what it has.
   {
@@ -5672,14 +5224,6 @@ int main(int argc, char **argv)
       s_runtime_config.Set("SimulateNet", true);
       s_runtime_config.Set("Spikeout8Link", true);
       s_runtime_config.Set("Spikeout8Players", true);
-    }
-    else if (n >= 3 && n <= 8 && game.name == "spikeofe" && s_runtime_config["Network"].ValueAs<bool>()
-             && s_runtime_config["SoloNodes"].ValueAsDefault<int>(0) >= 2 && s_runtime_config["SoloNodes"].ValueAsDefault<int>(0) < n
-             && !s_runtime_config["SatelliteClone"].ValueAsDefault<bool>(false))
-    {
-      s_runtime_config.Set("SimulateNet", true);
-      // node 1 of a real link of SoloNodes cabinets, with bots behind them up to SoloLink (the host screen starts it so)
-      printf("SoloLink: %d cabinets linked, bots up to %d.\n", s_runtime_config["SoloNodes"].ValueAsDefault<int>(0), n);
     }
     else
     {
@@ -5708,7 +5252,7 @@ int main(int argc, char **argv)
         parts.emplace_back(r.second.data.get(), r.second.size);
       if (nlClient)
         NetlinkTime("ROM loaded, hashing the exe and the ROM");
-      NetlinkSetIdentity(game.name, parts, SBChars::g_pack.Id());
+      NetlinkSetIdentity(game.name, parts, SBChars::g_pack.Id(), game.name == "spikeofe" ? SpkPatch::Id() : std::string("0"));
       if (nlClient)
         NetlinkTime("exe and ROM hashed");
     }
@@ -5891,71 +5435,6 @@ int main(int argc, char **argv)
     ErrorLog("Unable to initalize inputs.\n");
     exitCode = 1;
     goto Exit;
-  }
-  // Netplay step 2 (Netplay/Netplay.h): who we are and the game's controls, for a host (NetplayHost = 1) and for a
-  // seat's client (NetplayConnect = host[:port], NetplaySeat = 1 / 2). The client joins here, before the game is
-  // made: the host's settings (CPU frequency and so on) go over ours.
-  {
-    const bool npHost = s_runtime_config["NetplayHost"].ValueAsDefault<bool>(false);
-    const std::string npJoin = s_runtime_config["NetplayConnect"].ValueAsDefault<std::string>("");
-    if (npHost || !npJoin.empty())
-    {
-      std::vector<std::pair<const uint8_t *, size_t>> parts;
-      for (const auto &r : rom_set.rom_by_region)
-        parts.emplace_back(r.second.data.get(), r.second.size);
-      Netplay::SetIdentity(game.name, parts);
-      Netplay::SetInputs(Inputs, game.inputs);
-    }
-    if (!npJoin.empty())
-    {
-      const size_t colon = npJoin.rfind(':');
-      const std::string host = colon == std::string::npos ? npJoin : npJoin.substr(0, colon);
-      const int port = colon == std::string::npos ? Netplay::kDefaultPort : atoi(npJoin.c_str() + colon + 1);
-      const int seat = s_runtime_config["NetplaySeat"].ValueAsDefault<int>(1);
-      std::string name = s_netplayRoom ? s_netplayRoomName : s_runtime_config["PlayerName"].ValueAsDefault<std::string>("player");
-      if (name.empty())
-        name = "player";
-      std::vector<std::pair<std::string, std::string>> kv;
-      std::string why;
-      printf("[Netplay] Client: joining %s, %s\n", npJoin.c_str(), seat ? ("seat " + std::to_string(seat)).c_str() : "as a spectator");
-      // a spectator over the internet: the host asks for an entry ticket (Discord login) for its nonce
-      if (seat == 0)
-        Netplay::ClientSetTicket([](const std::string &hostIp, uint32_t nonce, std::string &ticket, std::string &why) {
-          std::string token, payload, sig;
-          if (DiscordAuth::GetAccessToken(token) && !token.empty() && token.size() <= 256)
-          {
-            const Ticket::Fetch f = Ticket::Request(token, hostIp, StreamProto::kWatchTicketSlot, nonce, payload, sig);
-            if (f != Ticket::Fetch::Ok)
-            {
-              why = f == Ticket::Fetch::LoginInvalid ? "your Discord login is no longer valid: log in again at the top of the lobby" :
-                    f == Ticket::Fetch::NotMember ? "your Discord account is not a member of the server" :
-                    "the entry-ticket server did not answer, please try again";
-              return false;
-            }
-          }
-          ticket = sig + payload;   // (nothing: not logged in - the host says so)
-          return true;
-        });
-      // From the lobby: into the seat's room first (Discord entry ticket / room password), then the game data with
-      // our session key. Without the lobby (a test): only from the host's own network.
-      uint32_t roomKey = 0;
-      bool joined = !s_netplayRoom || NetlinkRoomJoin(host, seat, name, s_netplayRoomPassword, roomKey, why);
-      s_netplayRoomPassword.clear();
-      joined = joined && Netplay::ClientConnect(host, port, seat, name, roomKey, 15000, kv, why);
-      if (!joined)
-      {
-        ErrorLog("Netplay: cannot join the host %s: %s", npJoin.c_str(), why.c_str());
-        s_netlinkLeave = why;   // (from the lobby: back there, with why)
-        exitCode = s_netlinkFromLobby ? 0 : 1;
-        goto Exit;
-      }
-      for (const auto &p : kv)
-      {
-        s_runtime_config.Set(p.first, p.second);
-        InfoLog("Netplay: host setting %s = %s", p.first.c_str(), p.second.c_str());
-      }
-      s_netplayClient = true;
-    }
   }
   if (!cmd_line.replay_play_file.empty())
   {

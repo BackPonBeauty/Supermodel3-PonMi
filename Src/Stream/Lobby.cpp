@@ -85,15 +85,6 @@ namespace Lobby
     return have;
   }
 
-  // Netplay step 2: the ROM of another game, next to Spikeout's in the ROM folder
-  static bool HaveRomOf(const std::string &game)
-  {
-    if (s_romFile.empty() || game.empty() || game.find_first_of("/\\:.") != std::string::npos)
-      return false;
-    std::error_code ec;
-    return std::filesystem::is_regular_file(std::filesystem::u8path(s_romFile).parent_path() / (game + ".zip"), ec);
-  }
-
   static std::string NoRomText()
   {
     return "NETLINK NEEDS THE ROM: " + (s_romFile.empty() ? std::string("Roms\\spikeofe.zip") : s_romFile) + " WAS NOT FOUND.";
@@ -176,7 +167,7 @@ namespace Lobby
     s_watchOk = watch;
   }
 
-  // Background: sign in once, then read /hosts every 10 s (or on REFRESH) while the lobby is open.
+  // Background: sign in (with the Discord login), then read /hosts every 10 s (or on REFRESH) while the lobby is open.
   static void ListThread()
   {
     std::string ext = FirebaseMatchingCpp::GetExternalIp();
@@ -188,26 +179,22 @@ namespace Lobby
     }
     FirebaseMatchingCpp fb;
     bool signedIn = false;
+    bool waitLogin = false;
     uint64_t last = 0;
     for (;;)
     {
       uint64_t now = GetTickCount64();
+      if (waitLogin && DiscordAuth::GetState() == DiscordAuth::State::LoggedIn)   // just logged in: read the list at once
+      {
+        waitLogin = false;
+        s_refresh = true;
+      }
       if (!s_open.load() || !(s_refresh.exchange(false) || now - last >= 10000))
       {
         Sleep(100);
         continue;
       }
       last = now;
-      if (!signedIn)
-      {
-        SetListStatus("Signing in to the lobby...");
-        signedIn = fb.Initialize();
-        if (!signedIn)
-        {
-          SetListStatus("Lobby unavailable (Firebase sign-in failed). Direct connection still works.");
-          continue;
-        }
-      }
       // 11/16: newest build published by the owner (/main5). Older than that -> no connecting (update first).
       long long newest = 0;
       std::string url;
@@ -217,6 +204,28 @@ namespace Lobby
         s_newestBuild = newest;
         s_updateUrl = url.empty() ? StreamVersion::kDefaultDownloadUrl : url;
         s_updateRequired = newest > StreamVersion::kBuild;
+      }
+      // 12/30 (owner): the host list only with a Discord login (the pass for it comes from the entry-ticket server)
+      if (DiscordAuth::GetState() != DiscordAuth::State::LoggedIn)
+      {
+        signedIn = false;
+        {
+          std::lock_guard<std::mutex> lock(s_listLock);
+          s_hosts.clear();
+        }
+        SetListStatus("Log in to Discord to see the hosts.");
+        waitLogin = true;
+        continue;
+      }
+      if (!signedIn)
+      {
+        SetListStatus("Signing in to the lobby...");
+        signedIn = fb.Initialize();
+        if (!signedIn)
+        {
+          SetListStatus("Lobby unavailable (the login could not be checked). Direct connection still works.");
+          continue;
+        }
       }
       std::vector<LobbyHostCpp> hosts;
       bool ok = fb.FetchHosts(hosts);
@@ -646,21 +655,8 @@ namespace Lobby
                   s_pickLocked = h.locked;
                   s_pickOpenRequest = true;
                 }
-                // Netplay step 2: a NETLINK slot of another game than Spikeout is a seat of a one-cabinet game
-                req.game = h.gametitle;
-                req.netplay = sl.netlink && !sl.remote && !h.gametitle.empty() && h.gametitle != "spikeofe";
                 if (sl.remote)
                   ;   // (the box asks)
-                else if (req.netplay && !HaveRomOf(req.game))
-                  s_message = "THIS SEAT PLAYS FROM YOUR OWN ROM: " + req.game + ".zip WAS NOT FOUND IN THE ROM FOLDER.";
-                else if (req.netplay && h.locked)
-                  AskPassword(req, false);
-                else if (req.netplay)
-                {
-                  s_request = req;
-                  s_request.requested = true;
-                  result = Action::Connect;
-                }
                 else if (sl.netlink && !HaveRom())
                   s_message = NoRomText();
                 else if (h.locked)
@@ -707,11 +703,7 @@ namespace Lobby
               ImGui::PushID((int) (i * 16 + 9));
               if (PonUI::Button("WATCH", ImVec2(watchW, ImGui::GetFrameHeight()), PonUI::Kind::Primary, !updateRequired) && !updateRequired)
               {
-                // (netplay: a host of a one-cabinet game is watched from that game's ROM, as a spectator of its game data)
-                const bool npGame = !h.gametitle.empty() && h.gametitle != "spikeofe";
-                if (npGame && !HaveRomOf(h.gametitle))
-                  s_message = "WATCHING NEEDS THE ROM: " + h.gametitle + ".zip WAS NOT FOUND IN THE ROM FOLDER.";
-                else if (!npGame && !HaveRom())
+                if (!HaveRom())
                   s_message = "WATCHING NEEDS THE ROM: " + (s_romFile.empty() ? std::string("Roms\\spikeofe.zip") : s_romFile) + " WAS NOT FOUND.";
                 else
                 {
@@ -721,8 +713,6 @@ namespace Lobby
                   req.serverName = shownName;
                   req.netlink = true;
                   req.watch = true;
-                  req.netplay = npGame;
-                  req.game = h.gametitle;
                   s_request = req;
                   s_request.requested = true;
                   result = Action::Connect;
@@ -751,7 +741,7 @@ namespace Lobby
       if (footY > ImGui::GetCursorPosY())
         ImGui::SetCursorPosY(footY);
     }
-    // 11/24 (owner): SKIP (PLAY LOCALLY) removed - the lobby only joins hosts (Action::Skip is no longer returned)
+    // 11/24 (owner): SKIP (PLAY LOCALLY) removed - the lobby only joins hosts
     // 11/24 (owner): BACK -> EXIT, closes the program (was: back to the settings screen)
     if (PonUI::Button("EXIT", ImVec2(140.0f * scale, btnH), PonUI::Kind::Stop))
     {

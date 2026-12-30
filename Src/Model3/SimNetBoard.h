@@ -129,11 +129,6 @@ private:
 	// 11/20 satellite clone (Stream/Satellite.h): no sockets of our own, the relay's copy of 08 -> 01 feeds us
 	bool m_clone = false;
 	int m_solo = 0;				// 12/27 SoloLink: the number of players linked in this program alone
-	// 12/27 (owner: clients too): a real ring of m_ring cabinets, and node 1 makes the blocks of the nodes behind them (bots) and
-	// sends them along with its own. m_numMachines = all of them, as the game sees it.
-	int m_fillTo = 0;			// node 1: SoloLink while SoloNodes real cabinets are linked, else 0
-	int m_ring = 0;				// the real cabinets (= m_numMachines without such bots)
-	void RingWithBots(void);
 	int m_cloneFixed = 0;		// ini SatelliteNode: 1..8 = always follow that node, 0 = the games in the link
 	int m_cloneInterval = 600;	// frames before moving on to the next node of the same game
 	int m_cloneTimer = 0;

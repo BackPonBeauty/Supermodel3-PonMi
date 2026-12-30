@@ -167,12 +167,6 @@ void SessionServer::Stop()
   }
 }
 
-std::string SessionServer::GetPlayerName()
-{
-  std::lock_guard<std::mutex> lock(m_lock);
-  return m_playerName;
-}
-
 // ---------------------------------------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------------------------------------
@@ -199,12 +193,6 @@ bool SessionServer::IsLocalOrPrivate(const sockaddr_in &addr)
 bool SessionServer::FromClient(const sockaddr_in &from, uint32_t key)
 {
   return m_connected.load() && key == m_key && from.sin_addr.s_addr == m_clientAddr.sin_addr.s_addr;
-}
-
-bool SessionServer::IsSessionOf(const sockaddr_in &from, uint32_t key)
-{
-  std::lock_guard<std::mutex> lock(m_lock);
-  return FromClient(from, key);
 }
 
 bool SessionServer::ValidateMediaHello(const char *buf, int len, const sockaddr_in &from)

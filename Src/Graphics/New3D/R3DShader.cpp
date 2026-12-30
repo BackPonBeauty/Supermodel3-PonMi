@@ -18,6 +18,7 @@
  ** with Supermodel.  If not, see <http://www.gnu.org/licenses/>.
  **/
 
+#include <algorithm>
 #include "R3DShader.h"
 #include "R3DEffects.h"
 #include "R3DShaderQuads.h"
@@ -215,6 +216,7 @@ bool R3DShader::LoadShader(const char* vertexShader, const char* fragmentShader)
 	m_locRoofUp				= glGetUniformLocation(m_shaderProgram, "roofUp");
 	m_locRoofShade			= glGetUniformLocation(m_shaderProgram, "roofShade");
 	m_locOvalShadow			= glGetUniformLocation(m_shaderProgram, "ovalShadow");
+	m_locPaintedShadow		= glGetUniformLocation(m_shaderProgram, "paintedShadow");
 
 	// always its own unit: two kinds of samplers on one unit make every draw call fail, even with the shadows off
 	glUseProgram(m_shaderProgram);
@@ -478,12 +480,20 @@ void R3DShader::SetShadow(float strength, const float *mat, const float *sun)
 	}
 }
 
-void R3DShader::SetRoof(float strength, float margin, const float *mat, const float *up)
+void R3DShader::SetRoof(float strength, float margin, bool everywhere, const float *mat, const float *up)
 {
-	glUniform2f(m_locRoofShade, strength, margin);
+	glUniform3f(m_locRoofShade, strength, margin, everywhere ? 1.0f : 0.0f);
 	if (strength > 0.0f) {
 		glUniformMatrix4fv(m_locRoofMat, 1, GL_FALSE, mat);
 		glUniform3fv(m_locRoofUp, 1, up);
+	}
+}
+
+void R3DShader::SetPaintedShadow(const float painted[3])
+{
+	if (m_dirtyMesh || painted[0] != m_paintedShadow[0] || painted[1] != m_paintedShadow[1] || painted[2] != m_paintedShadow[2]) {
+		glUniform3fv(m_locPaintedShadow, 1, painted);
+		std::copy(painted, painted + 3, m_paintedShadow);
 	}
 }
 

@@ -21,7 +21,6 @@
 #include "../Src/Inputs/Inputs.h"
 #include "Main.h"
 #include "Stream/Lobby.h"
-#include "Stream/HostScreen.h"
 #include "Stream/Version.h"
 #include "Font01.h"
 #include "PonUI.h"
@@ -61,7 +60,7 @@ static char bufPosX[16] = "0";
 static char bufPosY[16] = "0";
 static char bufPortIn[64] = "";
 static char bufPortOut[64] = "";
-static bool s_launchFromLobby = false;   // 11/24: the launch came from the lobby (SKIP / a NETLINK slot): Spikeout's ROM
+static bool s_launchFromLobby = false;   // 11/24: the launch came from the lobby (a NETLINK slot): Spikeout's ROM
 static char bufAddressOut[256] = "";
 static bool scrollToSelected = true;
 
@@ -198,19 +197,6 @@ void ClosePreviewWindow()
 }
 
 // --- Startup Logic ---
-// Streaming (P5): name of the selected game (the lobby opens only for spikeofe)
-static std::string GetSelectedGameName(int selectedGame, const std::map<std::string, Game> &games)
-{
-    int index = 0;
-    for (auto &pair : games)
-    {
-        if (index == selectedGame)
-            return pair.second.name;
-        index++;
-    }
-    return "";
-}
-
 static std::string GetRomPath(int selectedGame, const std::map<std::string, Game> &games, Util::Config::Node &config)
 {
     if (selectedGame >= 0)
@@ -1636,45 +1622,6 @@ void GUI(ImGuiIO &io, Util::Config::Node &config,
             }
         }
         ImGui::SameLine(0, spacing);
-        // 12/15 (owner): the online lobby from the settings screen too (before, only a start with -lobby opened it);
-        // it replaces this screen until a host's seat / slot is chosen or its EXIT is pressed
-        if (PonUI::Button("LOBBY", ImVec2(140.0f * scale, btnHeight), PonUI::Kind::Go))
-        {
-            saveSettings = true;
-            Lobby::Open();
-        }
-        ImGui::SameLine(0, spacing);
-#ifdef _WIN32
-        // 12/15 (owner): the host screen from here too. It is started as its own process with -host (and this one
-        // closes), as a start with -host is: this settings screen holds the one-client-per-PC lock, and a host
-        // screen opened in it would keep that lock, so no lobby client could run on the host PC beside it.
-        // 12/27 (owner): no SPIKEOUT HOST button any more; its screen still opens with a start with -spikehost
-        const char *hostArg = nullptr;
-        if (PonUI::Button("HOST", ImVec2(140.0f * scale, btnHeight), PonUI::Kind::Go))
-            hostArg = " -host";
-        if (hostArg)
-        {
-            char exePath[MAX_PATH] = {};
-            if (GetModuleFileNameA(nullptr, exePath, MAX_PATH))
-            {
-                std::string cmd = std::string("\"") + exePath + "\"" + hostArg;
-                STARTUPINFOA si = {};
-                si.cb = sizeof(si);
-                PROCESS_INFORMATION pi = {};
-                if (CreateProcessA(nullptr, &cmd[0], nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi))
-                {
-                    CloseHandle(pi.hThread);
-                    CloseHandle(pi.hProcess);
-                    saveSettings = true;
-                    exitLaunch = false;
-                    exit = true;
-                }
-                else
-                    printf("[HOST] Could not start the host screen (error %lu)\n", (unsigned long) GetLastError());
-            }
-        }
-        ImGui::SameLine(0, spacing);
-#endif
         // std::string Dir = config["Dir"].ValueAs<std::string>();
         //  --- Add ROM path setting area ---
         // 2. Folder selection button
@@ -2109,18 +2056,6 @@ std::vector<std::string> RunGUI(const std::string &configPath, Util::Config::Nod
         ImGui_ImplSDL2_NewFrame();
         ImGui::NewFrame();
 
-        // Netplay step 2: the host screen (-host) replaces the settings screen while it is open
-        if (HostScreen::IsOpen())
-        {
-            HostScreen::SetGames(games, s_Dir);
-            if (HostScreen::Draw(1.0f) == HostScreen::Action::Exit)
-            {
-                HostScreen::Close();
-                exitLaunch = false;
-                exit = true;
-            }
-        }
-        else
         // Streaming (P5): the lobby replaces the settings screen while it is open
         if (Lobby::IsOpen())
         {
@@ -2133,13 +2068,6 @@ std::vector<std::string> RunGUI(const std::string &configPath, Util::Config::Nod
                 // (Main joins as that slot's clone)
                 exitLaunch = Lobby::Request().netlink;
                 s_launchFromLobby = exitLaunch;
-                exit = true;
-            }
-            else if (action == Lobby::Action::Skip)
-            {
-                Lobby::Close();
-                exitLaunch = true;      // CL-02b: the normal local spikeofe
-                s_launchFromLobby = true;
                 exit = true;
             }
             else if (action == Lobby::Action::Back)
@@ -2181,7 +2109,7 @@ std::vector<std::string> RunGUI(const std::string &configPath, Util::Config::Nod
     // Return ROM path on LAUNCH button click
     if (exitLaunch)
     {
-        // Get default ROM path. 11/24: from the lobby (SKIP, a NETLINK slot) it is always Spikeout's ROM, whatever
+        // Get default ROM path. 11/24: from the lobby (a NETLINK slot) it is always Spikeout's ROM, whatever
         // game the list has chosen (the lobby can be opened at start with -lobby, before any choice)
         int romGame = selectedGame;
         if (s_launchFromLobby)
@@ -2189,8 +2117,7 @@ std::vector<std::string> RunGUI(const std::string &configPath, Util::Config::Nod
             int idx = 0;
             for (auto const &pair : games)
             {
-                // (netplay step 2: a seat of a one-cabinet game - that game's ROM)
-                if (pair.second.name == (Lobby::Request().requested && Lobby::Request().netplay ? Lobby::Request().game : std::string("spikeofe")))
+                if (pair.second.name == "spikeofe")
                 {
                     romGame = idx;
                     break;

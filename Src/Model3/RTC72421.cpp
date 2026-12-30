@@ -35,8 +35,6 @@
 
 #include <ctime>
 #include "Supermodel.h"
-#include "Netplay/DetTest.h"
-#include "Netplay/Netplay.h"
 
 
 /******************************************************************************
@@ -49,14 +47,10 @@ UINT8 CRTC72421::ReadRegister(unsigned reg)
 	time_t currentTime;
 	static struct tm *Time;
 
-	// Netplay (and its determinism test): a clock that depends only on the frame number, the same on every PC
-	// (it is local time already: read with gmtime)
-	const bool netClock = DetTest::Clock(&currentTime) || Netplay::Clock(&currentTime);
-	if (!netClock)
-		time(&currentTime);
+	time(&currentTime);
 	if (currentTime != oldTime || !Time)
 	{
-		Time = netClock ? gmtime(&currentTime) : localtime(&currentTime);
+		Time = localtime(&currentTime);
 		oldTime = currentTime;
 	}
 

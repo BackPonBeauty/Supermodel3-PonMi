@@ -12,7 +12,8 @@
 #include "Stream/Secrets.h"
 #include "Stream/MiniJson.h"
 #include "Stream/Http.h"
-#include "Stream/StreamDpapi.h"
+#include "Stream/DiscordAuth.h"
+#include "Stream/Ticket.h"
 #include <winhttp.h>
 #include <sstream>
 #include <ctime>
@@ -118,7 +119,7 @@ std::string FirebaseMatchingCpp::Token()
 }
 
 // ---------------------------------------------------------------------------
-// Initialization (Anonymous Auth)
+// Initialization
 // ---------------------------------------------------------------------------
 bool FirebaseMatchingCpp::Initialize(FirebaseStatusCallback statusCb)
 {
@@ -134,39 +135,12 @@ bool FirebaseMatchingCpp::Initialize(FirebaseStatusCallback statusCb)
         return false;
     }
 
-    // 11/16: a host slot keeps its Firebase session (DPAPI-encrypted file) so that, started again (also after a
-    // crash), it is the same anonymous user and may write its own slot again (the rules allow only the owner).
-    bool resumed = false;
-    std::string saved;
-    if (!m_sessionFile.empty() && StreamDpapi::ReadFile(m_sessionFile.c_str(), saved))
-    {
-        std::string uid, refresh;
-        size_t p = 0;
-        while (p < saved.size())
-        {
-            size_t nl = saved.find('\n', p);
-            std::string line = saved.substr(p, nl == std::string::npos ? std::string::npos : nl - p);
-            p = (nl == std::string::npos) ? saved.size() : nl + 1;
-            if (line.compare(0, 4, "uid=") == 0) uid = line.substr(4);
-            else if (line.compare(0, 8, "refresh=") == 0) refresh = line.substr(8);
-        }
-        if (!uid.empty() && !refresh.empty())
-        {
-            {
-                std::lock_guard<std::mutex> lock(m_tokenLock);
-                m_uid = uid;
-                m_refreshToken = refresh;
-            }
-            resumed = RefreshIdToken();
-        }
-    }
-    if (!resumed && !SignInAnonymously())
+    if (!SignIn())
     {
         if (m_statusCb)
             m_statusCb("Firebase: Fault");
         return false;
     }
-    SaveSession();
 
     m_initialized = true;
     if (m_statusCb)
@@ -175,78 +149,50 @@ bool FirebaseMatchingCpp::Initialize(FirebaseStatusCallback statusCb)
 }
 
 // ---------------------------------------------------------------------------
-// Firebase Auth Anonymous Sign-In
+// Sign-in (12/30, owner): with a pass from the entry-ticket server, which checks the Discord login. The web API key alone
+// opens nothing: the database rules want the pass's claims, and those are good for one hour. The uid (the owner of the
+// slots) is the same for the same Discord user, so a restarted server may write its own slot again.
 // ---------------------------------------------------------------------------
-bool FirebaseMatchingCpp::SignInAnonymously()
+bool FirebaseMatchingCpp::SignIn()
 {
-    // POST https://identitytoolkit.googleapis.com/v1/accounts:signUp?key=API_KEY
-    std::string path = "/v1/accounts:signUp?key=";
-    path += StreamSecrets::Get().firebaseApiKey;
-
-    std::string body = "{\"returnSecureToken\":true}";
-
-    std::string response = HttpPost(
-        L"identitytoolkit.googleapis.com",
-        std::wstring(path.begin(), path.end()),
-        body, true);
-
-    if (response.empty())
-        return false;
-
-    // 11/16: keep the uid (localId) and the refresh token too - the uid is the owner of this server's slots
-    MiniJson::Value v;
-    if (!MiniJson::Parse(response, v) || v.GetString("idToken").empty())
-        return false;
-    std::lock_guard<std::mutex> lock(m_tokenLock);
-    m_idToken = v.GetString("idToken");
-    m_refreshToken = v.GetString("refreshToken");
-    m_uid = v.GetString("localId");
-    return true;
-}
-
-// 11/16: a new ID token for the SAME anonymous user (signing up again would give a new uid, and the database
-// rules would then refuse writes to the slots this server owns).
-bool FirebaseMatchingCpp::RefreshIdToken()
-{
-    std::string refresh;
+    std::string discord, custom, uid;
+    if (!DiscordAuth::GetAccessToken(discord) || discord.empty())
     {
-        std::lock_guard<std::mutex> lock(m_tokenLock);
-        refresh = m_refreshToken;
+        printf("[Firebase] sign-in: no Discord login\n");
+        return false;
     }
-    if (refresh.empty())
+    if (Ticket::LobbyPass(discord, custom, uid) != Ticket::Fetch::Ok)
         return false;
     std::string body;
-    int st = StreamHttp::Request(L"securetoken.googleapis.com", L"POST",
-                                 "/v1/token?key=" + StreamSecrets::Get().firebaseApiKey,
-                                 "Content-Type: application/x-www-form-urlencoded\r\n",
-                                 "grant_type=refresh_token&refresh_token=" + StreamHttp::UrlEncode(refresh), &body);
+    int st = StreamHttp::Request(L"identitytoolkit.googleapis.com", L"POST",
+                                 "/v1/accounts:signInWithCustomToken?key=" + StreamSecrets::Get().firebaseApiKey,
+                                 "Content-Type: application/json\r\n",
+                                 "{\"token\":\"" + custom + "\",\"returnSecureToken\":true}", &body);
     MiniJson::Value v;
-    if (st != 200 || !MiniJson::Parse(body, v) || v.GetString("id_token").empty())
-        return false;
+    if (st != 200 || !MiniJson::Parse(body, v) || v.GetString("idToken").empty())
     {
-        std::lock_guard<std::mutex> lock(m_tokenLock);
-        m_idToken = v.GetString("id_token");
-        if (!v.GetString("refresh_token").empty())
-            m_refreshToken = v.GetString("refresh_token");
-        if (!v.GetString("user_id").empty())
-            m_uid = v.GetString("user_id");
+        printf("[Firebase] sign-in: HTTP %d\n", st);
+        return false;
     }
-    SaveSession();
+    std::lock_guard<std::mutex> lock(m_tokenLock);
+    m_idToken = v.GetString("idToken");
+    m_uid = uid;
+    m_signedInAt = GetTickCount64();
     return true;
 }
 
-void FirebaseMatchingCpp::SaveSession()
+// The pass lasts one hour: a new one after 30 minutes (if that fails, the old one is used on and it is tried again a minute later)
+void FirebaseMatchingCpp::KeepSignedIn()
 {
-    if (m_sessionFile.empty())
-        return;
-    std::string plain;
+    std::lock_guard<std::mutex> lock(m_signInLock);
+    const uint64_t now = GetTickCount64();
     {
-        std::lock_guard<std::mutex> lock(m_tokenLock);
-        if (m_uid.empty() || m_refreshToken.empty())
+        std::lock_guard<std::mutex> tokenLock(m_tokenLock);
+        if (now - m_signedInAt < 30 * 60 * 1000 || now - m_signInTriedAt < 60 * 1000)
             return;
-        plain = "uid=" + m_uid + "\nrefresh=" + m_refreshToken + "\n";
     }
-    StreamDpapi::WriteFile(m_sessionFile.c_str(), plain);
+    m_signInTriedAt = now;
+    printf("[Firebase] sign-in again: %s\n", SignIn() ? "ok" : "FAILED");
 }
 
 // ---------------------------------------------------------------------------
@@ -258,7 +204,7 @@ bool FirebaseMatchingCpp::RegisterHost(const std::string &externalIp,
                                        const std::string &gameTitle,
                                        const std::string &serverName)
 {
-    // 11/16: everything lives in this server's OWN slot (hosts/<ip>/slotN), with owner = our anonymous uid.
+    // 11/16: everything lives in this server's OWN slot (hosts/<ip>/slotN), with owner = our uid.
     // The database rules let only the owner write a slot (or anyone delete it once it is 10 minutes stale),
     // so other users cannot change or remove it. The lobby groups the slots of one <ip> into one host.
     // The timestamp is the server's clock ({".sv":"timestamp"}), the one the rules compare with.
@@ -565,7 +511,6 @@ extern std::string SpikeoutSessionSummary();   // Model3.cpp (11/17): "stage,are
 
 void FirebaseMatchingCpp::HeartbeatThread(std::string hostId, std::vector<int> slots)
 {
-    int heartbeatCount = 0;
     std::string sentSess = "?";
     while (m_heartbeatRunning.load())
     {
@@ -594,9 +539,7 @@ void FirebaseMatchingCpp::HeartbeatThread(std::string hostId, std::vector<int> s
         if (!m_heartbeatRunning.load())
             break;
 
-        // ID tokens expire after 1 hour: a new one every 30 minutes, for the same uid (11/16: refresh token)
-        if (++heartbeatCount % 15 == 0)
-            printf("[Firebase] token refresh %s\n", RefreshIdToken() ? "ok" : "FAILED");
+        KeepSignedIn();
 
         // timestamp of our own slot(s), server clock (the rules and the stale cleanup compare with it)
         for (int slot : slots)
@@ -929,6 +872,7 @@ bool FirebaseMatchingCpp::FetchHosts(std::vector<LobbyHostCpp> &out)
     out.clear();
     if (!m_initialized)
         return false;
+    KeepSignedIn();
     std::string path = "/hosts.json?auth=" + Token();
     std::string resp = HttpGet(StreamSecrets::FirebaseDbHost(), std::wstring(path.begin(), path.end()), Token());
     if (resp.empty())
@@ -941,6 +885,8 @@ bool FirebaseMatchingCpp::FetchHosts(std::vector<LobbyHostCpp> &out)
     }
     if (root.type != MiniJson::Value::Object)
         return true;   // "null": no hosts
+    if (!root.GetString("error").empty())
+        return false;  // refused by the rules
 
     long long now = GetUnixTimestamp();
     const long long staleMs = 10LL * 60 * 1000;   // LB-06: hide hosts not updated for 10 minutes
@@ -995,9 +941,9 @@ bool FirebaseMatchingCpp::FetchMain5Version(long long &supermodel, std::string &
 {
     supermodel = 0;
     url.clear();
-    if (!m_initialized)
+    if (!StreamSecrets::HasFirebase())
         return false;
-    std::string path = "/main5.json?auth=" + Token();
+    std::string path = "/main5.json";   // 12/30: open to everybody in the database rules (read before the Discord login)
     std::string resp = HttpGet(StreamSecrets::FirebaseDbHost(), std::wstring(path.begin(), path.end()), Token());
     if (resp.empty())
         return false;

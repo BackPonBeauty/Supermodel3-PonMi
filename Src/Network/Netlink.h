@@ -59,7 +59,7 @@ bool NetlinkClientWaitSettings(const std::string &host, int port, int timeoutMs,
 // as chunks: u32 packed size + one zlib stream (Z_SYNC_FLUSH each) of u8 type (0 bytes, 1 XOR with the last
 // frame) + payload - about 0.13 Mbps for an 8-link instead of 11.3.
 // chars (12/24): which data of the additional characters is in use (Model3/SBPack.h Id), "0" = none. It must be the same too.
-void NetlinkSetIdentity(const std::string &game, const std::vector<std::pair<const uint8_t *, size_t>> &romParts, const std::string &chars);
+void NetlinkSetIdentity(const std::string &game, const std::vector<std::pair<const uint8_t *, size_t>> &romParts, const std::string &chars, const std::string &patch);
 // 11/24 (owner): the joining timeline - "[NLT hh:mm:ss.mmm +<ms since this process started>] text" to the log
 // (and the console). Host and client logs line up by the wall clock.
 void NetlinkTime(const char *fmt, ...);
@@ -117,14 +117,6 @@ void NetlinkLatencyMarkInput(uint32_t buttons, uint8_t hat);
 void NetlinkLatencyInputPlayed(uint32_t sig);
 bool NetlinkClientOn();
 void NetlinkClientSendInput(const NetlinkInputMsg &m);
-// Netplay step 2 (Netplay/Netplay.h): the room's session alone, for a client whose game data goes elsewhere - the
-// same HELLO / entry ticket / room password / WELCOME, heartbeat and BYE as a NETLINK client's. Join: true = in the
-// room, key = our session key; else why. Input: something that changes when our controls change (the host's idle
-// kick). Ended: the host said BYE (kick, no input) or stopped answering. NetlinkClientStop leaves the room.
-bool NetlinkRoomJoin(const std::string &host, int slot, const std::string &name, const std::string &password, uint32_t &key, std::string &why);
-void NetlinkRoomInput(uint32_t signature);
-bool NetlinkRoomEnded(std::string &why);
-int NetlinkRoomPingMs();
 // 12/11 (owner: "joined from the lobby, no Discord icon on the tag"): our Discord icon (25 bytes, as the link record
 // +0x2DC) - sent to the host once on the link socket ("NAV1"); the host puts it in its link record
 void NetlinkClientSetAvatar(const uint8_t av[25]);

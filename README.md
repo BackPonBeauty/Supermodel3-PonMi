@@ -9,7 +9,11 @@ A Windows build of the Sega Model 3 emulator [Supermodel](https://github.com/trz
 
 ### [⬇️ 最新版をダウンロード / Download the latest version](https://github.com/BackPonBeauty/Supermodel3-PonMi/releases/latest)
 
-> Build 20261230 / PonLuncher 3.1.0 · Windows 10 / 11, 64-bit
+> Build 20261231 / PonLuncher 3.1.1 · Windows 10 / 11, 64-bit
+
+**ファンが作った非公式のもので、セガとは関係ありません。無料です。ゲームのROMは入っていません。ゲームやキャラクターの名前などの権利は、それぞれの権利者のものです。**
+
+**This is an unofficial fan project, not affiliated with or endorsed by SEGA. It is free, and no game ROM is included. The names of the game and its characters belong to their respective owners.**
 
 **[日本語](#-日本語)** · **[English](#-english)**
 
@@ -87,7 +91,7 @@ NETLINK、STREAM、REMOTE の席は、右の欄でボットを選んでおくと
 
 | タブ | 設定すること |
 |---|---|
-| **MAIN** | 人数（LINKS）、席、ボットの進む道（ROUTE）、やられたボットが続けるか（SOLO BOT CONTINUE）など |
+| **MAIN** | 人数（LINKS）、席、ボットの進む道（ROUTE）、やられたボットが続けるか（BOT CONTINUE）など |
 | **HOST** | ロビーに出る名前（HOST NAME、英数字）、映像の形式、NET BUFFER |
 | **GAME** | ゲームの地域と難しさ |
 | **DISPLAY** | 画面の大きさ |
@@ -159,6 +163,7 @@ All tabs, options and slot types: [Hosting](#-hosting)
 
 ## 🆕 What's new
 
+- **20261231** — **the 8-player patches are a file of their own**, `spkpatch.pak`, which you make from your own ROM with **SpkPatchMaker** (on the [SBCharMaker page](https://github.com/BackPonBeauty/SBCharMaker/releases)). Without it Spikeout Final Edition is the original game: up to 4 linked players and its own four characters. **`spkpatch.pak` and `sbchars.pak` work only on the PC they were made on**; make `sbchars.pak` again with SBCharMaker v16. **HP LOW** on the DEVELOP tab starts the players in the HELP state. The host and lobby buttons are gone from the emulator's own window: use PonLuncher. The lobby's host list is shown only after the Discord login. PonLuncher 3.1.1
 - **20261230** — takes the place of 20261229, which was withdrawn for its defects. The additional characters stand on the floor at their own height, AKEMI has a look of her own, and GORN, ALBERTO, HIKARU and FENGLI have their costume colours from blue on. **The `sbchars.pak` made with SBCharMaker v15.1 is read again** (one made with v16 too), and JUNIOR and AKEMI come with it. The figures of MAKE A TEAM!! no longer shake, and the demo's camera is back in its place. PonLuncher 3.1.0
 - **20261229** (withdrawn) — **picture effects** for Spikeout on **F2** (off at the start), the HUD and the map at half the size, FPS on **F3** in every mode. JUNIOR and AKEMI join the additional characters: **every game now starts with a Discord login**. Bots go for the boss first in every stage and use stairs; many fixes to the moves of the additional characters. PonLuncher 3.1.0
 - **20261228** — **SOLO**: play Spikeout Final Edition alone with 1–7 bots in **one** supermodel.exe. Press **SOLO** on PonLuncher's MAIN tab; no Discord login was needed (it is since 20261229). A player on an online slot can no longer save / load a state or change the save slot. PonLuncher 3.0.9
@@ -197,7 +202,7 @@ All tabs, options and slot types: [Hosting](#-hosting)
 - **Time limit:** with 5 or more players in a game, the in-game countdown is held at 99. With 4 or fewer it runs as in the original
 - **3-minute mode is blocked:** pressing START while holding Shift + Beat + Charge + Jump does nothing
 - **Enemy textures:** when someone joins, enemy textures that could not be loaded are loaded again (no more black enemies until the next area)
-- **Bots** can tell humans from bots through the link itself (no helper files). Their character is chosen in the launcher (BOT CHAR), and they can pick a random character when they continue
+- **Bots** can tell humans from bots through the link itself (no helper files). Their character is chosen in the launcher (BOT CHAR), and they can pick a random character when a game starts
 - **Bots (20261121):**
   - With every slot a BOT, slot 1 starts the game by itself. With a LOCAL or STREAM slot, the bots wait for the player to start
   - When no enemy is after a bot, it goes for the boss first. A bot the boss is after keeps 4–6 away and faces it
@@ -380,10 +385,10 @@ PonLuncher opens full screen. Its tabs (CONTROLS, GRAPHICS and AUDIO are greyed 
    - SLOT 1–8: the mode of each slot (table below), and the bot's character for a BOT slot — ORIGINAL (the cursor's character), SPIKE, LINDA, TENSHIN or WHITE. From the first BOT slot on, every later slot is BOT
    - ROUTE / ROUTE2 / ROUTE3: the bots' route — ROUTE: FRONT MALL / BACK MALL / FRONT SHIP / BACK SHIP, ROUTE2: OTHER SIDE / TOY SHOP, ROUTE3: COURTYARD / DIRECT
    - BOT OPENS GATE: bots break gates and doors open by themselves. Always on when every slot is a BOT
-   - BOT RANDOM CHAR: with ORIGINAL, bots pick a random character when they continue
+   - BOT RANDOM CHAR: with ORIGINAL, bots pick a random character when a game starts and keep it when they continue, in link games and in SOLO. Off: each slot has its own fixed character
    - HEADLESS BOT/NL: BOT slots (and NETLINK slots with 2 or more links) run without a window
    - MINIMIZE STREAM: STREAM / NETLINK / REMOTE windows start minimised (the stream is not affected)
-   - SOLO BOT CONTINUE: in a SOLO game, a beaten bot continues (ON) or leaves the game (OFF)
+   - BOT CONTINUE: a beaten bot continues (ON) or leaves the game (OFF), in link games and in SOLO
    - SATELLITE (09): start the satellite node `PonMi/09` (a spectator screen on the host PC). It is outside the link ring: slot 1 sends it the link data (TCP 55034, this PC only), so it can start late and be closed at any time without stopping the link
    - POST DISCORD: post the room's free and used slots to Discord
 3. **HOST** — HOST NAME (the name shown in the lobby), CODEC (H264 / H265), ENCODER (AUTO = NVENC on NVIDIA, FFmpeg otherwise / NVENC / FFMPEG), NET BUFFER (0 / 1 / 2, default 1: frames a NETLINK client keeps in hand; 0 = lowest latency, 2 = smoother on a shaky connection, about 17 ms more per step)

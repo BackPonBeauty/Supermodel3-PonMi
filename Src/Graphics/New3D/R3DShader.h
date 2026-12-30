@@ -42,8 +42,9 @@ public:
 	void	SetWaterMark(float mark);
 	void	SetWaterFlow(float u, float v);
 	void	SetShadow			(float strength, const float *mat, const float *sun);	// after SetViewportUniforms(); strength 0 = none
-	void	SetRoof				(float strength, float margin, const float *mat, const float *up);	// under a roof (R3DEffects::DrawRoofMap()); strength 0 = none
+	void	SetRoof				(float strength, float margin, bool everywhere, const float *mat, const float *up);	// under a roof (R3DEffects::DrawRoofMap()); strength 0 = none
 	void	SetOvalShadow		(bool oval);
+	void	SetPaintedShadow	(const float painted[3]);
 	void	Start				();
 	void	SetShader			(bool enable = true);
 	GLint	GetVertexAttribPos	(const std::string& attrib);
@@ -141,7 +142,9 @@ private:
 	GLint m_locRoofUp;
 	GLint m_locRoofShade;
 	GLint m_locOvalShadow	= -1;
+	GLint m_locPaintedShadow	= -1;
 	bool m_ovalShadow		= false;
+	float m_paintedShadow[3]	= {};
 
 	// lighting / other
 	GLint m_locLighting;

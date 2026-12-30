@@ -120,8 +120,6 @@ void RemoteSlotManager::StartFirebaseAsync(const std::string &gameTitle, const s
         }
 
         auto cb = [this](const std::string& msg) { NotifyStatus(msg); };
-        // 11/16: one Firebase session per slot (same uid after a restart: the database rules let only the owner write)
-        m_firebase.SetSessionFile("Config/FirebaseSlot" + std::to_string(m_linkplay) + ".dat");
         if (m_firebase.Initialize(cb))
         {
             m_firebase.CleanupStaleHosts();
@@ -185,8 +183,7 @@ void RemoteSlotManager::UpdateAvailableSlots()
     // INI設定のStreaming有効・無効をリアルタイムに取得
     // (s_runtime_config は Main.cpp で設定されるグローバル設定ノードです)
     extern Util::Config::Node s_runtime_config;
-    bool streamingEnabled = s_runtime_config["Streaming"].ValueAsDefault<bool>(false) ||
-                            s_runtime_config["NetplayHost"].ValueAsDefault<bool>(false);   // netplay step 2: a seat of a one-cabinet game
+    bool streamingEnabled = s_runtime_config["Streaming"].ValueAsDefault<bool>(false);
 
     bool available[9] = {false};   // P6: slots 1..8
     if (streamingEnabled)

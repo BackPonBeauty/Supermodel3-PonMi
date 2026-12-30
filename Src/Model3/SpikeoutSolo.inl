@@ -1,7 +1,7 @@
 // ---------------------------------------------------------------------------------------------------------------------
 // SoloLink (2026-12-27, the owner): a link of 2-8 inside this one program. P1 is the player at this cabinet, P2-P8 are bots
 // that join by themselves; no other program and no network. ini: SoloLink = 2-8 (0 = off), SoloChar2 .. SoloChar8 = the
-// character of each bot (spike ... clay; empty = picked at random), SoloContinue = 1 / 0 (a beaten bot continues or not).
+// character of each bot (spike ... clay; empty = picked at random, with AIrandSel = 0 the place's own), BotContinue = 1 / 0 (a beaten bot continues or not).
 //
 // Every linked cabinet works out the whole game by itself; the cabinets only send each other one block of data a frame
 // (0xC00 bytes: the link record's head, the last four frames' records). So P2-P8 need no machine of their own: their
@@ -48,8 +48,7 @@ static UINT8 Run(const UINT8 *ram) { SPK_BOT_RUN(ram) }
 
 int g_soloLink = 0;				// 2-8, 0 = off
 static bool g_soloJoin = true;	// SoloJoin = 0: the other places stay empty (a NETLINK player alone: its client needs a link)
-static int g_commWant = -1;		// CommId = 0 SINGLE / 1 MASTER / 2 SLAVE for this run (the host screen), -1 = as the memory has it
-static bool g_soloContinue = true;
+static int g_commWant = -1;		// COMM ID for this run: 1 MASTER with SoloLink, -1 = as the memory has it
 extern volatile bool g_sel8Have;	// the Spikers Battle characters are there (sbchars pack)
 
 enum { SOLO_TITLE, SOLO_WANT, SOLO_JOIN, SOLO_GAME, SOLO_LEAVE, SOLO_OUT, SOLO_UNKNOWN };
@@ -85,7 +84,8 @@ static void SoloPick(int n)		// for its next game
 	static UINT32 x = 0;
 	if (!x) x = (UINT32) time(NULL) * 2654435761u | 1u;
 	x ^= x << 13; x ^= x >> 17; x ^= x << 5;
-	b.chr = b.want >= 0 ? b.want : (int) ((x >> 8) % (g_sbChars && g_sel8Have ? 18 : 4));
+	b.chr = b.want >= 0 ? b.want : !g_spikeoutAIRandSel ? ((n - 1) & 3) : (int) ((x >> 8) % (g_sbChars && g_sel8Have ? 18 : 4));
+	// 12/31 (owner: BOT RANDOM CHAR off in SOLO too): AIrandSel = 0: the one a cabinet of the link has under its cursor - Spike White Linda Tenshin, twice
 	if (b.chr == 17) b.chr = 19;		// (Junior is 16, Akemi 19)
 	if (!(g_sbChars && g_sel8Have)) b.chr &= 3;		// no data of the new characters here: the body's own player
 }
@@ -133,12 +133,11 @@ static void SpikeoutSoloLoaded(const UINT8 *ram)
 	}
 }
 
-// Our own block of this frame is ready at slot 0: makes the blocks of nodes first .. N (first = 2: we are the only real one; more:
-// real[n] = the block of the real nodes 2 .. first - 1) in the places where the ring would have put
+// Our own block of this frame is ready at slot 0: makes the blocks of nodes 2 .. N in the places where the ring would have put
 // them (slot N + 1 - n), and our own one come round in slot N. Called by the net board, once a frame.
-void SpikeoutSoloFill(uint8_t *own, int N, unsigned size, int first, const uint8_t *const *real)
+void SpikeoutSoloFill(uint8_t *own, int N, unsigned size)
 {
-	if (!g_spikeoutRam || first < 2 || N < 2 || N > 8 || size < 0xC00) return;
+	if (!g_spikeoutRam || N < 2 || N > 8 || size < 0xC00) return;
 	UINT8 *ram = const_cast<UINT8 *>(g_spikeoutRam);
 	memcpy(own + N * size, own, size);
 	auto R = [&](unsigned o) -> UINT32 { return (UINT32) own[o ^ 2] << 24 | (UINT32) own[(o + 1) ^ 2] << 16 | (UINT32) own[(o + 2) ^ 2] << 8 | own[(o + 3) ^ 2]; };
@@ -156,22 +155,13 @@ void SpikeoutSoloFill(uint8_t *own, int N, unsigned size, int first, const uint8
 		kept.ok = true; kept.seq = seq; kept.sync = sync; kept.st = w4;
 		const unsigned st = w4 >> 24, sub = w4 & 0xFFFF;
 		const UINT32 mask = R(0x28);
-		UINT32 f8 = R(8), c2c = R(0x2C), adr = R(0x30);
-		// the cabinet that began the game lets the others in; when that is not us, the joiners answer to its block
-		if (real && st == 4 && !(c2c & 3))
-			for (int m = 2; m < first; m++)
-				if (real[m] && (mask & (0x80000000u >> (m - 1))))
-				{
-					const UINT8 *q = real[m];
-					auto Q = [&](unsigned o) -> UINT32 { return (UINT32) q[o ^ 2] << 24 | (UINT32) q[(o + 1) ^ 2] << 16 | (UINT32) q[(o + 2) ^ 2] << 8 | q[(o + 3) ^ 2]; };
-					if ((Q(4) >> 24) == 4 && (Q(0x2C) & 3)) { f8 |= Q(8) & 0x500; c2c = Q(0x2C); adr = Q(0x30); break; }
-				}
+		const UINT32 f8 = R(8), c2c = R(0x2C), adr = R(0x30);
 		const UINT32 ack = (c2c & 2) ? 0x20000u : (c2c & 1) ? 0x10000u : 0;
 		static unsigned s_lastSt = 0;
-		if (st == 2 && s_lastSt != 2) for (int n = first; n <= N; n++) SoloPick(n);		// a new game: who comes this time
+		if (st == 2 && s_lastSt != 2) for (int n = 2; n <= N; n++) SoloPick(n);		// a new game: who comes this time
 		s_lastSt = st;
 		if (st <= 1) for (unsigned i = 0; i < 0x100; i++) s_soloTitle[i] = own[i ^ 2];
-		for (int n = first; n <= N; n++)
+		for (int n = 2; n <= N; n++)
 		{
 			SoloBot &b = s_solo[n];
 			const UINT32 bit = 0x80000000u >> (n - 1);
@@ -212,7 +202,7 @@ void SpikeoutSoloFill(uint8_t *own, int N, unsigned size, int first, const uint8
 						if ((b.lieN >= 180 || b.deadN >= 900) && st == 4 && !(f8 & 0x500))
 						{
 							b.ph = 1; b.phN = 0;
-							if (g_soloContinue)
+							if (g_botContinue)
 							{	// what the game sends for our own player (0x4B960)
 								const UINT32 q = *(const UINT32 *) &ram[rob + 0x44], tp = *(const UINT32 *) &ram[rob + 0x54];
 								const unsigned o = !(q & 0x00020000u) ? 0x44 : !(q & 0x00100000u) ? 0x46 : 0x48;
@@ -220,7 +210,7 @@ void SpikeoutSoloFill(uint8_t *own, int N, unsigned size, int first, const uint8
 								b.back = 0x07000000u | (t ? *(const UINT16 *) &t[o ^ 2] : 0x1A1u);
 							}
 							else b.st = SOLO_LEAVE;
-							InfoLog("SoloLink: P%d %s, frame %u.", n, g_soloContinue ? "continues" : "leaves the game", g_ppcTraceFrame);
+							InfoLog("SoloLink: P%d %s, frame %u.", n, g_botContinue ? "continues" : "leaves the game", g_ppcTraceFrame);
 						}
 					}
 				}
@@ -247,7 +237,7 @@ void SpikeoutSoloFill(uint8_t *own, int N, unsigned size, int first, const uint8
 			{
 				memcpy(out, s_soloTitle, 0x100);
 				for (unsigned o : { 0x00u, 0x1Cu, 0x58u }) P(out, o, R(o));
-				if (st > 1) { out[4] = 1; if (real) out[5] = 0; for (unsigned o : { 0x08u, 0x18u, 0x28u, 0x48u }) P(out, o, 0); out[6] = out[7] = 0; }
+				if (st > 1) { out[4] = 1; for (unsigned o : { 0x08u, 0x18u, 0x28u, 0x48u }) P(out, o, 0); out[6] = out[7] = 0; }
 				P(out, 0x2C, st <= 1 ? ack : 0);
 			}
 			else
@@ -292,10 +282,7 @@ void SpikeoutSoloFill(uint8_t *own, int N, unsigned size, int first, const uint8
 						const UINT32 hp0 = *(const UINT16 *) &ram[0x106284 ^ 2];
 						P(r, 0xA4, b.back); P(r, 0xB4, hp0 ? hp0 : 500u); r[0xB8] = (UINT8) (b.chr & 3);
 					}
-					// 12/27 with real cabinets in the game: when we leave it, our bots leave with us (their world is ours)
-					UINT32 own8 = real && inGame ? R(at + 0x100) & 0x1Fu : 0;
-					own8 = (own8 & 3) ? 0 : own8 & 0x1Cu;		// (a continue has 8 too, with 1 or 2)
-					P(r, 0x100, (inGame ? R(at + 0x100) & 0x20u : 0) | (now ? fl | own8 : 0));
+					P(r, 0x100, (inGame ? R(at + 0x100) & 0x20u : 0) | (now ? fl : 0));
 					// what this program adds: the name (none), the bot mark, the character
 					P(r, 0x13C, 0x4E414D31u); memset(r + 0x140, 0, 128);
 					P(r, 0x1D8, SoloLure(n)); memset(r + 0x1DC, 0, 0x1C);
@@ -308,110 +295,24 @@ void SpikeoutSoloFill(uint8_t *own, int N, unsigned size, int first, const uint8
 			for (unsigned i = 0; i < 0xC00; i++) kept.seg[n][i ^ 2] = out[i];
 		}
 	}
-	for (int n = first; n <= N; n++) memcpy(own + (N + 1 - n) * size, kept.seg[n], 0xC00);
-
-	if (!real) return;
-
-	// With real cabinets. The game keeps cabinets in step in a group (*0x14002C): those of one game, and those at the title, whose demo runs
-	// in step too. Each waits for the records of the others; one that goes says so with 0x10 in its last record (+0x200 of the block,
-	// 0x6ED38), else the others stop with "communication error" (0x741A8). A bot that is not in a game goes with a cabinet at the title:
-	// its block is a copy of that one's. One in a game goes with ours.
-	struct With { int from = 1; bool tied = false; int left = 0; bool bye = false; UINT32 byeAt = 0; UINT32 src = 0, made = 0; int madeFrom = 0; };
-	static With s_w[9];
-	auto Seg = [&](int m) -> const UINT8 * { return m == 1 ? own : real[m]; };
-	auto At = [&](int m, unsigned o) { const UINT8 *q = Seg(m); return (UINT32) q[o ^ 2] << 24 | (UINT32) q[(o + 1) ^ 2] << 16 | (UINT32) q[(o + 2) ^ 2] << 8 | q[(o + 3) ^ 2]; };
-	auto Title = [&](int m) { return m >= 1 && m < first && Seg(m) && Seg(m)[4 ^ 2] <= 1; };
-	auto Left = [&](int m) { for (unsigned e = 0; e < 4; e++) if (At(m, 0x200 + e * 0x200) & 0x10u) return true; return false; };
-	for (int n = first; n <= N; n++)
-	{
-		With &w = s_w[n];
-		const int st = s_solo[n].st;
-		const bool title = st == SOLO_TITLE || st == SOLO_OUT || st == SOLO_UNKNOWN;
-		UINT8 *d = own + (N + 1 - n) * size;
-		if (st == SOLO_JOIN || st == SOLO_GAME || st == SOLO_LEAVE) { w.tied = true; w.left = 0; }
-		else if (st == SOLO_OUT) w.tied = false;		// (has said it itself)
-		else if (title && w.tied)
-		{	// out of the game with us: in the group until we go, then a few frames more for the others to see it
-			if (Left(1)) { if (!w.left) w.left = 1; }
-			else if (!w.left && At(1, 4) == 0x01000000u) w.left = 1;
-			if (w.left && ++w.left > 8) w.tied = false;
-		}
-
-		int want = 1;
-		if (title && !w.tied)
-		{
-			want = w.from;
-			if (!Title(want) || Left(want))		// that one starts a game (or its demo changes): another one of the same group
-			{
-				int best = 0; UINT32 off = 0;
-				for (int m = 1; m < first; m++)
-				{
-					if (m == w.from || !Title(m) || Left(m)) continue;
-					const INT32 df = (INT32) (At(m, 0x1C) - At(w.from, 0x1C)); const UINT32 ad = (UINT32) (df < 0 ? -df : df);
-					if (!best || ad < off) { best = m; off = ad; }
-				}
-				if (best) want = best; else if (!Title(want)) want = 1;
-			}
-		}
-		if (want == w.from) w.bye = false;
-		else if (title || !Title(w.from)) { w.from = want; w.bye = false; }
-		else if (At(w.from, 0x48)) w.bye = false;		// from the title into our game: not while that one makes up its group ..
-		else if (!w.bye) { w.bye = true; w.byeAt = At(w.from, 0x1C) + 1; }		// .. says that it goes ..
-		else if ((INT32) (At(w.from, 0x1C) - w.byeAt) >= 4) { w.from = want; w.bye = false; }		// .. and goes
-
-		if (w.from != 1)
-		{
-			memcpy(d, real[w.from], size);
-			auto D = [&](unsigned o, UINT32 v) { d[o ^ 2] = (UINT8) (v >> 24); d[(o + 1) ^ 2] = (UINT8) (v >> 16); d[(o + 2) ^ 2] = (UINT8) (v >> 8); d[(o + 3) ^ 2] = (UINT8) v; };
-			const UINT32 ask = d[0x2F ^ 2];		// what it asks the others at the title for (as ack above)
-			D(0x2C, (ask & 2) ? 0x20000u : (ask & 1) ? 0x10000u : 0); D(0x30, 0); D(0x34, 0);
-			D(0x40, 0);
-			for (unsigned e = 0; e < 4; e++)
-			{
-				const unsigned at = 0x100 + e * 0x200;
-				const UINT32 key = At(w.from, at + 0xDC);
-				D(at + 0x04, 0x20000000u);
-				for (unsigned o = 0; o < 0x20; o += 4) D(at + 0xA4 + o, 0);
-				D(at + 0x100, w.bye && (INT32) (key - w.byeAt) >= 0 ? 0x10u : 0);
-				D(at + 0x13C, 0x4E414D31u); for (unsigned o = 0; o < 128; o += 4) D(at + 0x140 + o, 0);
-				for (unsigned o = 0x1D8; o < 0x1F8; o += 4) D(at + o, 0);
-				D(at + 0x1F8, 0x53420000u | (UINT32) ((s_solo[n].chr & 3) + 1) << 8 | (UINT32) (s_solo[n].chr >> 2));
-				D(at + 0x1FC, SPIKEOUT_BOT_MARK);
-			}
-			for (unsigned o = 0x8E0; o < 0x8F8; o += 4) D(o, 0);
-			for (unsigned o = 0x900; o < 0xC00; o += 4) D(o, 0);
-		}
-		else if (title && w.tied)
-			for (unsigned e = 0; e < 4; e++)		// it goes with us
-			{
-				const UINT32 f = At(1, 0x200 + e * 0x200);
-				d[(0x203 + e * 0x200) ^ 2] |= (UINT8) ((f & 3) ? 0 : f & 0x1Cu);
-			}
-
-		// +0x58 counts the blocks a cabinet has made; the others leave out one that is not newer (0x6EF00). A bot's block follows now this
-		// cabinet, now that one, so it has a count of its own.
-		const UINT32 c = At(w.from, 0x58);
-		if (c != w.src || w.from != w.madeFrom) { w.src = c; w.madeFrom = w.from; w.made++; if ((INT32) (c - w.made) > 0) w.made = c; }
-		for (unsigned i = 0; i < 4; i++) d[(0x58 + i) ^ 2] = (UINT8) (w.made >> (24 - 8 * i));
-	}
+	for (int n = 2; n <= N; n++) memcpy(own + (N + 1 - n) * size, kept.seg[n], 0xC00);
 }
 
 static void SpikeoutSoloInit(const Util::Config::Node &cfg, bool spikeofe)
 {
-	g_commWant = spikeofe ? cfg["CommId"].ValueAsDefault<int>(-1) : -1;
+	g_commWant = -1;
+	g_botContinue = cfg["BotContinue"].ValueAsDefault<bool>(true);	// (the bots of a link too)
 	g_soloLink = spikeofe ? cfg["SoloLink"].ValueAsDefault<int>(0) : 0;
 	if (g_soloLink < 2 || g_soloLink > 8) { g_soloLink = 0; return; }
-	if (g_commWant < 0) g_commWant = 1;
+	g_commWant = 1;
 	g_soloJoin = cfg["SoloJoin"].ValueAsDefault<bool>(true);
-	g_soloContinue = cfg["SoloContinue"].ValueAsDefault<bool>(true);
 	for (int n = 2; n <= 8; n++)
 	{
 		s_solo[n] = SoloBot();
 		s_solo[n].want = SoloCharOf(cfg["SoloChar" + std::to_string(n)].ValueAsDefault<std::string>(""));
 		SoloPick(n);
 	}
-	const int nodes = std::max(1, cfg["SoloNodes"].ValueAsDefault<int>(0));
-	printf("SoloLink: %d players, P%d-P%d are bots in this program, a beaten bot %s.\n", g_soloLink, nodes + 1, g_soloLink, g_soloContinue ? "continues" : "leaves");
+	printf("SoloLink: %d players, P2-P%d are bots in this program, a beaten bot %s.\n", g_soloLink, g_soloLink, g_botContinue ? "continues" : "leaves");
 }
 
 // The game's own setting COMM ID (0 SINGLE, 1 MASTER, 2 SLAVE; see the launcher's NvramFile): MASTER while SoloLink is on. The

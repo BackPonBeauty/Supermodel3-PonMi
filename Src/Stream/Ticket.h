@@ -26,6 +26,10 @@ namespace Ticket
   Fetch Request(const std::string &discordToken, const std::string &host, int slot, uint32_t nonce,
                 std::string &payload, std::string &sig);
 
+  // --- The lobby (12/30): a Firebase custom token for the Discord login, after the Worker's checks. uid = the owner of the
+  // slots this login registers. It is good for one hour from now on (the database rules look at its time).
+  Fetch LobbyPass(const std::string &discordToken, std::string &customToken, std::string &uid);
+
   // --- Host: signature check + fields. False if the signature is wrong or the payload is not a v1 ticket.
   struct Info
   {

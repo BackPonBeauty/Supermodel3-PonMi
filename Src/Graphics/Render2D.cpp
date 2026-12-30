@@ -661,7 +661,7 @@ bool CRender2D::Sel8Available(void)
 	if (m_sel8State == 0)
 	{
 		m_sel8State = -1;
-		if (FILE *f = SBFile("partover/sel8.bin"))
+		if (Pak::Stream *f = SBFile("partover/sel8.bin"))
 		{
 			char id[4]; unsigned h[3];
 			if (fread(id, 1, 4, f) == 4 && !memcmp(id, "SEL8", 4) && fread(h, 4, 3, f) == 3 && (h[2] == 47 || h[2] == 51) && h[0] <= 4096 && h[1] <= 4096)
@@ -687,6 +687,20 @@ bool CRender2D::Sel8Available(void)
 						}
 					}
 					m_sel8H += 2 * rowH;
+				}
+				if (m_sel8State > 0)	// 12/31 (owner: the names drifting behind all PONMI): sprite 51
+				{
+					const int ox = 9, letter = 36, rowH = 54; const char *text = "PONMI";
+					const unsigned q[4] = { 0, (unsigned) m_sel8H, (unsigned) std::min((int) (letter * 0.88f * strlen(text)) + 2 * ox, m_sel8W), 52 };
+					m_sel8Rect.insert(m_sel8Rect.end(), q, q + 4);
+					m_sel8Px.resize((size_t) m_sel8W * (m_sel8H + rowH) * 4, 0);
+					for (unsigned y = 0; y < q[3]; y++) for (unsigned x = 0; x < q[2]; x++)
+					{
+						const float d = SBChars::LetterDistance(text, (x + 0.5f - ox) / letter, (y + 0.5f - 8) / letter) * letter;
+						unsigned char *px = &m_sel8Px[((size_t) (q[1] + y) * m_sel8W + x) * 4];
+						px[0] = px[1] = px[2] = 255; px[3] = (unsigned char) (std::clamp(4.7f - d, 0.0f, 1.0f) * 255);
+					}
+					m_sel8H += rowH;
 				}
 			}
 			fclose(f);
@@ -1052,15 +1066,15 @@ bool CRender2D::DrawSel8(void)
 	if (s_bg) { quad(-1, 320.0f - visW, 240.0f - visH, visW * 2, visH * 2, 0.0f, 1.0f, 0.0f, 1.0f, 0.0f); return end(); }
 	auto W = [&](int sp) { return m_sel8Rect[sp * 4 + 2] * 0.5f; }; auto H = [&](int sp) { return m_sel8Rect[sp * 4 + 3] * 0.5f; };
 	quad(-1, 320.0f - visW, 240.0f - visH, visW * 2, visH * 2, 0.99f, 0.995f, 0.985f, 1.0f, 0.0f);
-	// the names behind: name, y, size, speed (pixels a frame), start
+	// the names behind: name (its height counts), y, size, speed (pixels a frame), start. 12/31 (owner): all of them say PONMI (51), as wide as the names were
 	static const struct { int n; float y, s, v, x0; } kBack[] = {
 		{ 5, 90, 1.9f, 0.55f, 0 }, { 0, 118, 1.35f, -0.35f, 300 }, { 5, 140, 2.4f, -0.8f, 520 }, { 7, 190, 1.5f, 0.45f, 700 }, { 3, 170, 1.7f, 0.7f, 150 },
 		{ 1, 235, 2.1f, -0.5f, 60 }, { 2, 262, 1.9f, 0.6f, 420 }, { 6, 285, 2.0f, -0.4f, 610 }, { 4, 330, 2.3f, 0.75f, 200 }, { 4, 356, 1.3f, -0.6f, 480 }, { 0, 400, 1.8f, 0.5f, 90 }, { 7, 425, 2.2f, -0.7f, 330 } };
 	const float left = 320.0f - visW * 0.5f;
 	for (const auto &k : kBack)
 	{
-		const float w = W(23 + k.n) * k.s, span = visW + w; float x = std::fmod(k.x0 + k.v * (float)m_sel8.frame, span); if (x < 0) x += span;
-		quad(23 + k.n, left - w + x, k.y, w, H(23 + k.n) * k.s, 0.78f, 0.79f, 0.78f, 0.55f, 1.0f);
+		const float h = H(23 + k.n) * k.s, w = h * 1.45f * W(51) / H(51), span = visW + w; float x = std::fmod(k.x0 + k.v * (float)m_sel8.frame, span); if (x < 0) x += span;
+		quad(51, left - w + x, k.y, w, h, 0.78f, 0.79f, 0.78f, 0.55f, 1.0f);
 	}
 	quad(9, 27, 16, W(9), H(9), 0, 0, 0, 1, 1); quad(10, 237, 16, W(10), H(10), 0, 0, 0, 1, 1); quad(11, 298, 16, W(11), H(11), 0, 0, 0, 1, 1);
 	if (m_sel8.faces)

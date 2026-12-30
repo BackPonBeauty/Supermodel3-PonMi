@@ -353,6 +353,12 @@ namespace
     }
     // 12/24 (owner): the additional characters' moves and hits come from sbchars.pak, so with it on one side only the worlds
     // would part. Both have the same one, or neither has it. (A player or a spectator; "0" = none)
+    // 12/30: the game's patches (spkpatch.pak, Model3/SpkPatch.h) make the world too: the same on both sides, or on neither
+    const std::string myPatch = Field(s_identity, "patch"), patch = Field(theirs, "patch");
+    if (myPatch != patch)
+      return patch == "0" ? "this host plays with the 8-player patches - spkpatch.pak is needed to join" :
+             myPatch == "0" ? "this host plays the original game - take spkpatch.pak out of the ROM folder to join" :
+                              "different spkpatch.pak - both must be made with the same SpkPatchMaker";
     const std::string mine = Field(s_identity, "chars"), other = Field(theirs, "chars");
     if (mine != other)
       return other == "0" ? "this host plays with the additional characters - sbchars.pak is needed to join" :
@@ -1242,12 +1248,12 @@ namespace
 
 const char *const kNetlinkGameKeys[] = {
   "PowerPCFrequency", "IdleSkip", "P1Invincible", "TimerStop", "SpikeJr", "Spikeout8Link", "Spikeout8Players",
-  "SameStart", "BossHPx1", "FriendlyAttack", "PlayerAttackMul", "EnemyKnockMul", "EnemyKnockMulY", "EnemyKnockMulXZ", "EnemyBounceMul", "EnemyBounceMulChest", "PlayerJumpMul", "NorahBallerina", "A4ShutterOpen", "InfiniteSpecial", "GreatTyphoon",
+  "SameStart", "BossHPx1", "HPLow", "FriendlyAttack", "PlayerAttackMul", "EnemyKnockMul", "EnemyKnockMulY", "EnemyKnockMulXZ", "EnemyBounceMul", "EnemyBounceMulChest", "PlayerJumpMul", "NorahBallerina", "A4ShutterOpen", "InfiniteSpecial", "GreatTyphoon",
   "StartStage", "StartArea", "StageTestMenu", "ArenaTest", "SBHitScale",
   "NetlinkBuffer" };   // 11/23 (owner): not a game value - the host's launcher picks how many frames the client keeps in hand
 const int kNetlinkGameKeyCount = (int) (sizeof(kNetlinkGameKeys) / sizeof(kNetlinkGameKeys[0]));
 
-void NetlinkSetIdentity(const std::string &game, const std::vector<std::pair<const uint8_t *, size_t>> &romParts, const std::string &chars)
+void NetlinkSetIdentity(const std::string &game, const std::vector<std::pair<const uint8_t *, size_t>> &romParts, const std::string &chars, const std::string &patch)
 {
   Sha256 exe;
   char path[MAX_PATH] = {};
@@ -1268,7 +1274,7 @@ void NetlinkSetIdentity(const std::string &game, const std::vector<std::pair<con
     if (p.first && p.second)
       rom.Add(p.first, p.second);
   }
-  s_identity = "ver=" + std::to_string(kProtoVersion) + "\ngame=" + game + "\nexe=" + exe.Hex() + "\nrom=" + rom.Hex() + "\nchars=" + chars + "\n";
+  s_identity = "ver=" + std::to_string(kProtoVersion) + "\ngame=" + game + "\nexe=" + exe.Hex() + "\nrom=" + rom.Hex() + "\nchars=" + chars + "\npatch=" + patch + "\n";
   printf("[Netlink] Identity: %s chars %s exe %s rom %s\n", game.c_str(), chars.c_str(), Field(s_identity, "exe").substr(0, 12).c_str(), Field(s_identity, "rom").substr(0, 12).c_str());
 }
 
@@ -1667,72 +1673,4 @@ void NetlinkClientSendInput(const NetlinkInputMsg &m)
   memcpy(out, &len, 4);
   memcpy(out + 4, &m, sizeof(m));
   SendAll(s_clientSock, out, sizeof(out));
-}
-
-
-// ---- Netplay step 2: the room's session alone (see Netlink.h) ----
-bool NetlinkRoomJoin(const std::string &host, int slot, const std::string &name, const std::string &password, uint32_t &key, std::string &why)
-{
-  WSADATA wsa;
-  WSAStartup(MAKEWORD(2, 2), &wsa);
-  {
-    std::lock_guard<std::mutex> lk(s_clientStateMutex);
-    s_clientFailed = false;
-    s_clientError.clear();
-  }
-  NetlinkClientSetSession(slot, name, password);
-  if (!s_sess.want)
-  {
-    why = "No such slot.";
-    return false;
-  }
-  // The handshake sends only while the client runs: a netplay seat has no link client thread (NetlinkClientStart)
-  // to set it, so without this it gave up at once ("No answer") and the host never saw a HELLO.
-  // NetlinkClientStop clears it again when the seat is left.
-  s_clientRun.store(true);
-  if (!SessionHandshake(host, why))
-  {
-    s_clientRun.store(false);
-    if (s_sess.sock != INVALID_SOCKET)
-    {
-      closesocket(s_sess.sock);
-      s_sess.sock = INVALID_SOCKET;
-    }
-    s_sess.want = false;
-    return false;
-  }
-  s_sess.up.store(true);
-  s_sess.run.store(true);
-  s_sess.thread = std::thread(SessionThread);
-  key = s_sess.key;
-  return true;
-}
-
-void NetlinkRoomInput(uint32_t signature)
-{
-  if (!s_sess.want || !s_sess.up.load())
-    return;
-  StreamProto::Input in = {};
-  {
-    std::lock_guard<std::mutex> lk(s_sess.lock);
-    StreamProto::FillHeader(in.h, StreamProto::T_INPUT, s_sess.key);
-    in.seq = ++s_sess.seq;
-  }
-  in.padConnected = 1;
-  in.buttons = signature;
-  SessSend(&in, sizeof(in), s_sess.inputAddr);
-}
-
-bool NetlinkRoomEnded(std::string &why)
-{
-  std::lock_guard<std::mutex> lk(s_clientStateMutex);
-  if (!s_clientFailed)
-    return false;
-  why = s_clientError;
-  return true;
-}
-
-int NetlinkRoomPingMs()
-{
-  return s_rttMs.load();
 }

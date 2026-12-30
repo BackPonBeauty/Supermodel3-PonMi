@@ -41,7 +41,7 @@ static void SpkSegNamesPublish(const SpkSegNames &s);
 #define RAM16 *(uint16_t*)&RAM
 #define CommRAM16 *(uint16_t*)&CommRAM
 
-void SpikeoutSoloFill(uint8_t *own, int N, unsigned size, int first, const uint8_t *const *real);	// SpikeoutSolo.inl (Model3.cpp)
+void SpikeoutSoloFill(uint8_t *own, int N, unsigned size);	// SpikeoutSolo.inl (Model3.cpp)
 
 static const uint64_t netGUID = 0x5bf177da34872;
 
@@ -248,11 +248,6 @@ Result CSimNetBoard::Init(uint8_t* netRAMPtr, uint8_t* netBufferPtr)
 	m_solo = m_spikeofe ? m_config["SoloLink"].ValueAsDefault<int>(0) : 0;
 	if (m_solo < 2 || m_solo > 8)
 		m_solo = 0;
-	if (m_solo && m_config["SoloNodes"].ValueAsDefault<int>(0) >= 2)	// (Main.cpp leaves it only for such a link)
-	{
-		m_fillTo = m_solo;
-		m_solo = 0;
-	}
 	m_clone = m_spikeofe && !m_solo && m_config["SatelliteClone"].ValueAsDefault<bool>(false);
 	if (m_clone)
 	{
@@ -467,10 +462,6 @@ void CSimNetBoard::RunFrame(void)
 					break;
 				numMachines = recv_data[0];
 
-				// 12/27 bots behind the real cabinets: the count of all, and the real ones in the high half
-				if (m_fillTo > numMachines + 1 && numMachines >= 1)
-					numMachines = (uint8_t)((numMachines << 4) | (m_fillTo - 1));
-
 				// send the number of other linked machines
 				m_link->Send(&numMachines, sizeof(numMachines));
 				m_link->Receive();
@@ -527,13 +518,6 @@ void CSimNetBoard::RunFrame(void)
 				break;
 			}
 
-			m_ring = (numMachines & 0xF) + 1;
-			if (m_spikeofe && (numMachines >> 4))
-			{
-				m_ring = (numMachines >> 4) + 1;
-				numMachines &= 0xF;
-				printf("SoloLink: a link of %d - %d cabinets, node %d here; the other %d are bots of node 1.\n", numMachines + 1, m_ring, machineIndex + 1, numMachines + 1 - m_ring);
-			}
 			m_numMachines = numMachines + 1;
 			m_machineIndex = machineIndex;
 
@@ -766,9 +750,7 @@ void CSimNetBoard::RunFrame(void)
 		if (m_clone)
 			CloneReady();
 		else if (m_solo)
-			SpikeoutSoloFill(CommRAM + 0x100, m_numMachines, m_segmentSize, 2, nullptr);
-		else if (m_ring < m_numMachines && m_ring >= 2)
-			RingWithBots();
+			SpikeoutSoloFill(CommRAM + 0x100, m_numMachines, m_segmentSize);
 		else
 		for (int i = 0; i < m_numMachines; i++)
 		{
@@ -824,60 +806,6 @@ void CSimNetBoard::RunFrame(void)
 	case State::error:
 		// do nothing
 		break;
-	}
-}
-
-// 12/27: the ring loop with bots behind the real cabinets. First as the plain one: every cabinet's block goes once around the
-// real ring. Then node 1, which has all of this frame now, makes the bots' blocks (nodes m_ring + 1 .. N) and passes them on.
-void CSimNetBoard::RingWithBots(void)
-{
-	const int N = m_numMachines, M = m_ring, k = m_machineIndex + 1;
-	const size_t size = m_segmentSize;
-	uint8_t* const seg = CommRAM + 0x100;
-	auto slot = [&](int node) { return seg + (node == k ? N : (k - node + N) % N) * size; };	// (our own comes back in slot N)
-	auto broken = [&]()
-	{
-		// link broken - send an "empty" packet to alert other machines
-		m_link->Send(nullptr, 0);
-		m_state = State::error;
-		m_status1 = 0x40;			// send "link broken" message to mainboard
-		if (m_netlinkServe || m_netlinkWatchServe)
-			NetlinkHostBroken();
-	};
-	std::vector<uint8_t> pkt(seg, seg + size);
-	for (int i = 0; i < M; i++)
-	{
-		m_link->Send(pkt.data(), (int)pkt.size());
-		auto& recv_data = m_link->Receive();
-		if (recv_data.size() != size)
-			return broken();
-		pkt.assign(recv_data.begin(), recv_data.end());
-		memcpy(slot(((k - 2 - i) % M + M) % M + 1), pkt.data(), size);		// whose block this is
-		NetStateRead(pkt);
-	}
-	if (k == 1)
-	{
-		const uint8_t* real[9] = {};
-		for (int n = 2; n <= M; n++)
-			real[n] = slot(n);
-		SpikeoutSoloFill(seg, N, (unsigned)size, M + 1, real);
-		pkt.clear();
-		for (int n = M + 1; n <= N; n++)
-			pkt.insert(pkt.end(), slot(n), slot(n) + size);
-		m_link->Send(pkt.data(), (int)pkt.size());
-	}
-	else
-	{
-		auto& recv_data = m_link->Receive();
-		if (recv_data.size() != size * (N - M))
-			return broken();
-		for (int n = M + 1; n <= N; n++)
-			memcpy(slot(n), recv_data.data() + (n - M - 1) * size, size);
-		if (k < M)
-		{
-			pkt.assign(recv_data.begin(), recv_data.end());
-			m_link->Send(pkt.data(), (int)pkt.size());
-		}
 	}
 }
 

@@ -792,9 +792,9 @@ static const UINT32 *SBHudRow(int tile, int vFine)
 		char fn[64];
 		bool ok = true;
 		snprintf(fn, sizeof(fn), "partover/hud_face_%d.rgba", n);
-		if (FILE *f = SBFile(fn)) { ok &= fread(s_face[n], 4, 32 * 40, f) == 32 * 40; fclose(f); } else if (n == 12) s_noFace = true; else ok = false;
+		if (Pak::Stream *f = SBFile(fn)) { ok &= fread(s_face[n], 4, 32 * 40, f) == 32 * 40; fclose(f); } else if (n == 12) s_noFace = true; else ok = false;
 		snprintf(fn, sizeof(fn), "partover/hud_name_%d.rgba", n);
-		if (FILE *f = SBFile(fn)) { ok &= fread(s_name[n], 4, nw * 8 * 16, f) == (size_t) (nw * 8 * 16); fclose(f); }
+		if (Pak::Stream *f = SBFile(fn)) { ok &= fread(s_name[n], 4, nw * 8 * 16, f) == (size_t) (nw * 8 * 16); fclose(f); }
 		else if (n == 12 || n == 15)	// 12/29: Junior, Akemi: ours
 			for (int y = 0; y < 16; y++) for (int x = 0; x < nw * 8; x++)
 			{
@@ -840,7 +840,7 @@ static bool SBSelReady()
 		for (int n = 0; n < 4; n++)
 		{
 			char fn[64]; snprintf(fn, sizeof(fn), "partover/sel_face_%d.rgba", n);
-			FILE *f = SBFile(fn);
+			Pak::Stream *f = SBFile(fn);
 			if (!f || fread(s_selFace[n], 4, 120 * 136, f) != 120 * 136) s_state = -1;
 			if (f) fclose(f);
 			snprintf(fn, sizeof(fn), "partover/sel_name_%d.a8", n);
@@ -919,7 +919,7 @@ static bool SBTeamReady()
 		for (int k = 0; k < 5; k++) for (int n = 0; n < 16; n++)
 		{
 			char fn[64]; snprintf(fn, sizeof(fn), "partover/team_%s_%d.rgb", nm[k], n); s_teamPic[k][n].resize(sz[k]);
-			FILE *f = SBFile(fn); if (!f || fread(s_teamPic[k][n].data(), 1, sz[k], f) != sz[k]) { if (n < 4) s = -1; else s_teamPic[k][n].clear(); } if (f) fclose(f);
+			Pak::Stream *f = SBFile(fn); if (!f || fread(s_teamPic[k][n].data(), 1, sz[k], f) != sz[k]) { if (n < 4) s = -1; else s_teamPic[k][n].clear(); } if (f) fclose(f);
 		}
 	}
 	return s > 0;
@@ -1041,7 +1041,7 @@ static void SBContRow(int row, int x0, int x1, int scrollX, int ty, UINT32 *line
 		for (int n = 0; n < 4; n++)
 		{
 			char fn[64]; snprintf(fn, sizeof(fn), "partover/hud_big_%d.rgba", n);
-			FILE *f = SBFile(fn);
+			Pak::Stream *f = SBFile(fn);
 			if (!f || fread(s_big[n], 4, 80 * 80, f) != 80 * 80) s_state = -1;
 			if (f) fclose(f);
 		}
@@ -1331,6 +1331,7 @@ void CTileGen::SetSkyScroll(bool on, float loops, float lagLoops, float lagLines
 extern int SB12Cell(int set, int body);
 extern bool g_sbChars; extern unsigned g_ppcTraceFrame; extern volatile int g_sel8Cell; volatile int g_selBody = -1;	// g_selBody: where the game's own cursor is
 volatile bool g_sel8Have = false, g_sel8On = false;	// our select is on the screen
+volatile bool g_sel8Loaded = false;	// 12/30 (owner: loaded a state from before the pick, just after picking, and the lever did nothing): a state was loaded, what was seen of the select before it no longer counts
 volatile int g_sel8Picked = 0;	// 12/28: frames the game has shown our face's negative on this select (= the pick is made)
 // the game's countdown, from its two digits (2 x 3 tiles each)
 template <class T> static int Sel8Time(T tile)
@@ -1372,7 +1373,7 @@ void CTileGen::SetCharSel(bool on)
 				else add(m_team.sb[i], m_team.body[i], false, 336, m_team.row[i] * 8, 112, 104);
 		}
 		Render2D->SetAiTeam(ap, m_aiHoles, m_colourOffsetRegs[1].r / 255.0f, m_colourOffsetRegs[1].g / 255.0f, m_colourOffsetRegs[1].b / 255.0f);
-		static CRender2D::Sel8 s_keep; CRender2D::Sel8 s; g_selBody = -1;
+		static CRender2D::Sel8 s_keep; if (g_sel8Loaded) { g_sel8Loaded = false; s_keep = CRender2D::Sel8(); g_sel8Picked = 0; } CRender2D::Sel8 s; g_selBody = -1;
 		if (on && m_sel8Hold) { s = s_keep; s.frame = g_ppcTraceFrame; }	// the gate closes over it
 		else if (on && g_sbChars && Render2D->Sel8Available())
 		{
