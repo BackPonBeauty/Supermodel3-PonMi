@@ -474,6 +474,8 @@ Click **"More info" → "Run anyway"** to start it.
 
 This software is distributed under the **GNU General Public License version 3 (GPL v3)**. The full text is in [LICENSE](LICENSE).
 
+`supermodel.exe` とそのソースは **GPL v3** です。自由に改変・再配布できますが、GPL v3 の条件に従ってください（配布するときは、改変の有無にかかわらず、ソースも GPL v3 で提供すること）。全文は [LICENSE](LICENSE) にあります。PonLuncher.exe は別のプログラムで、GPL ではありません（下の説明をご覧ください）。
+
 - It is based on [Supermodel3](https://github.com/trzy/Supermodel), which is GPL v3, so this modified program as a whole is GPL v3 as well.
 - The FFmpeg (`--enable-gpl`), x264 and x265 it contains are GPL too, and the distributed exe is under the GPL. Versions and build steps: [Docs/BUILD_FFMPEG.md](Docs/BUILD_FFMPEG.md).
 - Anyone may use, modify and redistribute it. When you distribute it (modified or not), provide the source under GPL v3 too.
