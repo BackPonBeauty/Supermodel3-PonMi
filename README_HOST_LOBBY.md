@@ -2,7 +2,7 @@
 
 ロビーは `supermodel.exe` の中にあります。ホストは PonLuncher から始めます。StreamReceiver は使いません。
 
-> Build 20270101
+> Build 20270102
 
 ---
 

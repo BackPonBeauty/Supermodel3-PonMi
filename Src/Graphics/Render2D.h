@@ -91,28 +91,33 @@ public:
 	void RenderSatelliteOverlay(const uint32_t *vramP, const uint32_t *pal, bool inGame, const std::string &title, const std::string &ticker, const struct SatHud *hud = nullptr);
 	void RenderEnemyOverlay(const uint32_t *vramP, const uint32_t *pal, const struct EnemyHud *hud, int x0);   // 11/25 ini EnemyHud
 	void SetSkyScroll(bool on, float loops, float lagLoops, float lagLines) { m_skyScrollOn = on; m_skyScrollU = loops; m_skyLagU = lagLoops; m_skyLagV = lagLines; }   // 12/03 (owner): the stretched background moves with the 3D
+	// 2027-01-02 (owner: THE NEW TEAM's pictures black with GPUMultiThreaded): the pictures are made into textures here, by the render
+	// thread, before the first frame - the first ask comes from the main board's thread, which has no OpenGL.
+	void LoadPictures(void) { for (int i = 0; i < 4; i++) TitleAvailable(i); AiFacesAvailable(); AiTeamAvailable(); Sel8Available(); }
+	// What the main board's thread sets for a frame (SetTitle ... SetCharSelSB, SetMini) is taken over here, while it stands still.
+	void CommitPictures(void);
 	bool TitleAvailable(int idx);                                // 12/01 (owner): picture idx (0 title_white.png, 1 title_yellow.png, 2 CharSel.png) found (loaded on the first ask)
-	void SetTitle(int idx) { m_titleIdx = idx; }                 // -1 = none
+	void SetTitle(int idx) { m_next.titleIdx = idx; }                 // -1 = none
 	// 12/22 (owner: a character select like Spikers Battle's): all 8 at once from partover/sel8.bin (spkrbtl_work/sel8_gen.py)
 	struct Sel8 { bool on = false, faces = false, flash = false, cont = false; float contY = 0.0f; int cell = 0, time = -1; unsigned frame = 0; float off[3] = {}; };
 	bool Sel8Available(void);
 	// 12/28 (owner: the pictures made with AI on the select, the gate and the HUD): Config\ai_faces.png (8 x 2 select faces of 200 x 306, below them
 	// 8 x 2 HUD faces of 200 x 250, in the select's order) and Config\ai_gate.png. Without the files everything is as before.
 	bool AiFacesAvailable(void);
-	void SetAiHud(int cell, float r, float g, float b) { m_aiHud = cell; m_aiOff[0] = r; m_aiOff[1] = g; m_aiOff[2] = b; }	// -1 = none
+	void SetAiHud(int cell, float r, float g, float b) { m_next.aiHud = cell; m_next.aiOff[0] = r; m_next.aiOff[1] = g; m_next.aiOff[2] = b; }	// -1 = none
 	// 12/28 (owner: THE NEW TEAM too): Config\ai_team.png (3328 x 3360: 8 x 2 whole figures of 416 x 768, 8 x 2 busts of 416 x 528, the backdrop
 	// of the figure 416 x 768). They are drawn under the top surface, where the layer's lines leave them open.
 	struct AiPic { int cell; bool body; float x, y, w, h; };
 	bool AiTeamAvailable(void);
   int AiTeamCols(void) const { return m_aiTeamCols; }
-	void SetAiTeamShown(bool on) { m_aiTeamShown = on; }	// the lines were really left open in this frame
-	void SetAiTeam(const AiPic *p, int n, float r, float g, float b) { m_aiTeamN = n; for (int i = 0; i < n; i++) m_aiPic[i] = p[i]; m_aiTeamOff[0] = r; m_aiTeamOff[1] = g; m_aiTeamOff[2] = b; }
-	void SetSel8(const Sel8 &s) { m_sel8 = s; }
+	void SetAiTeamShown(bool on) { m_next.aiTeamShown = on; }	// the lines were really left open in this frame
+	void SetAiTeam(const AiPic *p, int n, float r, float g, float b) { m_next.aiTeamN = n; for (int i = 0; i < n; i++) m_next.aiPic[i] = p[i]; m_next.aiTeamOff[0] = r; m_next.aiTeamOff[1] = g; m_next.aiTeamOff[2] = b; }
+	void SetSel8(const Sel8 &s) { m_next.sel8 = s; }
 	// 12/29 (owner): the HUD at half the size (AllyList.h): parts = MINI_ bits, px = 496 x 384 with the game's own pixels of them,
 	// at = where the n bars stood, in the list's order
 	void SetMini(int parts, const uint32_t *px, const int (*at)[2], int n, float r, float g, float b);
-	void SetCharSel(bool on) { m_charSelOn = on; }
-	void SetCharSelSB(bool on) { m_charSelSB = on; }	// 12/21: the faces are all the game layer's (the Spikers Battle four)
+	void SetCharSel(bool on) { m_next.charSelOn = on; }
+	void SetCharSelSB(bool on) { m_next.charSelSB = on; }	// 12/21: the faces are all the game layer's (the Spikers Battle four)
 	void SetGate(bool on, int top, int bottom, bool full, bool gate) { m_gateOn = on; m_gateReal = gate; m_gateTop = top; m_gateBot = bottom; m_gateFull = full; }   // 12/01 (owner): the gate before a game -> title_gate.png               // 12/01 (owner): the character select screen (bottom layers) -> CharSel.png
 	void SetTitleOffset(float r, float g, float b) { m_titleOff[0] = r; m_titleOff[1] = g; m_titleOff[2] = b; }
 	void SetGateOffset(float r, float g, float b) { m_gateOff[0] = r; m_gateOff[1] = g; m_gateOff[2] = b; }   // 12/01 (owner): layers 2 / 3 colour offset (fades)
@@ -264,6 +269,14 @@ private:
 	bool   Sel8Program(void);
 	void   DrawAiHud(void);
 	void   DrawAiTeam(bool wide);
+	struct	// set for the next frame (CommitPictures)
+	{
+		int titleIdx = -1, aiHud = -1, aiTeamN = 0;
+		bool charSelOn = false, charSelSB = false, aiTeamShown = false;
+		Sel8 sel8; AiPic aiPic[8] = {}; float aiOff[3] = {}, aiTeamOff[3] = {};
+		int miniParts = 0, miniN = 0, miniAt[8][2] = {}; float miniOff[3] = {};
+		std::vector<uint32_t> miniPx;
+	} m_next;
 	bool   m_aiTeamShown = false;
 	int    m_aiCols = 8, m_aiTeamCols = 8, m_aiTeamState = 0, m_aiTeamN = 0;
 	GLuint m_aiTeamTex = 0;

@@ -815,10 +815,20 @@ void CRender2D::DrawAiTeam(bool wide)
 
 void CRender2D::SetMini(int parts, const uint32_t *px, const int (*at)[2], int n, float r, float g, float b)
 {
-	m_miniParts = parts; m_miniN = parts ? std::min(n, 8) : 0;
-	if (parts) m_miniPx.assign(px, px + 496 * 384);
-	for (int i = 0; i < m_miniN; i++) { m_miniAt[i][0] = at[i][0]; m_miniAt[i][1] = at[i][1]; }
-	m_miniOff[0] = r; m_miniOff[1] = g; m_miniOff[2] = b;
+	m_next.miniParts = parts; m_next.miniN = parts ? std::min(n, 8) : 0;
+	if (parts) m_next.miniPx.assign(px, px + 496 * 384);
+	for (int i = 0; i < m_next.miniN; i++) { m_next.miniAt[i][0] = at[i][0]; m_next.miniAt[i][1] = at[i][1]; }
+	m_next.miniOff[0] = r; m_next.miniOff[1] = g; m_next.miniOff[2] = b;
+}
+
+void CRender2D::CommitPictures(void)
+{
+	const auto &n = m_next;
+	m_titleIdx = n.titleIdx; m_charSelOn = n.charSelOn; m_charSelSB = n.charSelSB; m_sel8 = n.sel8;
+	m_aiHud = n.aiHud; m_aiTeamN = n.aiTeamN; m_aiTeamShown = n.aiTeamShown;
+	memcpy(m_aiPic, n.aiPic, sizeof(m_aiPic)); memcpy(m_aiOff, n.aiOff, sizeof(m_aiOff)); memcpy(m_aiTeamOff, n.aiTeamOff, sizeof(m_aiTeamOff));
+	m_miniParts = n.miniParts; m_miniN = n.miniN; memcpy(m_miniAt, n.miniAt, sizeof(m_miniAt)); memcpy(m_miniOff, n.miniOff, sizeof(m_miniOff));
+	if (m_miniParts) m_miniPx = n.miniPx;
 }
 
 // a picture with a black edge from how much of each pixel is inside (0-255), white inside

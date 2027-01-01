@@ -4694,9 +4694,13 @@ static UINT32 GetTicks(void)
   return UINT32(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
 }
 
+namespace New3D { void SBSync(void); }	// New3D.cpp
+
 void CModel3::RunFrame(void)
 {
   UINT32 start = GetTicks();
+
+  { static bool s_pics = false; if (!s_pics) { s_pics = true; if (m_game.name == "spikeofe") TileGen.LoadPictures(); } }
 
   // See if currently running multi-threaded
   if (m_multiThreaded)
@@ -7024,6 +7028,49 @@ void CModel3::SyncGPUs(void)
   if (g_atkLog) AtkLogUpdate(ram);
   if (g_holdLogOn) HoldLogUpdate(ram);
 
+  // 2027-01-02: the sky's scroll and what the 3D shows of the new characters go with this frame (read in RenderFrame / New3D, they
+  // were the next frame's with GPUMultiThreaded)
+  if (m_game.name == "spikeofe")   // 12/03 (owner): the stretched background scrolls with the 3D (Render2D::RenderFrameBottom)
+  {
+    // The game (0x50834) scrolls the sky by the camera's 16-bit yaw (camera +0x2A, 496 pixels per 13098 = 72 degrees), one
+    // frame late - the same value here. Its changes are added up, so that nothing jumps where the yaw goes over 0.
+    // Up / down: camera +0x28, 384 lines per 10689 (looking up = the sky lower), one frame late too. What changed since: the lag.
+    static float loops = 0.0f, prevLoops = 0.0f; static UINT16 lastYaw = 0, lastPitch = 0; float lagLines = 0.0f;
+    float satLoops = 0.0f;   // 12/05: the satellite camera's turn past the game's (loops)
+    const UINT32 cam = *(const UINT32 *) &ram[0x104150] & 0x7FFFFF;
+    loops = prevLoops;
+    if (cam >= 0x100000 && cam < 0x800000 - 0x410)
+    {
+      const UINT16 yw = *(const UINT16 *) &ram[(cam + 0x2A) ^ 2];
+      prevLoops += (float) (INT16) (yw - lastYaw) / 13098.0f; lastYaw = yw;
+      const UINT16 pt = *(const UINT16 *) &ram[(cam + 0x28) ^ 2];
+      lagLines = (float) (INT16) (pt - lastPitch) * (384.0f / 10689.0f); lastPitch = pt;
+      // 12/05 (owner): the satellite draws the 3D with its own camera - the sky moves up / down by the difference between
+      // its camera's pitch and the game's (the game scrolled the sky by its own; 10689 per 384 lines, 65536 a turn)
+      auto pitchOf = [](const float *e, const float *t) {
+        const float dx = t[0] - e[0], dy = t[1] - e[1], dz = t[2] - e[2];
+        return std::atan2(dy, std::sqrt(dx * dx + dz * dz));
+      };
+      float ge[3], gt[3];
+      for (int k = 0; k < 3; k++) { ge[k] = *(const float *) &ram[cam + 0x10 + 4 * k]; gt[k] = *(const float *) &ram[cam + 0x404 + 4 * k]; }
+      if (g_satView.on && g_satView.inGame && g_satView.cam && g_satView.camValid)
+      {
+        const float d = pitchOf(g_satView.camEye, g_satView.camTgt) - pitchOf(ge, gt);   // + = the satellite looks higher
+        lagLines += d * (65536.0f / 6.2831853f) * (384.0f / 10689.0f);
+        // 12/05 (owner: the satellite's sky went across at the 4:3 speed): across too - the turn of its camera past the
+        // game's (the game's +0x2A = pi + atan2(dx, dz), x 65536 / 2 pi, same sign: checked 12/05), 13098 per loop
+        auto yawOf = [](const float *e, const float *t) { return std::atan2(t[0] - e[0], t[2] - e[2]); };
+        float dy = yawOf(g_satView.camEye, g_satView.camTgt) - yawOf(ge, gt);
+        while (dy > 3.14159265f) dy -= 6.2831853f;
+        while (dy < -3.14159265f) dy += 6.2831853f;
+        satLoops = dy * (65536.0f / 6.2831853f) / 13098.0f;   // (the game's +0x28 = this pitch x 65536 / 2 pi, same sign: checked 12/05)
+      }
+    }
+    // in a game, not on the map explanations (their picture is in these layers too and would be cut)
+    const int ar = ram[0x10402D ^ 3];
+    TileGen.SetSkyScroll(ram[0x104008 ^ 3] == 7 && ar != 22 && ar != 55 && ar != 57 && ar != 59 && ar != 90 && ar != 91 && ar != 93 && ar != 95, loops, prevLoops - loops + satLoops, lagLines);
+  }
+  New3D::SBSync();
   timings.syncSize = GPU.SyncSnapshots() + TileGen.SyncSnapshots();
   gpusReady = true;
 
@@ -7070,46 +7117,6 @@ void CModel3::RenderFrame(void)
     TileGen.BeginFrame();
     GPU.BeginFrame();
     TileGen.PreRenderFrame();
-    if (m_game.name == "spikeofe")   // 12/03 (owner): the stretched background scrolls with the 3D (Render2D::RenderFrameBottom)
-    {
-      // The game (0x50834) scrolls the sky by the camera's 16-bit yaw (camera +0x2A, 496 pixels per 13098 = 72 degrees), one
-      // frame late - the same value here. Its changes are added up, so that nothing jumps where the yaw goes over 0.
-      // Up / down: camera +0x28, 384 lines per 10689 (looking up = the sky lower), one frame late too. What changed since: the lag.
-      static float loops = 0.0f, prevLoops = 0.0f; static UINT16 lastYaw = 0, lastPitch = 0; float lagLines = 0.0f;
-      float satLoops = 0.0f;   // 12/05: the satellite camera's turn past the game's (loops)
-      const UINT32 cam = *(const UINT32 *) &ram[0x104150] & 0x7FFFFF;
-      loops = prevLoops;
-      if (cam >= 0x100000 && cam < 0x800000 - 0x410)
-      {
-        const UINT16 yw = *(const UINT16 *) &ram[(cam + 0x2A) ^ 2];
-        prevLoops += (float) (INT16) (yw - lastYaw) / 13098.0f; lastYaw = yw;
-        const UINT16 pt = *(const UINT16 *) &ram[(cam + 0x28) ^ 2];
-        lagLines = (float) (INT16) (pt - lastPitch) * (384.0f / 10689.0f); lastPitch = pt;
-        // 12/05 (owner): the satellite draws the 3D with its own camera - the sky moves up / down by the difference between
-        // its camera's pitch and the game's (the game scrolled the sky by its own; 10689 per 384 lines, 65536 a turn)
-        auto pitchOf = [](const float *e, const float *t) {
-          const float dx = t[0] - e[0], dy = t[1] - e[1], dz = t[2] - e[2];
-          return std::atan2(dy, std::sqrt(dx * dx + dz * dz));
-        };
-        float ge[3], gt[3];
-        for (int k = 0; k < 3; k++) { ge[k] = *(const float *) &ram[cam + 0x10 + 4 * k]; gt[k] = *(const float *) &ram[cam + 0x404 + 4 * k]; }
-        if (g_satView.on && g_satView.inGame && g_satView.cam && g_satView.camValid)
-        {
-          const float d = pitchOf(g_satView.camEye, g_satView.camTgt) - pitchOf(ge, gt);   // + = the satellite looks higher
-          lagLines += d * (65536.0f / 6.2831853f) * (384.0f / 10689.0f);
-          // 12/05 (owner: the satellite's sky went across at the 4:3 speed): across too - the turn of its camera past the
-          // game's (the game's +0x2A = pi + atan2(dx, dz), x 65536 / 2 pi, same sign: checked 12/05), 13098 per loop
-          auto yawOf = [](const float *e, const float *t) { return std::atan2(t[0] - e[0], t[2] - e[2]); };
-          float dy = yawOf(g_satView.camEye, g_satView.camTgt) - yawOf(ge, gt);
-          while (dy > 3.14159265f) dy -= 6.2831853f;
-          while (dy < -3.14159265f) dy += 6.2831853f;
-          satLoops = dy * (65536.0f / 6.2831853f) / 13098.0f;   // (the game's +0x28 = this pitch x 65536 / 2 pi, same sign: checked 12/05)
-        }
-      }
-      // in a game, not on the map explanations (their picture is in these layers too and would be cut)
-      const int ar = ram[0x10402D ^ 3];
-      TileGen.SetSkyScroll(ram[0x104008 ^ 3] == 7 && ar != 22 && ar != 55 && ar != 57 && ar != 59 && ar != 90 && ar != 91 && ar != 93 && ar != 95, loops, prevLoops - loops + satLoops, lagLines);
-    }
     TileGen.RenderFrameBottom();
     GPU.RenderFrame();
     if (!(g_satView.on && g_satView.hideUI && g_satView.inGame))   // 11/20 satellite clone: no HUD

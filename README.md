@@ -9,7 +9,7 @@ A Windows build of the Sega Model 3 emulator [Supermodel](https://github.com/trz
 
 ### [⬇️ 最新版をダウンロード / Download the latest version](https://github.com/BackPonBeauty/Supermodel3-PonMi/releases/latest)
 
-> Build 20270101 / PonLuncher 3.1.3 · Windows 10 / 11, 64-bit
+> Build 20270102 / PonLuncher 3.1.4 · Windows 10 / 11, 64-bit
 
 **ファンが作った非公式のもので、セガとは関係ありません。無料です。ゲームのROMは入っていません。ゲームやキャラクターの名前などの権利は、それぞれの権利者のものです。**
 
@@ -165,6 +165,7 @@ All tabs, options and slot types: [Hosting](#-hosting)
 
 ## 🆕 What's new
 
+- **20270102** — with `GPUMultiThreaded = 1`, our own pictures on the 2D screens are loaded properly, and they and the additional characters are drawn from the same frame as the rest. Link play with many cabinets runs lighter, and its log files are no longer written. Everybody in a game needs this same version. The pictures for the loading screen, the joining screen and the faces beside the life bars, missing from the earlier zips, are now included (`PonMi\Config\ai_gate.png`, `ai_team.png`, `ai_faces.png`). The rows of the DEVELOP tab no longer lie under SAVE. PonLuncher 3.1.4
 - **20270101** — **a game now starts only for members of [our Discord server](https://discord.com/invite/zpKBFDA52f)**, SOLO too; a Discord login alone is no longer enough. Merged with the official Supermodel of 2027-01-01: Namco System 21, 22 and 23 support and force feedback effects. Link play no longer goes out of step when a player or a bot gets one of the additional characters on the select screen, and the same character picked twice gets its costume colours in the right order. The shadows on the satellite screen stand still. The lobby's Discord message no longer shows the host's IP, and becomes GAME OVER when the host closes. Make `spkpatch.pak` and `sbchars.pak` again with **SpkPatchMaker v1.1** and **SBCharMaker v16.1**. PonLuncher 3.1.2
 - **20261231** — **the 8-player patches are a file of their own**, `spkpatch.pak`, which you make from your own ROM with **SpkPatchMaker** (on the [SBCharMaker page](https://github.com/BackPonBeauty/SBCharMaker/releases)). Without it Spikeout Final Edition is the original game: up to 4 linked players and its own four characters. **`spkpatch.pak` and `sbchars.pak` work only on the PC they were made on**; make `sbchars.pak` again with SBCharMaker v16. **HP LOW** on the DEVELOP tab starts the players in the HELP state. The host and lobby buttons are gone from the emulator's own window: use PonLuncher. The lobby's host list is shown only after the Discord login. PonLuncher 3.1.1
 - **20261230** — takes the place of 20261229, which was withdrawn for its defects. The additional characters stand on the floor at their own height, AKEMI has a look of her own, and GORN, ALBERTO, HIKARU and FENGLI have their costume colours from blue on. **The `sbchars.pak` made with SBCharMaker v15.1 is read again** (one made with v16 too), and JUNIOR and AKEMI come with it. The figures of MAKE A TEAM!! no longer shake, and the demo's camera is back in its place. PonLuncher 3.1.0

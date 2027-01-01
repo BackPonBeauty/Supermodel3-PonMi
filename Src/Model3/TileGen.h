@@ -141,6 +141,8 @@ public:
 	 * Invokes the equivalent method in the underlying 2D renderer.
 	 */
 	void RenderFrameTop(void);
+	void LoadPictures(void);	// 2027-01-02: our pictures, on the render thread before the first frame
+	void SyncPictures(void);
 
 	/*
 	 * EndFrame(void):

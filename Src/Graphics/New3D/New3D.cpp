@@ -56,6 +56,30 @@ extern volatile UINT8 g_sbBody[8]; extern volatile float g_sbPos[8][3]; extern v
 extern volatile UINT8 g_sbSlot[8];	// 12/20 SBChars (Model3.cpp / Real3D.cpp)
 extern volatile int g_sbSelect; extern unsigned g_ppcTraceFrame; extern volatile bool g_sel8On;
 extern int g_spkSlotTex[8][3];
+// 2027-01-02: with GPUMultiThreaded the main board's thread is at the next frame while this one is drawn - everything below reads
+// the copy made between the two (SBSync, called by CModel3::SyncGPUs)
+static struct { UINT8 colour[8], body[8], slot[8]; INT16 hand[8][2]; float pos[8][3]; int self, select; bool sel8On; int slotTex[8][3]; } s_sbShown;
+static void SBTakeOver()
+{
+	auto &d = s_sbShown;
+	for (int i = 0; i < 8; i++)
+	{
+		d.colour[i] = g_sbColour[i]; d.body[i] = g_sbBody[i]; d.slot[i] = g_sbSlot[i];
+		for (int k = 0; k < 2; k++) d.hand[i][k] = g_sbHand[i][k];
+		for (int k = 0; k < 3; k++) { d.pos[i][k] = g_sbPos[i][k]; d.slotTex[i][k] = g_spkSlotTex[i][k]; }
+	}
+	d.self = g_sbSelf; d.select = g_sbSelect; d.sel8On = g_sel8On;
+}
+namespace New3D { void SBSync(void) { SBTakeOver(); } }
+#define g_sbColour s_sbShown.colour
+#define g_sbBody s_sbShown.body
+#define g_sbSlot s_sbShown.slot
+#define g_sbHand s_sbShown.hand
+#define g_sbPos s_sbShown.pos
+#define g_sbSelf s_sbShown.self
+#define g_sbSelect s_sbShown.select
+#define g_sel8On s_sbShown.sel8On
+#define g_spkSlotTex s_sbShown.slotTex
 
 namespace New3D {
 static bool s_beside = false;			// 12/28: the node is beside the picture, only wanted for the roof map

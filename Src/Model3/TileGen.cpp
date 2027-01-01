@@ -184,6 +184,7 @@ UINT32 CTileGen::SyncSnapshots(void)
 	}
 
 	Render2D->AttachDrawBuffers(m_drawSurfaceRO[0], m_drawSurfaceRO[1]);
+	SyncPictures();
 	
 	return UINT32(0);
 }
@@ -203,8 +204,11 @@ void CTileGen::RenderFrameBottom(void)
   Render2D->RenderFrameBottom();
 }
 
-void CTileGen::RenderFrameTop(void)
+// 2027-01-02: what the renderer needs to know of the 2D memory, read while the main board stands still (SyncSnapshots); it ran in
+// RenderFrameTop, where the main board is already at the next frame with GPUMultiThreaded.
+void CTileGen::SyncPictures(void)
 {
+  Render2D->CommitPictures();
   Render2D->SetTitleOffset(m_colourOffsetRegs[1].r / 255.0f, m_colourOffsetRegs[1].g / 255.0f, m_colourOffsetRegs[1].b / 255.0f);
   // 12/01 (owner): the gate before a game (layer 0, modes 07 08 / 07 09): it starts with the yellow SPIKEOUT FINAL EDITION
   // between the red plates, then the plates slide out. Column x 10 of layer 0: all drawn = the whole gate (starting on a red plate at line 0); else
@@ -261,7 +265,16 @@ void CTileGen::RenderFrameTop(void)
     Render2D->SetGate(on, top, bot, full, gate);
     Render2D->SetGateOffset(m_colourOffsetRegs[0].r / 255.0f, m_colourOffsetRegs[0].g / 255.0f, m_colourOffsetRegs[0].b / 255.0f);
   }
+}
+
+void CTileGen::RenderFrameTop(void)
+{
   Render2D->RenderFrameTop();
+}
+
+void CTileGen::LoadPictures(void)
+{
+  Render2D->LoadPictures();
 }
 
 void CTileGen::SatOverlay(bool inGame, const std::string &title, const std::string &ticker, const SatHud *hud)
