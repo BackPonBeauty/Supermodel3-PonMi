@@ -30,7 +30,7 @@
 #include "Netlink.h"
 #include <mutex>
 struct SpkSegName1 { unsigned char link, body; unsigned short game;	// 12/22: the link state (+4), the game (+0x3C), the body + 1 (SBChars)
- bool ok, bot; char name[128]; uint8_t av[25]; uint8_t sb, cell; };   // 12/20 sb: +0x2F8 SBChars (Model3.cpp)   // 12/11: av = +0x2DC, the Discord avatar   // 12/05: the name tags (Model3.cpp reads these under g_spkSegNamesMx)
+ bool ok, bot; char name[128]; uint8_t av[25]; uint8_t sb, cell; bool sbOk; };   // 12/20 sb: +0x2F8 SBChars (Model3.cpp)   // 12/11: av = +0x2DC, the Discord avatar   // 12/05: the name tags (Model3.cpp reads these under g_spkSegNamesMx)
 struct SpkSegNames { unsigned seq; SpkSegName1 n[8]; };
 extern std::mutex g_spkSegNamesMx;
 extern SpkSegNames g_spkSegNames;
@@ -1186,6 +1186,16 @@ static void SpkSegName(const char *seg, size_t size, int node, SpkSegNames &out)
 		}
 	SpkSegName1 &e = out.n[node - 1];
 	memset(&e, 0, sizeof(e));
+	// 01/01 (owner: 4 REMOTE seats, ORIGINAL + BOT RANDOM CHAR: out of step from the first stage on): on the select screen the game
+	// sends no link record, so the set picked there reached the other cabinets only in the stage, where it was held for 60 frames.
+	// The input record is sent in every frame and has it (PutInputRecord); SOLO's other seats have no input record
+	auto word = [&](size_t o) { return ((uint32_t)at(o) << 24) | ((uint32_t)at(o + 1) << 16) | ((uint32_t)at(o + 2) << 8) | at(o + 3); };
+	const uint32_t sw = sz >= kSatInputOffset + 0x20 && at(kSatInputOffset) == kSatInputMagic ? word(kSatInputOffset + 24) : 0;
+	if ((sw >> 16) == 0x5342u)
+	{
+		e.sb = (uint8_t)std::min<uint32_t>(sw & 7, 4);
+		e.sbOk = true;
+	}
 	if (found == (size_t)-1)
 		return;
 	e.ok = true;
@@ -1199,7 +1209,7 @@ static void SpkSegName(const char *seg, size_t size, int node, SpkSegNames &out)
 	for (size_t i = 0; i < 25 && found + 0x2DC + i < sz; i++)
 		e.av[i] = at(found + 0x2DC + i);
 	if (((uint32_t)at(found + 0x2F8) << 8 | at(found + 0x2F9)) == 0x5342u)	// 12/20 SBChars: "SB", then 0 / 1
-	{ e.sb = std::min(at(found + 0x2FB) & 7, 4); e.body = at(found + 0x2FA) & 7; e.cell = at(found + 0x2FA) >> 3; }	// 12/25 cell: the select screen's cursor + 1 (0 = no select)	// 12/22 (owner: the new four came as the old ones on the others): 2 = the third set
+	{ if (!e.sbOk) e.sb = std::min(at(found + 0x2FB) & 7, 4); e.sbOk = true; e.body = at(found + 0x2FA) & 7; e.cell = at(found + 0x2FA) >> 3; }	// 12/25 cell: the select screen's cursor + 1 (0 = no select)	// 12/22 (owner: the new four came as the old ones on the others): 2 = the third set
 	e.link = at(found + 4); e.game = (unsigned short) (at(found + 0x3C) << 8 | at(found + 0x3D));
 }
 static void SpkSegNamesPublish(const SpkSegNames &s)

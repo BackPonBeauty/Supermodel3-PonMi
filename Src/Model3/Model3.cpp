@@ -1690,11 +1690,16 @@ static UINT8 *g_costumeRandRam = nullptr;
 // the same character (0x7347C), and the game only knows the four bodies: Akemi and Shenlong counted as one. The set each
 // cabinet sends (+0x2F8, in the same record as the body +0x25) counts too. Returns the body, or none if the sets differ
 static UINT8 *g_colourRam = nullptr;
+// 01/01 (owner: with BOT RANDOM CHAR the colours did not begin with red): the colours are given as the stage begins, when the game's records
+// still hold the set from before the select. The sets as every cabinet sent them last, by cabinet (SpikeoutSBCharsTick; the same in the same
+// frame on all of them), 0xFF = not known: the record's
+static UINT8 s_sbSent[9] = { 255, 255, 255, 255, 255, 255, 255, 255, 255 };
 static UINT32 SpikeoutColourBody(const UINT8 *ram, UINT32 other, UINT32 node)
 {
 	const auto setOf = [&](UINT32 rec) -> UINT32
 	{
 		rec &= 0x7FFFFF;
+		for (UINT32 n = 1; n <= 8; n++) if ((*(const UINT32 *) &ram[0x150060 + 4 * n] & 0x7FFFFF) == rec && s_sbSent[n] != 0xFF) return s_sbSent[n];
 		const UINT32 w = rec >= 0x100000 && rec < 0x7FFC00 ? *(const UINT32 *) &ram[(rec & ~3u) + 0x2F8] : 0;
 		return (w >> 16) == 0x5342u ? (w & 7) : 0;
 	};
@@ -1709,7 +1714,8 @@ static UINT32 SpikeoutColourOrder(const UINT8 *ram, UINT32 node, UINT32 c)
 	const UINT32 rec = *(const UINT32 *) &ram[0x150060 + 4 * (node & 15)] & 0x7FFFFF;
 	const UINT32 w = rec >= 0x100000 && rec < 0x7FFC00 ? *(const UINT32 *) &ram[(rec & ~3u) + 0x2F8] : 0;
 	c &= 7;
-	return (w >> 16) == 0x5342u && (w & 7) == 1 && c < 2 ? c ^ 1 : c;
+	const UINT32 n = node & 15, set = n >= 1 && n <= 8 && s_sbSent[n] != 0xFF ? s_sbSent[n] : (w >> 16) == 0x5342u ? (w & 7) : 0;
+	return set == 1 && c < 2 ? c ^ 1 : c;
 }
 static void SpikeoutCostumeRandom(UINT8 *ram)
 {
@@ -5642,7 +5648,7 @@ extern SpkCloneRec g_spkCloneRecs[4];
 extern volatile int g_spkCloneRecN;
 extern volatile unsigned g_spkCloneOwnSeq;
 struct SpkSegName1 { unsigned char link, body; unsigned short game;	// 12/22: the link state (+4), the game (+0x3C), the body + 1 (SBChars)
- bool ok, bot; char name[128]; uint8_t av[25]; uint8_t sb, cell; };   // 12/05: SimNetBoard.cpp - every node's name / bot mark from its segment   // 12/20 sb: +0x2F8 SBChars
+ bool ok, bot; char name[128]; uint8_t av[25]; uint8_t sb, cell; bool sbOk; };   // 12/05: SimNetBoard.cpp - every node's name / bot mark from its segment   // 12/20 sb: +0x2F8 SBChars
 struct SpkSegNames { unsigned seq; SpkSegName1 n[8]; };
 extern SpkSegNames g_spkSegNames;
 extern std::mutex g_spkSegNamesMx;
@@ -6116,7 +6122,7 @@ static void SpikeoutSBCharsTick(UINT8 *ram)
 	if (!g_satClone.on) g_satInRec.sbWord = *(const UINT32 *) &ram[0x140100 + 0x2F8];	// 12/26: goes to a NETLINK client with this frame's inputs
 	UINT8 sl[8] = {};
 	const unsigned total = ram[0x10065A ^ 3], self = ram[0x10065B ^ 3];
-	if (total < 1 || total > 8 || self < 1 || self > total) sl[0] = s_pub;
+	if (total < 1 || total > 8 || self < 1 || self > total) { sl[0] = s_pub; memset(s_sbSent, 255, sizeof(s_sbSent)); }
 	else
 	{
 		SpkSegNames seg;
@@ -6127,6 +6133,7 @@ static void SpikeoutSBCharsTick(UINT8 *ram)
 		static unsigned seqLast = 0; static int still = 0;
 		if (seg.seq == seqLast) still++; else { still = 0; seqLast = seg.seq; }
 		const bool segFresh = seg.seq != 0 && still < 30;
+		for (unsigned n = 1; n <= 8; n++) s_sbSent[n] = segFresh && n <= total && seg.n[n - 1].sbOk ? seg.n[n - 1].sb : 255;	// (the costume colours)
 		for (unsigned n = 0; n < total; n++)
 		{
 			UINT32 rec = 0x140100;
@@ -6138,7 +6145,7 @@ static void SpikeoutSBCharsTick(UINT8 *ram)
 			const unsigned node = ((self - 1 + 8 * total - n) % total) + 1;
 			UINT8 f = 0;
 			if (n == 0 && !spectator) f = s_pub;
-			else if (segFresh && seg.n[node - 1].ok) f = seg.n[node - 1].sb;
+			else if (segFresh && (seg.n[node - 1].ok || seg.n[node - 1].sbOk)) f = seg.n[node - 1].sb;
 			else { const UINT32 w = *(const UINT32 *) &ram[rec + 0x2F8]; if ((w >> 16) == 0x5342u) f = (UINT8) (w & 7); }
 			if (f > 4) f = 0;
 			sl[node - 1] = f;
