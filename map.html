@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="ja" data-lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>敵出現マップ・3Dマップ｜Supermodel3-PonMi</title>
+<meta name="title-ja" content="敵出現マップ・3Dマップ｜Supermodel3-PonMi"><meta name="title-en" content="Enemy maps, 2D and 3D | Supermodel3-PonMi">
+<meta name="description" content="スパイクアウト ファイナルエディションの敵の出現位置と3Dマップ">
+<meta property="og:title" content="Enemy maps, 2D and 3D | Supermodel3-PonMi"><meta property="og:description" content="スパイクアウト ファイナルエディションの敵の出現位置と3Dマップ"><meta property="og:type" content="website">
+<link rel="icon" href="img/icon_8.png"><link rel="stylesheet" href="style.css"><script src="site.js"></script>
+</head>
+<body>
+<header class="bar"><div class="wrap"><a class="home" href="index.html" aria-label="Supermodel3-PonMi"><img src="img/icon_8.png" alt="" width="36" height="36"></a>
+<a href="data.html"><span data-ja>データ</span><span data-en>Data</span></a><a href="map.html" aria-current="page"><span data-ja>マップ</span><span data-en>Maps</span></a><a href="https://github.com/BackPonBeauty/Supermodel3-PonMi">GitHub</a>
+<button class="lang" type="button"><span data-ja><span lang="en">English</span></span><span data-en><span lang="ja">日本語</span></span></button></div></header>
+<main>
+<div class="head"><div class="wrap"><h1><span data-ja>敵出現マップ / 3Dマップ</span><span data-en>Enemy maps, 2D and 3D</span></h1><p data-ja>点を押すと、そこから出る敵が分かります。</p><p data-en>Press a dot to see who comes out there.</p></div></div>
+<section style="padding-top:26px"><div class="wrap"><div class="ctl"><label><span data-ja>ステージ</span><span data-en>Stage</span><select id="st"></select></label><label><span data-ja>エリア</span><span data-en>Area</span><select id="ar"></select></label>
+<div><span class="f"><span data-ja>人数</span><span data-en>Players</span></span><div class="seg" id="pl"></div></div><div><span class="f"><span data-ja>見え方</span><span data-en>View</span></span><div class="seg" id="vw"></div></div></div>
+<div class="map"><div><div class="view"><canvas id="gl"></canvas><canvas id="top" role="img"></canvas><div class="zoom"><button type="button" id="zi" aria-label="Zoom in">+</button><button type="button" id="zo" aria-label="Zoom out">−</button><button type="button" id="zr" aria-label="Reset"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7V3h4M13 3h4v4M17 13v4h-4M7 17H3v-4"/></svg></button></div></div>
+<div class="legend" id="lg"></div><p class="hint" id="how"></p></div><div><div class="list" id="ls"></div><p class="hint" id="nx" style="margin-top:12px"></p></div></div>
+<p class="hint" style="margin-top:18px"><span data-ja>地形は、歩ける床の高さと壁を簡単な形で描き直したものです。ゲームの絵やモデルは使っていません。</span><span data-en>The ground is redrawn in simple shapes from the height of the walkable floor and the walls. No pictures or models of the game are used.</span></p></div></section>
+</main>
+<footer><div class="wrap"><nav><a href="index.html"><span data-ja>トップ</span><span data-en>Home</span></a><a href="data.html"><span data-ja>データ</span><span data-en>Data</span></a><a href="map.html"><span data-ja>マップ</span><span data-en>Maps</span></a><a href="https://github.com/BackPonBeauty/Supermodel3-PonMi/releases/latest"><span data-ja>ダウンロード</span><span data-en>Download</span></a><a href="https://github.com/BackPonBeauty/Supermodel3-PonMi">GitHub</a><a href="https://discord.com/invite/zpKBFDA52f">Discord</a></nav>
+<p data-ja>ファンが作った非公式のもので、セガとは関係ありません。無料です。ゲームのROMは入っていません。ゲームやキャラクターの名前などの権利は、それぞれの権利者のものです。</p><p data-en>This is an unofficial fan project, not affiliated with or endorsed by SEGA. It is free, and no game ROM is included. The names of the game and its characters belong to their respective owners.</p>
+<p><span data-ja>エミュレーターは GPL v3 です。元になったもの：</span><span data-en>The emulator is under the GPL v3. Based on </span><a href="https://github.com/trzy/Supermodel">Supermodel</a></p></div></footer>
+<script src="data/areas.js"></script><script src="data/map3.js"></script><script src="data/map4.js"></script><script src="data/map5.js"></script><script src="data/map6.js"></script><script src="data/map7.js"></script><script src="map.js"></script>
+</body>
+</html>
