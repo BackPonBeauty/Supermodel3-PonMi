@@ -286,6 +286,14 @@ static inline UINT32 SpkNodeTab() { return g_spikeofe8task ? 0x150060u : 0x14001
 static inline UINT32 SpkNodeRecs() { return g_spikeofe8task ? 0x150400u : 0x140400u; }
 static inline UINT32 SpkTimers() { return g_spikeofe8task ? 0x106E00u : 0x1062B0u; }   // the players' countdown timers, 2 bytes each
 static inline bool SpkNodeRecOk(UINT32 rec) { return !(rec & 3) && (g_spikeofe8task ? rec >= 0x150000 && rec <= 0x160000 - 0x300 : rec >= 0x140400 && rec <= 0x141000 - 0x300); }
+// The table goes by cabinet number, 1..total, our own record's copy included, and is the same on every cabinet. The record of the
+// cabinet n places before us in the ring (n = 1..total-1; cabinet = self - n):
+static inline UINT32 SpkNodeRecBack(const UINT8 *ram, unsigned total, unsigned n)
+{
+	const unsigned self = ram[0x10065B ^ 3];
+	if (total < 1 || total > 8 || self < 1 || self > total) return 0;
+	return *(const UINT32 *) &ram[SpkNodeTab() + 4 * (((self - 1 + 8 * total - n) % total) + 1)];
+}
 static bool g_spikeoutIdleLog = false;   // 11/13 IdleSkipLog=1 -> idlelog.txt
 // 11/27 Headless (Main.cpp sets it): the tile generator's 2D layers are not drawn line by line (about 19% of the
 // PPC thread). Nothing in the game reads them; only the window (and the satellite HUD, never headless) uses them.
@@ -317,6 +325,7 @@ static UINT8 g_spikeoutForceCharP1 = 0;     // 11/27 (owner, one test): ForceCha
 // mask of a player (slots 0-7) is all slots but its own. The rest as s_friendlyPatch.
 static bool g_spikeoutFriendly = false;
 static bool g_spikeoutFriendlyAll = false;
+static bool g_spikeoutEneHp1 = false;       // 12/31 (owner) enehp=1: every enemy has 1 HP (must be set on every cabinet)
 static bool g_spikeoutTimerStop = false;    // 11/17 TimerStop=1: hold the countdown timers at 99 with 4 or fewer players too (5+ always hold; must be set on every cabinet)
 static bool g_spikeoutAI = false;
 #include <atomic>
@@ -5088,6 +5097,18 @@ void CModel3::RunMainBoardFrame(void)
 			g_atkHp[p] = hp;
 		}
 	}
+	// 12/31 (owner): enehp=1 - every enemy, the bosses too, has 1 HP. The enemies are the Robs after the players' (as EnemyHud);
+	// an enemy that comes with more, or gets some back, is put to 1 on the next frame. It MUST be the same on all cabinets.
+	if (g_spikeoutEneHp1 && SpikeoutInStage(ram))
+	{
+		const unsigned pc = ram[0x10065A ^ 3];
+		for (unsigned s = (pc >= 1 && pc <= 8) ? pc : 4; s < 20; s++)
+		{
+			const UINT32 r = 0x1A0000 + s * 0x4000;
+			UINT16 &hp = *(UINT16 *) &ram[(r + 0x3F02) ^ 2];
+			if ((*(const UINT32 *) &ram[r] & 1) && (INT16) hp > 1) hp = 1;
+		}
+	}
 	if (g_spikeoutP1Invincible && !SpikeoutAttract(ram) && (*(const UINT32 *) &ram[0x1A0000] & 1))
 		*(UINT16 *) &ram[(0x1A0000 + 0x3F22) ^ 2] = 0xD8;   // the game's own spawn invincibility (0x1E85C), ticks down at 0x1E384
 	// 11/23 (owner): SpikeJr=1 - a player who picked Spike becomes Spike Jr. Same as the owner's cheat (Rob +0x3F00
@@ -6111,7 +6132,7 @@ static void SpikeoutSBCharsTick(UINT8 *ram)
 			UINT32 rec = 0x140100;
 			if (n)
 			{
-				rec = *(const UINT32 *) &ram[SpkNodeTab() + 4 * n];
+				rec = SpkNodeRecBack(ram, total, n);
 				if (!SpkNodeRecOk(rec)) continue;
 			}
 			const unsigned node = ((self - 1 + 8 * total - n) % total) + 1;
@@ -6363,7 +6384,7 @@ static void SpikeoutNameTagsUpdate(const UINT8 *ram, const UINT8 *crom)
 		UINT32 rec = 0x140100;
 		if (n)
 		{
-			rec = *(const UINT32 *) &ram[SpkNodeTab() + 4 * n];
+			rec = SpkNodeRecBack(ram, total, n);
 			if (!SpkNodeRecOk(rec)) continue;
 		}
 		if (ram[(rec + 4) ^ 3] != 4) continue;                                 // not in a game
@@ -7746,6 +7767,8 @@ Result CModel3::Init(const Game &game, const ROMSet &rom_set)
   unsigned watchStart = 0, watchLen = 0;
   g_ppcStateTrace = (game.name == "spikeofe" && m_config["StateTrace"].ValueAsDefault<bool>(false));
   g_spikeoutP1Invincible = (game.name == "spikeofe" && m_config["P1Invincible"].ValueAsDefault<bool>(false));
+  g_spikeoutEneHp1 = (game.name == "spikeofe" && m_config["enehp"].ValueAsDefault<int>(0) == 1);   // 12/31
+  if (g_spikeoutEneHp1) InfoLog("enehp = 1: every enemy has 1 HP.");
   g_spikeoutTimerStop = (game.name == "spikeofe" && m_config["TimerStop"].ValueAsDefault<bool>(false));
   g_spikeoutSpikeJr = (game.name == "spikeofe" && m_config["SpikeJr"].ValueAsDefault<bool>(false));
   g_spikeoutJumpMul = game.name == "spikeofe" ? m_config["PlayerJumpMul"].ValueAsDefault<float>(1.0f) : 1.0f;   // 11/26

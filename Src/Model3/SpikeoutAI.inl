@@ -2016,7 +2016,7 @@ static bool SpikeoutSwingDoorAhead(const UINT8 *ram, float px, float py, float p
 // "Has a human started?" (11/16 night, owner: no external files). Before, human cabinets wrote
 // ../human_state_0N.txt and the bots read it (same PC only). Now it goes over the link itself:
 //  - every cabinet's own link record (0x140100, 0x300 bytes) is copied to every other cabinet each frame; the
-//    other cabinets' records are at *(0x150060 + 4n), n = 1..total-1. +4 is the link state: 1 title / attract,
+//    other cabinets' records are at *(0x150060 + 4 x cabinet), 1..total (SpkNodeRecBack). +4 is the link state: 1 title / attract,
 //    2 character select, 4 in a game (the attract demo is 1, so it never counts as "started").
 //  - +0x230..+0x2FF of the record is never used by the game (always 0 in 8 cabinets x 2 save states, no code
 //    touches it) and does reach the others (checked: a byte poked at 0x1403F0 on 01 arrived at 02 every frame).
@@ -2174,7 +2174,7 @@ static bool SpikeoutFloorDumpDue(const UINT8 *ram)
 // 11/17 (owner): the games running in the link, for the lobby / the Discord post ("GAME A: STAGE 7, area 75, 6").
 // Every cabinet's link record reaches every cabinet: +4 link state (4 = in a game), +0x3C game number (the games of
 // GAME SELECT are grouped by it, 0x4AD08), +0x3E stage (= that cabinet's 0x10402C), +0x3F area (= its 0x10402D).
-// Own record 0x140100, the others *(0x150060 + 4n), n = 1..total-1, cabinet = self - n (ring). Once a second the
+// Own record 0x140100, the others *(0x150060 + 4 x cabinet), 1..total (SpkNodeRecBack: cabinet = self - n). Once a second the
 // cabinets in a game are grouped by game number, ordered by their lowest cabinet number (A, B, ...), and kept as
 // "stage,area,players;stage,area,players..." ("" = no game). Read by the Firebase status writer (FirebaseMatchingCpp).
 static std::mutex g_sessLock;
@@ -2196,7 +2196,7 @@ static void SpikeoutSessionTick(const UINT8 *ram)
 		UINT32 rec = 0x140100;
 		if (n)
 		{
-			rec = *(const UINT32 *) &ram[SpkNodeTab() + 4 * n];
+			rec = SpkNodeRecBack(ram, total, n);
 			if (!SpkNodeRecOk(rec)) continue;
 		}
 		if (ram[(rec + 4) ^ 3] != 4) continue;
@@ -2284,7 +2284,7 @@ static bool SpikeoutP1Started(const UINT8 *ram)   // a human on another linked c
 	if (total > 8) total = 8;
 	for (unsigned n = 1; n < total; n++)
 	{
-		UINT32 rec = *(const UINT32 *) &ram[SpkNodeTab() + 4 * n];
+		UINT32 rec = SpkNodeRecBack(ram, total, n);
 		if (!SpkNodeRecOk(rec)) continue;   // the records live at 0x150400 + k*0x300
 		unsigned st = ram[(rec + 4) ^ 3];
 		UINT32 mark = *(const UINT32 *) &ram[rec + 0x2FC];
@@ -2302,7 +2302,7 @@ static bool SpikeoutAllBots(const UINT8 *ram)
 	if (total > 8) total = 8;
 	for (unsigned n = 1; n < total; n++)
 	{
-		UINT32 rec = *(const UINT32 *) &ram[SpkNodeTab() + 4 * n];
+		UINT32 rec = SpkNodeRecBack(ram, total, n);
 		if (!SpkNodeRecOk(rec)) return false;   // not there yet
 		if (*(const UINT32 *) &ram[rec + 0x2FC] != SPIKEOUT_BOT_MARK) return false;
 	}
@@ -2314,7 +2314,7 @@ static bool SpikeoutAnyStarted(const UINT8 *ram)   // another cabinet (bot or no
 	if (total > 8) total = 8;
 	for (unsigned n = 1; n < total; n++)
 	{
-		UINT32 rec = *(const UINT32 *) &ram[SpkNodeTab() + 4 * n];
+		UINT32 rec = SpkNodeRecBack(ram, total, n);
 		if (!SpkNodeRecOk(rec)) continue;
 		unsigned st = ram[(rec + 4) ^ 3];
 		if (st == 2 || st == 4) return true;
@@ -4333,7 +4333,7 @@ static UINT8 SpikeoutAIInputBits(const UINT8 *ram)   // returns active-high bits
 				unsigned total = ram[0x10065A ^ 3]; if (total > 8) total = 8;
 				for (unsigned n2 = 1; n2 < total; n2++)
 				{
-					const UINT32 rec = *(const UINT32 *) &ram[SpkNodeTab() + 4 * n2];
+					const UINT32 rec = SpkNodeRecBack(ram, total, n2);
 					if (rec < 0x100000 || rec >= 0x7FF000) continue;
 					if ((*(const UINT32 *) &ram[rec + 0x2D8] & 0xFF) == (UINT32) (sl + 1)) return true;
 				}

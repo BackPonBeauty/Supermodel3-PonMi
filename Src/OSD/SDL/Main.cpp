@@ -3410,6 +3410,7 @@ static const OwnSetting s_ownSettings[] =
   { "PosterSwap", "true", nullptr },
   { "SBChars", "true", nullptr },
   { "HPLow", "false", nullptr },
+  { "enehp", "0", "1 = every enemy has 1 HP (0 = off)" },
   { "SoloLink", "0", "One-cabinet link: 2-8 = P1 is you, P2-P8 are bots that join by themselves (0 = off)" },
   { "BotContinue", "true", "A beaten bot continues (1) or leaves the game (0)" },
   { "SoloChar2", "\"\"", "spike white linda tenshin gorn alberto hikaru fengli rudolf raphael kitty shenlong champ tsuka bullet clay junior akemi, empty = random" },
