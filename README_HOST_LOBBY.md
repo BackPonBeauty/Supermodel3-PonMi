@@ -2,7 +2,7 @@
 
 ロビーは `supermodel.exe` の中にあります。ホストは PonLuncher から始めます。StreamReceiver は使いません。
 
-> Build 20261231
+> Build 20270101
 
 ---
 
@@ -18,7 +18,7 @@
 ## 🔑 はじめに：Discord ログイン
 
 ホストを始めるにも、ロビーで席に入るにも、一人で遊ぶにも、Discord でのログインが必要です（20261229 から）。
-決められた Discord サーバーのメンバーだけが使えます。
+[Discord サーバー「ポン美」](https://discord.com/invite/zpKBFDA52f)のメンバーだけが使えます（20270101 からは、一人で遊ぶときも）。
 
 - 画面の **DISCORD** の欄から、ログインします。
 - ログインすると、名前と `(server member)` が出ます。

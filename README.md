@@ -9,7 +9,7 @@ A Windows build of the Sega Model 3 emulator [Supermodel](https://github.com/trz
 
 ### [⬇️ 最新版をダウンロード / Download the latest version](https://github.com/BackPonBeauty/Supermodel3-PonMi/releases/latest)
 
-> Build 20261231 / PonLuncher 3.1.1 · Windows 10 / 11, 64-bit
+> Build 20270101 / PonLuncher 3.1.2 · Windows 10 / 11, 64-bit
 
 **ファンが作った非公式のもので、セガとは関係ありません。無料です。ゲームのROMは入っていません。ゲームやキャラクターの名前などの権利は、それぞれの権利者のものです。**
 
@@ -25,7 +25,8 @@ A Windows build of the Sega Model 3 emulator [Supermodel](https://github.com/trz
 
 1. [最新版のzip](https://github.com/BackPonBeauty/Supermodel3-PonMi/releases/latest)をダウンロードして、解凍します
 2. 自分のROM `spikeofe.zip` を `PonMi/Roms/` に入れます（ゲームは入っていません）
-3. コントローラーをつないで `PonMi/PonLuncher.exe` を起動し、**DISCORD** タブでログインしてから、**MAIN** タブで **SOLO** を押します（人数は **LINKS** で2〜8人。はじめは8人です）
+3. [Discord サーバー「ポン美」](https://discord.com/invite/zpKBFDA52f)に参加します（一人で遊ぶときも、メンバーであることが必要です）
+4. コントローラーをつないで `PonMi/PonLuncher.exe` を起動し、**DISCORD** タブでログインしてから、**MAIN** タブで **SOLO** を押します（人数は **LINKS** で2〜8人。はじめは8人です）
 
 タイトル画面で **START** を押せば始まります。ボットは自動で入ってきます。
 
@@ -52,7 +53,7 @@ A Windows build of the Sega Model 3 emulator [Supermodel](https://github.com/trz
 
 - **参加する**：`PonMi/00/supermodel.exe -lobby` を起動して、Discord でログインし、あいている席を押します
 - **ホストになる**：`PonMi/PonLuncher.exe` を起動して、**DISCORD** タブでログインし、**HOST** タブで名前を入れて、**MAIN** タブの **LUNCH** を押します
-- ネットで遊ぶには、[Discord サーバー](https://discord.com/invite/zpKBFDA52f)への参加が必要です。遊ぶ相手もここで探せます
+- 一人でもネットでも、遊べるのは [Discord サーバー「ポン美」](https://discord.com/invite/zpKBFDA52f)のメンバーだけです。遊ぶ相手もここで探せます
 - 映像で参加する席なら、ROMを持っていない友達も遊べます
 
 一人ひとりに自分の画面があって、同じ戦いに参加します。
@@ -69,8 +70,8 @@ A Windows build of the Sega Model 3 emulator [Supermodel](https://github.com/trz
 
 | ボタン | はたらき |
 |---|---|
-| **SOLO** | ボットと一人で遊びます。Discord のログインが必要です（LINKS は2以上） |
-| **LUNCH** | ホストとして全部の席を起動し、ロビーに出します。Discord のログインと HOST NAME が必要です |
+| **SOLO** | ボットと一人で遊びます。「ポン美」のメンバーの Discord ログインが必要です（LINKS は2以上） |
+| **LUNCH** | ホストとして全部の席を起動し、ロビーに出します。「ポン美」のメンバーの Discord ログインと HOST NAME が必要です |
 | **STOP** | LUNCH で起動したものを全部止めます |
 | **LOBBY** | ロビーを開いて、ほかの人のホストに参加します |
 | **SAVE** | 変えた設定を保存します |
@@ -108,11 +109,12 @@ NETLINK、STREAM、REMOTE の席は、右の欄でボットを選んでおくと
 
 ### ▶️ Play alone with bots
 
-No network setup, nobody to wait for. You log in with Discord once.
+No network setup, nobody to wait for. You join our Discord server and log in with Discord once.
 
 1. **Unzip** `Supermodel3-PonMi-….zip`
 2. **Put your own ROM** `spikeofe.zip` in `PonMi/Roms/` (no game is included)
-3. **Plug in your controller**, start `PonMi/PonLuncher.exe`, log in on the **DISCORD** tab, open the **MAIN** tab and press **SOLO** (**LINKS** = number of players, 2–8; it starts at 8)
+3. **Join** [our Discord server](https://discord.com/invite/zpKBFDA52f): every game starts only for its members
+4. **Plug in your controller**, start `PonMi/PonLuncher.exe`, log in on the **DISCORD** tab, open the **MAIN** tab and press **SOLO** (**LINKS** = number of players, 2–8; it starts at 8)
 
 Press **START** at the title. You are player 1, and the bots join by themselves.
 
@@ -142,7 +144,7 @@ Press **START** at the title. You are player 1, and the bots join by themselves.
 | **Join a game** | Start `PonMi/00/supermodel.exe -lobby`, log in with Discord, press a free slot → [Playing](#%EF%B8%8F-playing-client) |
 | **Host a game** | Start `PonMi/PonLuncher.exe`, log in on the **DISCORD** tab, type a name on the **HOST** tab, press **LUNCH** on **MAIN** → [Hosting](#-hosting) |
 
-Online play is for members of [our Discord server](https://discord.com/invite/zpKBFDA52f). It is also the place to find people to play with.
+Playing, alone or online, is for members of [our Discord server](https://discord.com/invite/zpKBFDA52f). It is also the place to find people to play with.
 Some slots stream the game as video, so a friend **without the ROM** can join too.
 
 ### 🚀 PonLuncher, the launcher
@@ -151,8 +153,8 @@ Some slots stream the game as video, so a friend **without the ROM** can join to
 
 | Button | What it does |
 |---|---|
-| **SOLO** | You and bots. Needs the Discord login (LINKS 2 or more) |
-| **LUNCH** | Starts every slot as a host and lists it in the lobby. Needs the Discord login and a HOST NAME |
+| **SOLO** | You and bots. Needs the Discord login of a member of our server (LINKS 2 or more) |
+| **LUNCH** | Starts every slot as a host and lists it in the lobby. Needs the Discord login of a member of our server and a HOST NAME |
 | **STOP** | Stops everything LUNCH started |
 | **LOBBY** | Opens the lobby to join somebody else's game |
 | **SAVE** | Keeps the settings you changed |
@@ -163,6 +165,7 @@ All tabs, options and slot types: [Hosting](#-hosting)
 
 ## 🆕 What's new
 
+- **20270101** — **a game now starts only for members of [our Discord server](https://discord.com/invite/zpKBFDA52f)**, SOLO too; a Discord login alone is no longer enough. Merged with the official Supermodel of 2027-01-01: Namco System 21, 22 and 23 support and force feedback effects. Link play no longer goes out of step when a player or a bot gets one of the additional characters on the select screen, and the same character picked twice gets its costume colours in the right order. The shadows on the satellite screen stand still. The lobby's Discord message no longer shows the host's IP, and becomes GAME OVER when the host closes. Make `spkpatch.pak` and `sbchars.pak` again with **SpkPatchMaker v1.1** and **SBCharMaker v16.1**. PonLuncher 3.1.2
 - **20261231** — **the 8-player patches are a file of their own**, `spkpatch.pak`, which you make from your own ROM with **SpkPatchMaker** (on the [SBCharMaker page](https://github.com/BackPonBeauty/SBCharMaker/releases)). Without it Spikeout Final Edition is the original game: up to 4 linked players and its own four characters. **`spkpatch.pak` and `sbchars.pak` work only on the PC they were made on**; make `sbchars.pak` again with SBCharMaker v16. **HP LOW** on the DEVELOP tab starts the players in the HELP state. The host and lobby buttons are gone from the emulator's own window: use PonLuncher. The lobby's host list is shown only after the Discord login. PonLuncher 3.1.1
 - **20261230** — takes the place of 20261229, which was withdrawn for its defects. The additional characters stand on the floor at their own height, AKEMI has a look of her own, and GORN, ALBERTO, HIKARU and FENGLI have their costume colours from blue on. **The `sbchars.pak` made with SBCharMaker v15.1 is read again** (one made with v16 too), and JUNIOR and AKEMI come with it. The figures of MAKE A TEAM!! no longer shake, and the demo's camera is back in its place. PonLuncher 3.1.0
 - **20261229** (withdrawn) — **picture effects** for Spikeout on **F2** (off at the start), the HUD and the map at half the size, FPS on **F3** in every mode. JUNIOR and AKEMI join the additional characters: **every game now starts with a Discord login**. Bots go for the boss first in every stage and use stairs; many fixes to the moves of the additional characters. PonLuncher 3.1.0
