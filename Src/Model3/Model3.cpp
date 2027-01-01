@@ -4810,6 +4810,14 @@ static void SatelliteCloneCompare(const UINT8 *ram)
 	static FILE *f = nullptr;
 	static unsigned lines = 0, badRun = 0, goodTotal = 0;
 	const UINT32 *own = (const UINT32 *) &ram[0x140200];
+	// 2027-01-01 (owner): what only the camera decides is not compared - its direction (+0x0C) and, in the state words (+0x10, and
+	// +0x14 on every 0xC bytes), bits 0x18 (on the screen or not): after a satellite's switch our camera still turns to the new node's
+	auto viewBits = [](unsigned w) -> UINT32
+	{
+		const unsigned o = w * 4;
+		if (o == 0x0C) return 0xFFFFFFFF;
+		return o == 0x10 || (o >= 0x14 && o <= 0xA4 && (o - 0x14) % 0xC == 0) ? 0x18 : 0;
+	};
 	const unsigned last = (histPos + kHist - 1) % kHist;
 	if (own[0xDC / 4] && (!histOn[last] || histId[last] != own[0xDC / 4] + 1))
 	{
@@ -4835,7 +4843,7 @@ static void SatelliteCloneCompare(const UINT8 *ram)
 		lastCompared = id;
 		unsigned nDiff = 0, first[12];
 		for (unsigned w = 0; w < kWords; w++)
-			if (hist[at][w] != rec[w] && w != 0xD8 / 4 && w != 0xDC / 4)   // (the record's own counters)
+			if (((hist[at][w] ^ rec[w]) & ~viewBits(w)) != 0 && w != 0xD8 / 4 && w != 0xDC / 4)   // (the record's own counters)
 			{
 				if (nDiff < 12) first[nDiff] = w;
 				nDiff++;
@@ -4885,7 +4893,7 @@ static void SatelliteCloneApply(UINT8 *ram)
 	{
 		// satclone.txt: our own link block vs the followed node's (state +4, flags +8, mask +0x28, seq +0x58),
 		// every change - the clone must stay in step with the node it follows
-		static FILE *f = fopen("satclone.txt", "w");
+		static FILE *f = DevEnv("PONMI_LINKLOG") ? fopen("satclone.txt", "w") : nullptr;   // 2027-01-01 (owner: no logs): only in a PONMI_DEV build
 		static UINT32 prev[8] = {};
 		const UINT32 *own = (const UINT32 *) &ram[0x140100];
 		UINT32 cur[8] = { own[1] >> 24, own[2] & 0xFFFF, own[0x28 / 4], 0,
@@ -4898,7 +4906,7 @@ static void SatelliteCloneApply(UINT8 *ram)
 			memcpy(prev, cur, sizeof(cur));
 		}
 	}
-	SatelliteCloneCompare(ram);
+	if (DevEnv("PONMI_LINKLOG")) SatelliteCloneCompare(ram);   // desync_*.txt, as above
 	if (c.switched && ram[0x10065A ^ 3] == n)
 	{
 		c.switched = false;

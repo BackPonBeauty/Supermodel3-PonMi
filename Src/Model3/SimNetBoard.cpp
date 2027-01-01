@@ -24,6 +24,7 @@
 #include <thread>
 #include "Supermodel.h"
 #include "SimNetBoard.h"
+#include "DevEnv.h"
 #include <OSD/Thread.h>
 #include "Stream/Satellite.h"
 #include "Stream/Protocol.h"
@@ -993,7 +994,7 @@ void CSimNetBoard::CloneChoose(const std::vector<std::vector<char>>& segs, const
 	}
 	// satellite.txt (in the cabinet's folder): each node's link state / flags (+8) / game mask (+0x28) once a
 	// second, and every switch
-	static FILE* slog = fopen("satellite.txt", "w");
+	static FILE* slog = DevEnv("PONMI_LINKLOG") ? fopen("satellite.txt", "w") : nullptr;   // 2027-01-01 (owner: no logs): only in a PONMI_DEV build
 	static unsigned frame = 0;
 	auto word = [&](const std::vector<char>& s, unsigned b) -> uint32_t
 	{
