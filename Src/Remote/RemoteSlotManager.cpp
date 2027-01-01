@@ -38,7 +38,7 @@ void RemoteSlotManager::Shutdown()
             UPnPHelper::CloseStreamingPorts(m_linkplay);
     }
 
-    // Discord status message: delete it first (it reads the slots from Firebase)
+    // Discord status message: to GAME OVER first (it reads the slots from Firebase)
     m_discord.Stop();
 
     // P6: take this server's slot off the lobby at once (instead of waiting for the 10-minute stale cleanup)
@@ -158,7 +158,6 @@ void RemoteSlotManager::StartDiscordPost()
                 continue;
             out.servername = h.servername;
             out.gametitle = h.gametitle;
-            out.ip = h.ip;
             out.locked = h.locked;
             out.sess = h.sess;
             for (int n = 1; n <= 8; n++)

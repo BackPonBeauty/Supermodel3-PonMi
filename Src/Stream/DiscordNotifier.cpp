@@ -54,7 +54,7 @@ static bool WebhookParts(std::wstring &host, std::string &path)
   return path.find("/webhooks/") != std::string::npos;
 }
 
-// suffix: "?wait=true" (post) or "/messages/<id>" (edit, delete). No Authorization: the URL is the credential.
+// suffix: "?wait=true" (post) or "/messages/<id>" (edit). No Authorization: the URL is the credential.
 int DiscordNotifier::Request(const wchar_t *verb, const std::string &suffix, const std::string &json, std::string *body)
 {
   std::wstring host;
@@ -68,21 +68,23 @@ int DiscordNotifier::Request(const wchar_t *verb, const std::string &suffix, con
 }
 
 // Text is kept ASCII here; the emoji and Japanese go in as JSON \u escapes.
+static std::string GameName(const std::string &gametitle)
+{
+  return (gametitle == "spikeofe" || gametitle.empty()) ? "Spikeout FE" : gametitle;
+}
+
+// 2027-01-01 (owner): the host has closed - the message stays, GAME OVER in place of the host's name and no slots
+std::string DiscordNotifier::BuildClosedJson(const std::string &gametitle)
+{
+  return "{\"embeds\":[{\"title\":\"" + EscapeJson(GameName(gametitle)) + " - GAME OVER\",\"color\":9807270,"   // grey
+         "\"footer\":{\"text\":\"Supermodel PonMi streaming\"}}]}";
+}
+
 std::string DiscordNotifier::BuildJson(const DiscordHostStatus &s)
 {
-  std::string title = (s.gametitle == "spikeofe" || s.gametitle.empty()) ? "Spikeout FE" : s.gametitle;
+  std::string title = GameName(s.gametitle);
   if (!s.servername.empty())
     title += " - " + s.servername;
-
-  // like PonLuncher: only the last two numbers of the IP
-  std::string masked;
-  int dots = 0;
-  size_t second = std::string::npos;
-  for (size_t i = 0; i < s.ip.size(); i++)
-    if (s.ip[i] == '.' && ++dots == 2)
-      second = i;
-  if (dots == 3 && second != std::string::npos)
-    masked = "xxx.xxx" + s.ip.substr(second);
 
   // 11/17 (owner): two columns, Slot 1-4 on the left and Slot 5-8 on the right, one slot per line.
   // (Two inline fields: side by side on PC; the phone app puts the right one under the left one.)
@@ -122,7 +124,7 @@ std::string DiscordNotifier::BuildJson(const DiscordHostStatus &s)
   // SV-18: a lock in front when the host has a room password
   std::string json = "{\"embeds\":[{\"title\":\"" + std::string(s.locked ? "\\ud83d\\udd12 " : "") + EscapeJson(title) + "\"";
   // 11/17 (owner): the games running on the host, one line each: "GAME A：STAGE 7・エリア75・6人"
-  std::string desc = masked;
+  std::string desc;
   {
     size_t p = 0;
     for (int g = 0; !s.sess.empty() && p <= s.sess.size() && g < 8; g++)
@@ -170,8 +172,8 @@ void DiscordNotifier::Stop()
     m_thread.join();
   if (!m_messageId.empty())
   {
-    int st = Request(L"DELETE", "/messages/" + m_messageId, "", nullptr);
-    printf("[Discord] message deleted (HTTP %d)\n", st);
+    int st = Request(L"PATCH", "/messages/" + m_messageId, BuildClosedJson(m_gametitle), nullptr);
+    printf("[Discord] message set to GAME OVER (HTTP %d)\n", st);
     m_messageId.clear();
   }
   std::remove(kMessageFile);
@@ -185,8 +187,8 @@ void DiscordNotifier::Thread()
     std::string old;
     if (ifs >> old && !old.empty())
     {
-      int st = Request(L"DELETE", "/messages/" + old, "", nullptr);
-      printf("[Discord] old message removed (HTTP %d)\n", st);
+      int st = Request(L"PATCH", "/messages/" + old, BuildClosedJson(""), nullptr);
+      printf("[Discord] old message set to GAME OVER (HTTP %d)\n", st);
     }
   }
   std::remove(kMessageFile);
@@ -196,6 +198,7 @@ void DiscordNotifier::Thread()
     DiscordHostStatus s;
     if (m_fetch && m_fetch(s))
     {
+      m_gametitle = s.gametitle;
       std::string json = BuildJson(s);
       if (json != m_lastJson || m_messageId.empty())
       {
