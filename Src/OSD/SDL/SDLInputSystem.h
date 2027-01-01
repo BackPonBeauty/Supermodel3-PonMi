@@ -81,6 +81,7 @@ private:
 	unsigned sdlConstForceMax;
 	unsigned sdlSelfCenterMax;
 	unsigned sdlFrictionMax;
+	unsigned sdlDamperMax;
 	unsigned sdlVibrateMax;
 	struct hapticInfo
 	{
@@ -89,6 +90,14 @@ private:
 		int effectVibrationID = -1;
 		int effectSpringForceID = -1;
 		int effectFrictionForceID = -1;
+		int effectDamperID = -1;
+
+		// Started, and not stopped since: an update leaves it playing
+		bool constantForcePlaying = false;
+		bool vibrationPlaying = false;
+		bool springForcePlaying = false;
+		bool frictionForcePlaying = false;
+		bool damperPlaying = false;
 	};
 	std::vector<hapticInfo> m_SDLHapticDatas;
 
@@ -138,6 +147,8 @@ protected:
 
 	void StopFrictionforce(int joyNum);
 
+	void StopDamper(int joyNum);
+
 	void VibrationEffect(float strength, int joyNum);
 
 	void ConstantForceEffect(float force, int dir, int length, int joyNum);
@@ -146,7 +157,11 @@ protected:
 
 	void FrictionForceEffect(float force, int joyNum);
 
+	void DamperEffect(float force, int joyNum);
+
 	bool HasBasicForce(SDL_Haptic* hap);
+
+	void UpdateEffect(SDL_Haptic *haptic, int effectID, bool &playing);
 
 public:
 	/*

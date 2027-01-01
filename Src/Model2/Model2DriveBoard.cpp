@@ -31,14 +31,18 @@
 #include "Inputs/Inputs.h"
 
 #include <algorithm>
+#include <zlib.h>
+
+static constexpr UINT32 EPR16488A_CRC32 = 0x546C5D1A;   // Daytona USA's drive program
 
 CModel2DriveBoard::CModel2DriveBoard(const Util::Config::Node &config)
   : CDriveBoard(config)
 {
   m_z80Clock = 4.0f;
-  // normal operation, power-on calibration, the display shows the wheel's
-  // position; the strength comes from the ForceFeedbackStrength setting
-  m_dip1 = 0xF8;
+  // normal operation, the display shows the wheel's position, no power-on
+  // measurement (bit 3, switch 4, on: see Model2DriveBoard.h); the strength
+  // comes from the ForceFeedbackStrength setting
+  m_dip1 = 0xF0;
   m_dip2 = 0xFF;
 }
 
@@ -87,6 +91,7 @@ void CModel2DriveBoard::LoadState(CBlockFile *SaveState)
 void CModel2DriveBoard::Reset(void)
 {
   CDriveBoard::Reset();
+  m_daytona = crc32(0, m_rom, 0x10000) == EPR16488A_CRC32;
   m_motor = 0xFF;
   m_adcValue = 0x80;
   m_adcBit = 0;
@@ -153,6 +158,16 @@ UINT8 CModel2DriveBoard::Read8(UINT32 addr)
   if (addr >= 0xE000)
     return m_ram[addr - 0xE000];
   return 0xFF;
+}
+
+void CModel2DriveBoard::Write8(UINT32 addr, UINT8 data)
+{
+  CDriveBoard::Write8(addr, data);
+  // Daytona's program sets the wheel's centre (E122) only in the measurement
+  // that switch 4 skips, and keeps 00 without it: set here as the measurement
+  // sets it, when the program says it is ready (E001)
+  if (m_daytona && addr == 0xE001 && data == 1)
+    m_ram[0xE122 - 0xE000] = 0x80;
 }
 
 UINT8 CModel2DriveBoard::IORead8(UINT32 portNum)
@@ -232,17 +247,36 @@ void CModel2DriveBoard::StopForce(void)
 CModel2DirectDriveBoard::CModel2DirectDriveBoard(const Util::Config::Node &config)
   : CDriveBoard(config)
 {
-  m_dip1 = 0xFF;                    // all off (the strength is ForceFeedbackStrength's gain)
+  m_dip1 = 0xFF;                    // all off (the strength from ForceFeedbackStrength)
   m_dip2 = 0xFF;
 }
 
-// A motor's power: the port's 6 bits inverted, in reverse order
+// The strength switches, 20 bits 7-5 (on: 0), add 0-7 to the steering power:
+// 1-8 as Model 3's setting, 1 the weakest
+unsigned CModel2DirectDriveBoard::GetForceFeedbackStrength(void) const
+{
+  return ((~m_dip1 >> 5) & 7) + 1;
+}
+
+void CModel2DirectDriveBoard::SetForceFeedbackStrength(unsigned strength)
+{
+  strength = std::clamp(strength, 1u, 8u);
+  m_dip1 = (m_dip1 & 0x1F) | (((~(strength - 1)) & 7) << 5);
+}
+
+// A motor's power, 0-63: bits 7-2 of the port, inverted, bit 7 the least
+// significant
 int CModel2DirectDriveBoard::Power(UINT8 port)
 {
-  int bits = (~port) & 0x3F, power = 0;
+  int bits = (~port) & 0xFC;
+
+  int power = 0;
+
   for (int i = 0; i < 6; i++)
-    if (bits & (1 << i))
-      power |= 0x20 >> i;
+  {
+    if (bits & (0x80 >> i))
+      power |= 1 << i;
+  }
   return power;
 }
 
@@ -269,6 +303,7 @@ void CModel2DirectDriveBoard::LoadState(CBlockFile *SaveState)
   SaveState->Read(m_adcValue);
   SaveState->Read(m_adcBit);
   m_lastForce = 0;
+  m_lastDamper = 0;
   if (!IsDisabled())
     StopForce();
 }
@@ -280,6 +315,7 @@ void CModel2DirectDriveBoard::Reset(void)
   m_adcValue = 0x80;
   m_adcBit = 0;
   m_lastForce = 0;
+  m_lastDamper = 0;
   if (!m_config["ForceFeedback"].ValueAsDefault<bool>(false))
     Disable();
   if (!IsDisabled())
@@ -307,8 +343,10 @@ void CModel2DirectDriveBoard::RunFrame(void)
   }
 
   // The frame's NMIs (the CTC's), the motor sampled at each: the wheel gets
-  // the frame's average torque
+  // the frame's average torque, and as a damper the average of the power on
+  // both inputs at once (the motor's terminals shorted: dynamic braking)
   int force = 0, samples = 0;
+  int brake = 0;
   int frameCycles = GetFramecycles();
   while (frameCycles > 0)
   {
@@ -322,7 +360,10 @@ void CModel2DirectDriveBoard::RunFrame(void)
         m_z80.TriggerNMI();
         int freq = (int) m_z80Clock * 1000000;
         m_nmiTimerVal = freq / m_z80CTC.CalcFrequency(1, freq);
-        force += Power(m_right) - Power(m_left);
+        int right = Power(m_right);
+        int left = Power(m_left);
+        force += right - left;
+        brake += std::min(right, left);
         samples++;
       }
     }
@@ -330,11 +371,14 @@ void CModel2DirectDriveBoard::RunFrame(void)
       frameCycles -= m_z80.Run(frameCycles);
   }
 
-  // The game's pushes reach about 16 (strength 0-7 plus the board's base, DIP
-  // switches off): that is full force
-  constexpr int FULL = 16;
+  // 63, the motor's full power, is full force (the strongest steering
+  // command, 4 x 7 + 6, is 34, and the strength switches add up to 7)
+  constexpr int FULL = 63;
   if (samples)
+  {
     SendForce((INT8) std::clamp(force * 127 / (FULL * samples), -127, 127));
+    SendDamper((UINT8) std::clamp(brake * 255 / (FULL * samples), 0, 255));
+  }
 }
 
 UINT8 CModel2DirectDriveBoard::IORead8(UINT32 portNum)
@@ -397,6 +441,17 @@ void CModel2DirectDriveBoard::SendForce(INT8 force)
   m_lastForce = force;
 }
 
+void CModel2DirectDriveBoard::SendDamper(UINT8 damper)
+{
+  if (damper == m_lastDamper || !m_inputs || !m_inputs->steering)
+    return;
+  ForceFeedbackCmd ffCmd{};
+  ffCmd.id = FFDamper;
+  ffCmd.force = (float) damper / 255.0f;
+  m_inputs->steering->SendForceFeedbackCmd(ffCmd);
+  m_lastDamper = damper;
+}
+
 void CModel2DirectDriveBoard::StopForce(void)
 {
   if (m_inputs && m_inputs->steering)
@@ -406,4 +461,5 @@ void CModel2DirectDriveBoard::StopForce(void)
     m_inputs->steering->SendForceFeedbackCmd(ffCmd);
   }
   m_lastForce = 0;
+  m_lastDamper = 0;
 }

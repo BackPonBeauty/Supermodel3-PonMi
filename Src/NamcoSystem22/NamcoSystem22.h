@@ -25,6 +25,10 @@
  * the display list into polygons, an M37702 (Namco C74) running the C352
  * sound chip, and the video board (polygons, text layer, mixer). See
  * NamcoSystem22.cpp.
+ *
+ * Based on original work by Phil Stroffolino, hap and R. Belmont in MAME.
+ * Portions Copyright (c) Phil Stroffolino, hap and R. Belmont, used under the
+ * BSD 3-Clause License: see Docs/README.txt.
  */
 
 #ifndef INCLUDED_NAMCOSYSTEM22_H
@@ -40,6 +44,7 @@
 #include "NamcoSystem22/NamcoSystem22Video.h"
 #include "NamcoSystem22/NamcoSystem22Poly.h"
 #include "NamcoSystem22/NamcoSystem22Link.h"
+#include "NamcoSystem22/NamcoWheelMotor.h"
 #include "Network/NetServer.h"
 #include "Game.h"
 #include "Util/NewConfig.h"
@@ -68,7 +73,12 @@ public:
   const Game &GetGame(void) const override { return m_game; }
   void AttachRenderers(IRender2D *Render2DPtr, IRender3D *Render3DPtr, SuperAA *superAA) override;
   Result Init(const Game &game, const ROMSet &rom_set) override;
-  bool PauseThreads(void) override { return true; }
+  // (paused, or closing: the wheel isn't held)
+  bool PauseThreads(void) override
+  {
+    m_wheelMotor.Stop();
+    return true;
+  }
   bool ResumeThreads(void) override { return true; }
 
   // 68020 address space (IBus): big-endian, 32-bit data bus
@@ -83,7 +93,7 @@ public:
   ~CNamcoSystem22(void);
 
 private:
-  // Writes the texture and sprite tiles as BMP files (DumpTextures)
+  // Writes the texture banks and the sprite tiles as BMP files (DumpTextures)
   void DumpTextures(void) const;
 
   // A 32-bit bus cycle with a byte lane mask (bits 31-24 = the byte at the
@@ -121,6 +131,7 @@ private:
   void OpticalUpdate();
   void OpticalPulse(int param);
   void DrivingIO();
+  void DrivingMotor();
 
   // Super System 22: the sound MCU (M37710S4) reads the controls itself
   // (MAME's mcu_port4/5/6, mcu_adc_r)
@@ -214,6 +225,14 @@ private:
   Game      m_game;
   bool      m_super = false;              // Super System 22
   bool      m_dirtDash = false;           // Dirt Dash (its own input layout)
+
+  // System 22's DIP switches (0 = on)
+  static constexpr uint32_t ALL_SWITCHES_OFF = 0xFFFFFFFF;
+  static constexpr uint32_t SWITCH_2_1 = 0x00010000;
+  static constexpr uint32_t SWITCH_2_2 = 0x00020000;
+  uint32_t  m_dipSwitches = ALL_SWITCHES_OFF;
+  bool      m_threeMonitors = false;      // Ridge Racer's three monitor version
+
   bool      m_airCombat = false;          // Air Combat 22 (its own input layout, no keycus)
   bool      m_timeCrisis = false;         // Time Crisis (a light gun at 430000)
   bool      m_tokyoWars = false;          // Tokyo Wars (a wheel, two pedals and two triggers)
@@ -231,6 +250,9 @@ private:
   M68KCtx   m_68K;
   NamcoSystem22::CVideo m_videoChip;
   NamcoSystem22::CPolygons m_polygons;
+  CNamcoWheelMotor m_wheelMotor;               // (ForceFeedback)
+  bool m_hasWheelMotor = false;                // Rave Racer, Ace Driver, Victory Lap: see DrivingMotor
+  bool m_wheelRelay = false;                   // its relay (as of the last frame), or Dirt Dash's
   NamcoSystem22::CLink m_link;                 // the C139 SCI (its buffer is here)
 
   // ROMs
@@ -332,6 +354,8 @@ private:
   uint8_t  m_volControl = 0;              // the MB87078 (Super 22)
   uint16_t m_volLatch[4] = { 0x7F, 0x7F, 0x7F, 0x7F };
   float    m_outputGain[4] = { 1.0f, 1.0f, 1.0f, 1.0f };   // the C352's outputs
+  float    m_output2Speaker = 0.0f;       // the level of the cabinet's own speaker on output 2 (0: none)
+  float    m_output3Speaker = 0.0f;       // and on output 3
 
   CMasterDSPBus m_masterBus { *this };
   CSlaveDSPBus  m_slaveBus { *this };

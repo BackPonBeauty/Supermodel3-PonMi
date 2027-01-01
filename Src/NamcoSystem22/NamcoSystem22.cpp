@@ -65,8 +65,10 @@
  */
 
 #include "NamcoSystem22/NamcoSystem22.h"
+#include "NamcoSystem22/NamcoTextureDump.h"
 #include "Graphics/NamcoSystem22Render.h"
 #include "Graphics/SuperAA.h"
+#include "GameInfo.h"
 #include "ROMSet.h"
 #include "BlockFile.h"
 #include "Inputs/Inputs.h"
@@ -76,13 +78,11 @@
 #include "OSD/RefreshRate.h"
 #include "OSD/Outputs.h"
 #include "Util/MemoryDump.h"
-#include "Util/BMPFile.h"
-#include "Util/Format.h"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
-#include <iostream>
 #include <set>
+#include <string>
 
 namespace
 {
@@ -794,7 +794,7 @@ uint32_t CNamcoSystem22::ReadLong(uint32_t addr, uint32_t mask)
     return uint32_t(SysconRead(o)) << 24 | uint32_t(SysconRead(o + 1)) << 16 | uint32_t(SysconRead(o + 2)) << 8 | SysconRead(o + 3);
   }
   if (addr >= 0x50000000 && addr < 0x50000004)
-    return 0xFFFFFFFF;    // DIP switches (all off)
+    return m_dipSwitches;
   if (addr >= 0x50000008 && addr < 0x5000000C)
     return read16(0x50000008, [](unsigned) { return uint16_t(1); });  // no developer pads
   if (addr >= 0x58000000 && addr < 0x58002000)
@@ -1438,8 +1438,28 @@ void CNamcoSystem22::UpdateInputs()
   m_brake = uint16_t(analog(m_inputs->brake, 0) * d.brakeMax / 0xFF);
 }
 
+// The steering wheel's motor, on Rave Racer, Ace Driver and Victory Lap: the
+// sound MCU sends the I/O board as many bytes from shared RAM 40 on as 2A says
+// (they set 3), each frame. The first of them, the 68020's 41, is the motor's;
+// bit 3 of the outputs at 20 is its relay. Rave Racer uses them only when
+// FEEDBACK STEERING is on in its test menu (CHECK); it is off by default. Ridge
+// Racer and Ridge Racer 2 have no motor, and leave the byte at 0.
+void CNamcoSystem22::DrivingMotor()
+{
+  if (!m_hasWheelMotor)
+    return;
+  const bool sent = m_syscontrol[0x18] != 0 && (m_sharedRAM[0x2A / 2] & 0xF) != 0;
+  const bool relay = BIT(unsigned(m_sharedRAM[0x20 / 2]), 3);
+
+  // The relay takes a moment to close: a frame here. Rave Racer turns it on a
+  // frame before it writes its first byte, and the 0 there is full strength.
+  m_wheelMotor.SetCommand(uint8_t(m_sharedRAM[0x40 / 2]), sent && relay && m_wheelRelay);
+  m_wheelRelay = relay;
+}
+
 void CNamcoSystem22::DrivingIO()
 {
+  DrivingMotor();
   if (m_syscontrol[0x18] == 0)   // (the sound MCU held in reset)
     return;
   // the game's offsets (MAME's, m_driving)
@@ -1627,6 +1647,13 @@ void CNamcoSystem22::MCUPortWrite(int port, uint8_t data)
       m_motorFrames = 30;
     }
   }
+  // Dirt Dash's output 1 is the relay of the wheel's motor
+  if (port == 4 && m_dirtDash && (~m_mcuIOControl & data & 0x20))
+  {
+    m_wheelRelay = BIT(m_mcuOutData, 1);
+    if (!m_wheelRelay)
+      m_wheelMotor.SetForce(0);
+  }
   // MAME's mcu_port4_w: bit 5 latches outputs 0-7 (0 is the coin counter),
   // bit 6 outputs 8-15. RawLamps has outputs 0-7 only (it is 8 bits).
   if (port == 4 && m_outputs)
@@ -1707,9 +1734,9 @@ void CNamcoSystem22::ResetAudio()
 
 // The C352's front outputs, and its rear ones on a cabinet with rear speakers
 // (Games.xml audio QuadFrontRear: Cyber Commando; MAME's routes, 1.0 to each
-// speaker; the other cabinets wire outputs 2 and 3 to a gas tank speaker, a
-// subwoofer or a seat, not played), resampled to the output rate (linear
-// interpolation, as the other boards)
+// speaker), resampled to the output rate (linear interpolation, as the other
+// boards). Other cabinets wire outputs 2 and 3 to a speaker of their own, in the
+// seat or the gas tank: played in the middle, on both sides
 void CNamcoSystem22::MixAudio()
 {
   if (m_outRate != OUTPUT_RATE * FRAME_HZ / OutputRefreshHz(m_config))
@@ -1737,8 +1764,9 @@ void CNamcoSystem22::MixAudio()
       GenerateSound(size_t(i + 2 - (m_sndBase + m_snd[0].size())));
     const size_t j = size_t(i - m_sndBase);
     const auto at = [&](int c) { return m_snd[c][j] + (m_snd[c][j + 1] - m_snd[c][j]) * frac; };
-    m_outL[k] = at(0);
-    m_outR[k] = at(1);
+    const float ownSpeakers = at(2) * m_output2Speaker + at(3) * m_output3Speaker;
+    m_outL[k] = at(0) + ownSpeakers;
+    m_outR[k] = at(1) + ownSpeakers;
     if (rearSpeakers)
     {
       m_outRL[k] = at(2);
@@ -2110,6 +2138,8 @@ void CNamcoSystem22::RenderFrame(void)
 void CNamcoSystem22::Reset(void)
 {
   memset(m_syscontrol, 0, sizeof(m_syscontrol));
+  m_wheelMotor.Stop();
+  m_wheelRelay = false;
   m_link.Reset();
   m_irqState = m_irqEnabled = 0;
   std::fill(std::begin(m_levelAsserted), std::end(m_levelAsserted), false);
@@ -2607,6 +2637,7 @@ Result CNamcoSystem22::Init(const Game &game, const ROMSet &rom_set)
       m_driving = { 0x280, 0xD80, 0x610, 0x610, 32, 992, 3008 };
     }
     m_dirtDash = name == "dirtdash";
+    m_hasWheelMotor = name == "raverace" || name == "acedrive" || name == "victlap";
     m_airCombat = name == "airco22b";
     m_timeCrisis = name == "timecris";
     m_tokyoWars = name == "tokyowar";
@@ -2637,6 +2668,43 @@ Result CNamcoSystem22::Init(const Game &game, const ROMSet &rom_set)
     polyMemory.alpineRacer2 = m_alpineRacer2;
     m_alpine = name == "alpinerd" || m_alpineSurfer || m_alpineRacer2;
 
+    // the speakers on the C352's outputs 2 and 3 (MAME's routes and levels). Air
+    // Combat 22's subwoofer on output 2 isn't played: it gets the front outputs'
+    // sound again, and the cabinet lets only the bass through
+    if (m_tokyoWars)
+    {
+      m_output2Speaker = 0.5f;    // a bass shaker
+      m_output3Speaker = 1.0f;    // the headrest: the crew's voices
+    }
+    else if (m_cyberCycles || name == "aquajet")
+      m_output2Speaker = 1.0f;    // in the gas tank
+    else if (m_dirtDash)
+      m_output3Speaker = 0.5f;    // the road's noise
+
+    // Ridge Racer's three monitor version: a board for each screen, linked by
+    // their C139s, with the switches SW2:1 and 2 for which one it is (0 = on).
+    // The centre one, unless an environment variable asks for a side.
+    // The centre's board sends the race and the sides' take it, as Driver's Eyes
+    // (the cable is said to be split like that in Ridge Racer Full Scale; this
+    // cabinet's isn't known. The game only turns the sides' view 60 degrees: it
+    // allows for no difference in time between them)
+    m_dipSwitches = ALL_SWITCHES_OFF;
+    m_threeMonitors = game.name == "ridgerac3m";
+    if (m_threeMonitors)
+    {
+      const char *setting = getenv("SUPERMODEL_NAMCOSYSTEM22_SCREEN");
+      const std::string screen = setting ? setting : "";
+      if (screen == "left")
+        m_dipSwitches &= ~SWITCH_2_1;
+      else if (screen != "right")
+        m_dipSwitches &= ~SWITCH_2_2;
+
+      const bool centre = !(m_dipSwitches & SWITCH_2_2);
+      m_link.SetRole(centre ? NamcoSystem22::CLink::Role::Sender : NamcoSystem22::CLink::Role::Relay);
+      InfoLog("Ridge Racer: the %s screen's board%s.", centre ? "centre" : screen.c_str(),
+              m_server ? ", linked" : " (no link: the network is off)");
+    }
+
     // the start lamp's MCU output (MAME's table above mcu_port4_w)
     if (m_airCombat || m_tokyoWars)
       m_startLampBit = 1;
@@ -2662,6 +2730,13 @@ Result CNamcoSystem22::Init(const Game &game, const ROMSet &rom_set)
     m_mcu.portRead = [this](int port) { return MCUPortRead(port); };
     m_mcu.portWrite = [this](int port, uint8_t data) { MCUPortWrite(port, data); };
     m_mcu.adcRead = [this](int channel) { return MCUADCRead(channel); };
+    // Dirt Dash's MCU sends the wheel's motor board its byte itself, each frame
+    // (MAME: the mother board's J2 pin 7, /TXD)
+    m_mcu.uartTransmit = [this](int uart, uint8_t data)
+    {
+      if (m_dirtDash && uart == 0)
+        m_wheelMotor.SetCommand(data, m_wheelRelay);
+    };
   }
   else
   {
@@ -2673,8 +2748,8 @@ Result CNamcoSystem22::Init(const Game &game, const ROMSet &rom_set)
   // the link: to the next machine with the network on (the Network options,
   // as the Model 1, 2 and 3 boards)
   if (game.netboard_present)
-    m_link.Init(m_server, m_config["AddressOut"].ValueAs<std::string>(), uint16_t(m_config["PortOut"].ValueAs<unsigned>()),
-                m_config["NetFrameSync"].ValueAsDefault<bool>(true));
+    m_link.Init(m_server, LinkTypes::System22Link, m_config["AddressOut"].ValueAs<std::string>(), uint16_t(m_config["PortOut"].ValueAs<unsigned>()),
+                m_threeMonitors || m_config["NetFrameSync"].ValueAsDefault<bool>(true));
   m_outL.assign(MAX_SAMPLES_PER_FRAME, 0.0f);
   m_outR.assign(MAX_SAMPLES_PER_FRAME, 0.0f);
   m_outRL.assign(MAX_SAMPLES_PER_FRAME, 0.0f);
@@ -2693,18 +2768,7 @@ Result CNamcoSystem22::Init(const Game &game, const ROMSet &rom_set)
   std::set<std::string> extra_hw;
   if (game.netboard_present)
     extra_hw.insert("Link (C139)");
-  if (!game.version.empty())
-    std::cout << "    Title:          " << game.title << " (" << game.version << ")" << std::endl;
-  else
-    std::cout << "    Title:          " << game.title << std::endl;
-  std::cout << "    ROM Set:        " << game.name << std::endl;
-  std::cout << "    Developer:      " << game.manufacturer << std::endl;
-  std::cout << "    Year:           " << game.year << std::endl;
-  std::cout << "    Hardware:       " << Game::SteppingName(game.stepping) << std::endl;
-  if (extra_hw.empty())
-    extra_hw.insert("None");
-  std::cout << "    Extra Hardware: " << Util::Format(", ").Join(extra_hw) << std::endl;
-  std::cout << std::endl;
+  PrintGameInfo(game, extra_hw);
 
   InfoLog("Namco System 22: %s initialized.", game.title.c_str());
   return Result::OKAY;
@@ -2716,49 +2780,14 @@ CNamcoSystem22::CNamcoSystem22(Util::Config::Node &config, CInputs *inputs, COut
     m_outputs(outputs),
     m_server(server)
 {
-  memset(&m_68K, 0, sizeof(m_68K));
+  m_wheelMotor.Init(inputs, config["ForceFeedback"].ValueAsDefault<bool>(false));
 }
 
-/*
- * The tiles are in the ROMs, so the files are the same each time. Each tile
- * is 8-bit pens (the polygon or the sprite gives the palette), shown as gray
- * levels. Sprite pen FF is transparent.
- */
+// The textures are in the ROMs, so the files are the same each time
 void CNamcoSystem22::DumpTextures(void) const
 {
-  auto dump = [](const char *name, const char *file, const std::vector<uint8_t> &rom, int tileSize, bool transparentFF)
-  {
-    constexpr int width = 4096;
-    const int tilesPerRow = width / tileSize;
-    const size_t tileBytes = size_t(tileSize) * tileSize;
-    const size_t numTiles = rom.size() / tileBytes;
-    if (numTiles == 0)
-      return;
-    const int height = int((numTiles + tilesPerRow - 1) / tilesPerRow) * tileSize;
-    std::vector<uint8_t> image(size_t(width) * height * 4, 0);
-    for (size_t tile = 0; tile < numTiles; tile++)
-    {
-      const int x0 = int(tile % tilesPerRow) * tileSize;
-      const int y0 = int(tile / tilesPerRow) * tileSize;
-      const uint8_t *src = &rom[tile * tileBytes];
-      for (int y = 0; y < tileSize; y++)
-      {
-        uint8_t *dest = &image[(size_t(y0 + y) * width + x0) * 4];
-        for (int x = 0; x < tileSize; x++)
-        {
-          const uint8_t pen = *src++;
-          *dest++ = pen;
-          *dest++ = pen;
-          *dest++ = pen;
-          *dest++ = transparentFF && pen == 0xFF ? 0 : 0xFF;
-        }
-      }
-    }
-    if (!Util::WriteSurfaceToBMP<Util::RGBA8>(file, image.data(), width, height, false))   // returns true on error
-      printf("Wrote %s to '%s'\n", name, file);
-  };
-  dump("texture tiles", "textures.bmp", m_textileROM, 16, false);
-  dump("sprite tiles", "sprites.bmp", m_spriteROM, 32, true);   // (Super 22 only)
+  NamcoTextureDump::WriteBanks(m_polygons.Tilemap(), [this](uint32_t x, uint32_t y) { return m_polygons.TexturePen(x, y); });
+  NamcoTextureDump::WriteSprites(m_spriteROM);   // (Super 22 only)
 }
 
 CNamcoSystem22::~CNamcoSystem22(void)

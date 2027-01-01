@@ -610,6 +610,16 @@ Ensure that the appropriate drive board ROM files are present in the
 corresponding games' ZIP archives, otherwise Supermodel will silently proceed
 without force feedback.
 
+Of Namco's games, 'Rave Racer', 'Ace Driver', 'Ace Driver: Victory Lap', 'Dirt
+Dash' and 'Motocross Go!' have force feedback, and need no other ROMs for it.
+In 'Rave Racer', the steering wheel's motor must first be turned on in the test
+menu: select CHECK (with the gas pedal), select FEEDBACK STEERING the same way,
+and turn the wheel to change it to ON.
+
+'Race On!' has it too, with its motor board's ROM (ro1_str-0a.ic16) in the ZIP
+archive. The game then tests the board when it starts.  Save states made without
+force feedback don't have it: start the game again to use it.
+
 Force feedback will only work with the DirectInput (the default on Windows) and
 XInput input systems.  XInput is intended only for XBox 360 controllers, which
 do not support force feedback through DirectInput.
@@ -623,14 +633,16 @@ Force feedback can be enabled and tuned in the configuration file.  Setting
 
     ForceFeedback = 1
 
-There are four DirectInput effects: constant force, self centering, friction,
-and vibration.  The strength of each can be tuned with the following settings
-(constant force separately for each direction):
+There are five DirectInput effects: constant force, self centering, friction,
+damper (the motor braking, on the drive boards that can), and vibration.  The
+strength of each can be tuned with the following settings (constant force
+separately for each direction):
 
     DirectInputConstForceLeftMax = 100
     DirectInputConstForceRightMax = 100
     DirectInputSelfCenterMax = 100
     DirectInputFrictionMax = 100
+    DirectInputDamperMax = 100
     DirectInputVibrateMax = 100
 
 They are given as percentages and represent the maximum strength for each
@@ -776,6 +788,80 @@ Magical Truck Adventure
 
 To change the region, enter Test mode and press P1 Start, P1 Start, Service, P1
 Start, Service, Test.
+
+
+Namco System 22 Games (Linked Play)
+-----------------------------------
+
+'Ace Driver', 'Ace Driver: Victory Lap', 'Cyber Commando', 'Cyber Cycles', 'Rave
+Racer', 'Ridge Racer 2' and 'Tokyo Wars' can be linked.  Turn on the network in
+each copy of Supermodel (option '-net', or in the settings), and make a ring of
+them: each one's outgoing address and port ('-address-out', '-port-out') are the
+next one's address and incoming port ('-port-in').  For two copies on the same
+computer:
+
+  Supermodel raverace.zip -net -port-in=1970 -port-out=1971
+  Supermodel raverace.zip -net -port-in=1971 -port-out=1970
+
+On the same computer, each needs a folder of its own, for its settings.
+
+Then give each machine a number of its own in the Test menu, under GAME
+OPTIONS.  The bottom line of most menus says which controls to use.
+
+  Ace Driver,     PCB ID NUMBER.  Kept when you leave Test mode.
+  Victory Lap
+  Cyber Commando  CPU NO. (the gun trigger changes it, the missile button leaves
+                  the page).  Answer Yes! when the game asks if you want to
+                  fight a challenger.
+  Cyber Cycles    ID NUMBER.
+  Rave Racer      CPU NUMBER (the wheel chooses, the gas pedal selects).  Kept
+                  when you leave the page with EXIT.
+  Ridge Racer 2   CPU NO.
+  Tokyo Wars      ID NO., and the TEAM COLOR (the right trigger changes them).
+
+Machines with the same number do not see each other.  Give each one another car,
+color or team as well.
+
+
+Ridge Racer (Three Monitor Version)
+-----------------------------------
+
+This cabinet has a board for each of its three screens.  Run a copy of
+Supermodel for each one, linked as above, with the environment variable
+SUPERMODEL_NAMCOSYSTEM22_SCREEN set to 'left' or 'right' for the sides.  Without
+it, a copy is the center screen, which has the controls and can also be played
+alone.
+
+On Windows, with all three on the same computer, each from a folder of its own:
+
+  Center:  Supermodel ridgerac3m.zip -net -port-in=1970 -port-out=1971
+
+  Left:    set SUPERMODEL_NAMCOSYSTEM22_SCREEN=left
+           Supermodel ridgerac3m.zip -net -port-in=1971 -port-out=1972
+
+  Right:   set SUPERMODEL_NAMCOSYSTEM22_SCREEN=right
+           Supermodel ridgerac3m.zip -net -port-in=1972 -port-out=1970
+
+On three computers, each one's '-address-out' is the address of the next: the
+left's for the center, the right's for the left, and the center's for the right.
+They can all use the same port.  If they are 192.168.1.10 (center), 192.168.1.11
+(left) and 192.168.1.12 (right):
+
+  Center:  Supermodel ridgerac3m.zip -net -port-in=1970 -port-out=1970
+             -address-out=192.168.1.11
+
+  Left:    set SUPERMODEL_NAMCOSYSTEM22_SCREEN=left
+           Supermodel ridgerac3m.zip -net -port-in=1970 -port-out=1970
+             -address-out=192.168.1.12
+
+  Right:   set SUPERMODEL_NAMCOSYSTEM22_SCREEN=right
+           Supermodel ridgerac3m.zip -net -port-in=1970 -port-out=1970
+             -address-out=192.168.1.10
+
+(Each 'Supermodel' command is one line.)  Use the same version of Supermodel on
+all of them, and allow it through each one's firewall.  The machines wait for
+each other at every frame, so a wired network is best.  The link has no
+password: do not open its port to the Internet.
 
 
 Sega Rally 2
@@ -1238,11 +1324,13 @@ not.  All options are case sensitive.
 
     Option:         -no-idle-skip
 
-    Description:    Executes PowerPC idle loops (loops that only wait for an
-                    interrupt to change memory) in full.  By default they are
-                    detected and skipped up to the next event, which saves host
-                    CPU time without changing emulated timing.  Use this option
-                    if a game behaves differently with idle skipping enabled.
+    Description:    Executes the main CPU's idle loops (loops that only wait for
+                    an interrupt to change memory, or for a line of the screen)
+                    in full.  By default they are detected and skipped up to the
+                    next event, which saves host CPU time without changing
+                    emulated timing.  Use this option if a game behaves
+                    differently with idle skipping enabled.  Applies to Model 3
+                    and Namco System 23 only.
 
     ----------------
 
@@ -1419,8 +1507,9 @@ All settings are case sensitive.
 
     Argument:       Integer.
 
-    Description:    If set to 1 (the default), PowerPC idle loops are skipped;
-                    if set to 0, they are executed in full.  Equivalent to the
+    Description:    If set to 1 (the default), the main CPU's idle loops are
+                    skipped; if set to 0, they are executed in full.  Applies to
+                    Model 3 and Namco System 23 only.  Equivalent to the
                     '-idle-skip' and '-no-idle-skip' command line options.
 
     ----------------
@@ -1507,9 +1596,9 @@ All settings are case sensitive.
     Description:    If true, each frame is drawn in software instead of with
                     OpenGL.  This is slow, and is intended for debugging: the
                     software renderer is the reference for the OpenGL renderer.
-                    Applies to Model 1, Model 2, System 32, and System 22
-                    only.  The default is false.  There is no command line
-                    option for this setting, and the GUI does not show it.
+                    Applies to all systems except Model 3 and PRO-1000.
+                    The default is false.  There is no command line option for
+                    this setting, and the GUI does not show it.
 
     ----------------
 
@@ -1574,12 +1663,13 @@ All settings are case sensitive.
     Name:           DirectInputConstForceLeftMax
                     DirectInputConstForceRightMax
                     DirectInputFrictionMax
+                    DirectInputDamperMax
                     DirectInputSelfCenterMax
                     DirectInputVibrateMax
 
     Argument:       Integer value.
 
-    Description:    Sets strength of the four DirectInput force feedback
+    Description:    Sets strength of the five DirectInput force feedback
                     effects in percent, the constant force separately for
                     leftward and rightward forces.  Default is 100, indicating
                     full strength.  Values exceeding 100% will distort the
@@ -2265,31 +2355,43 @@ CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
 ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF
 THE POSSIBILITY OF SUCH DAMAGE.
 
-Parts of Supermodel, mainly its Sega Model 1 and Model 2 support, are based on
-code from MAME.  The files concerned say so in the comment at the top of each
-file.  Supermodel as a whole, including those files, is distributed under the
-GNU General Public License (see LICENSE.txt).  The authors of that code made it
-available under the following license:
+Parts of Supermodel, mainly its Sega Model 1 and Model 2 and Namco System 21,
+22 and 23 support, are based on code from MAME.  The files concerned say so in
+the comment at the top of each file.  Supermodel as a whole, including those
+files, is distributed under the GNU General Public License (see LICENSE.txt).
+The authors of that code made it available under the following license:
 
 Copyright (c) Aaron Giles
+Copyright (c) Alex W. Jackson
 Copyright (c) Andreas Naive
 Copyright (c) Angelo Salese
 Copyright (c) Ariane Fugmann
+Copyright (c) Bryan McPhail
 Copyright (c) David Haywood
 Copyright (c) ElSemi
 Copyright (c) Ernesto Corvi
+Copyright (c) Fabio Priuli
 Copyright (c) Farfetch'd
+Copyright (c) hap
+Copyright (c) K.Wilkins
 Copyright (c) Karl Stenerud
 Copyright (c) Matthew Daniels
 Copyright (c) Miguel Angel Horna
 Copyright (c) Morten Shearman Kirkegaard
+Copyright (c) Naibo
+Copyright (c) Nathan Woods
 Copyright (c) Olivier Galibert
 Copyright (c) Peter Wilhelmsen
+Copyright (c) Phil Stroffolino
+Copyright (c) Philip Bennett
 Copyright (c) R. Belmont
 Copyright (c) Robbbert
+Copyright (c) Ryan Holtz
 Copyright (c) Samuel Neves
 Copyright (c) smf
+Copyright (c) superctr
 Copyright (c) Tony La Porta
+Copyright (c) Vas Crabb
 Copyright (c) Ville Linde
 All rights reserved.
 

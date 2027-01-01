@@ -112,9 +112,14 @@
 #include "Model2/Model2.h"
 #include "System32/System32.h"
 #include "NamcoSystem22/NamcoSystem22.h"
+#include "NamcoSystem21/NamcoSystem21.h"
+#include "NamcoSystem21/NamcoSystem21WinRun.h"
+#include "NamcoSystem23/NamcoSystem23.h"
 #include "Graphics/Model1Render.h"
 #include "Graphics/System32Render.h"
 #include "Graphics/NamcoSystem22Render.h"
+#include "Graphics/NamcoSystem21Render.h"
+#include "Graphics/NamcoSystem23Render.h"
 #include "Graphics/IRender2D.h"
 #include "OSD/Audio.h"
 #include "OSD/ConsoleInput.h"
@@ -1943,6 +1948,10 @@ static IRender2D *CreateRender2D(IEmulator *Emu)
     return new CSystem32Render();
   if (dynamic_cast<CNamcoSystem22 *>(Emu))
     return new CNamcoSystem22Render();
+  if (dynamic_cast<CNamcoSystem21 *>(Emu) || dynamic_cast<CNamcoSystem21WinRun *>(Emu))
+    return new CNamcoSystem21Render();
+  if (dynamic_cast<CNamcoSystem23 *>(Emu))
+    return new CNamcoSystem23Render();
   return new CRender2D(s_runtime_config);
 }
 
@@ -3669,10 +3678,12 @@ Util::Config::Node DefaultConfig()
   // fast), else its DSP programs run (low level, more accurate). Model 2:
   // only 2B has the low level one (2A/2C are always simulated)
   config.Set("HighLevelGeometrizer", true, "Core");
-  // CModel1, CModel2: how translucent polygons (Model 1 moire, Model 2
-  // checkerboard) are drawn: every other pixel (1x1), every other pixel of
-  // the native grid (scaled with the resolution), or blended 50%
+  // CModel1, CModel2, CNamcoSystem23: how translucent polygons (Model 1 moire,
+  // Model 2 checkerboard, System 23 half blend) are drawn: every other pixel
+  // (1x1), every other pixel of the native grid (scaled with the resolution),
+  // or blended 50% (System 23: as Original)
   config.Set("Transparency", 0, "Video", 0, 0, { 0,1,2 });
+  config["Transparency"].GetValue()->GetValueRange()->SetNote("Model 1/2, Namco System 23 (Blend: as Original)");
   config.Set<std::string>("ROMDirectory", FileSystemPath::GetPath(FileSystemPath::ROMs), "Core", "", ""); // where the GUI looks for <romset>.zip
   // 2D and 3D graphics engines
   config.Set("MultiTexture", false, "Legacy3D");
@@ -3698,7 +3709,9 @@ Util::Config::Node DefaultConfig()
 
   // Platform-specific/UI
   config.Set("New3DEngine", true, "Video");
-  config.Set("QuadRendering", false, "Video");
+  config["New3DEngine"].GetValue()->GetValueRange()->SetNote("Model 3 only");
+  config.Set("QuadRendering", true, "Video");
+  config["QuadRendering"].GetValue()->GetValueRange()->SetNote("Model 2/3 only");
   config.Set("SoftwareRendering", false);  // for debugging: not in the GUI, no command-line option
   config.Set("XResolution", 496, "Video");
   config.Set("YResolution", 384, "Video");
@@ -3732,6 +3745,7 @@ Util::Config::Node DefaultConfig()
   config.Set("DirectInputConstForceRightMax", 100, "ForceFeedback", 0, 100);
   config.Set("DirectInputSelfCenterMax", 100, "ForceFeedback", 0, 100);
   config.Set("DirectInputFrictionMax", 100, "ForceFeedback", 0, 100);
+  config.Set("DirectInputDamperMax", 100, "ForceFeedback", 0, 100);
   config.Set("DirectInputVibrateMax", 100, "ForceFeedback", 0, 100);
   // XInput ForceFeedback
   config.Set("XInputConstForceThreshold", 30, "ForceFeedback", 0, 100);
@@ -3742,6 +3756,7 @@ Util::Config::Node DefaultConfig()
   config.Set("SDLConstForceMax", 100, "ForceFeedback", 0, 100);
   config.Set("SDLSelfCenterMax", 100, "ForceFeedback", 0, 100);
   config.Set("SDLFrictionMax", 100, "ForceFeedback", 0, 100);
+  config.Set("SDLDamperMax", 100, "ForceFeedback", 0, 100);
   config.Set("SDLVibrateMax", 100, "ForceFeedback", 0, 100);
   config.Set("SDLConstForceThreshold", 30, "ForceFeedback", 0, 100);
 
@@ -3751,6 +3766,7 @@ Util::Config::Node DefaultConfig()
   config.Set("SDLConstForceMax", 100, "ForceFeedback", 0, 100);
   config.Set("SDLSelfCenterMax", 100, "ForceFeedback", 0, 100);
   config.Set("SDLFrictionMax", 100, "ForceFeedback", 0, 100);
+  config.Set("SDLDamperMax", 100, "ForceFeedback", 0, 100);
   config.Set("SDLVibrateMax", 100, "ForceFeedback", 0, 100);
   config.Set("SDLConstForceThreshold", 30, "ForceFeedback", 0, 100);
 #endif
@@ -3766,7 +3782,7 @@ Util::Config::Node DefaultConfig()
   // Linked machines wait for each other at each frame. Model 3's net board
   // always waits.
   config.Set("NetFrameSync", true, "Network");
-  config["NetFrameSync"].GetValue()->GetValueRange()->SetNote("Model 1, Model 2, System 32 and System 22 only");
+  config["NetFrameSync"].GetValue()->GetValueRange()->SetNote("Model 1, Model 2, System 32, System 22 and System 23 only");
   config.Set("Streaming", false, "Network");
   config.Set<std::string>("Decoder", "H265", "Network", "", "");
   config.Set<std::string>("Decorder", "H265", "Network", "", "");
@@ -4136,7 +4152,8 @@ static void Help(void)
   puts("Net Options:");
   puts("  -no-net                 Do not link machines [Default]");
   puts("  -net                    Link machines (Model 3 net board, Model 1, Model 2");
-  puts("                          and System 32 communication boards, System 22 link)");
+  puts("                          and System 32 communication boards, System 21, 22");
+  puts("                          and 23 links)");
   puts("  -simulate-netboard      Simulate the net board (Model 3 only) [Default]");
   puts("  -emulate-netboard       Emulate the net board (Model 3 only; requires");
   puts("                          -no-threads)");
@@ -5521,13 +5538,10 @@ int main(int argc, char **argv)
   }
 
   // Network server: for the net board, and for the programs that connect to
-  // the PRO-1000. If it cannot listen, emulation continues.
+  // the PRO-1000. The subsystem that uses it starts it.
   if (game.platform == Game::PLATFORM_PRO1000 || (game.netboard_present && s_runtime_config["Network"].ValueAs<bool>() && !soloLink))
   {
     netServer = std::make_shared<CNetServer>(s_runtime_config["PortIn"].ValueAs<unsigned>(), "Supermodel " + SupermodelVersion() + " (" + game.name + ")");
-    // 12/21: with the simulated net board, CSimNetBoard::Init starts it once its message handlers are there
-    if (!(game.platform == Game::PLATFORM_MODEL3 && s_runtime_config["SimulateNet"].ValueAsDefault<bool>(true)))
-      netServer->Start();
   }
 
   // Console input is created only when something reads it: the emulated
@@ -5557,6 +5571,12 @@ int main(int argc, char **argv)
     Model3 = new CSystem32(s_runtime_config, Inputs, Outputs, netServer);
   else if (game.platform == Game::PLATFORM_NAMCOSYSTEM22)
     Model3 = new CNamcoSystem22(s_runtime_config, Inputs, Outputs, netServer);
+  else if (game.platform == Game::PLATFORM_NAMCOSYSTEM21 && game.stepping == Game::Stepping::NAMCOSYSTEM21_WINRUN)
+    Model3 = new CNamcoSystem21WinRun(s_runtime_config, Inputs, Outputs, netServer);
+  else if (game.platform == Game::PLATFORM_NAMCOSYSTEM21)
+    Model3 = new CNamcoSystem21(s_runtime_config, Inputs, Outputs, netServer);
+  else if (game.platform == Game::PLATFORM_NAMCOSYSTEM23)
+    Model3 = new CNamcoSystem23(s_runtime_config, Inputs, Outputs, netServer);
   else
     Model3 = new CModel3(s_runtime_config, Inputs, Outputs, netServer);
 

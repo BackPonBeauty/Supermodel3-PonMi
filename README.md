@@ -478,6 +478,7 @@ This software is distributed under the **GNU General Public License version 3 (G
 
 - It is based on [Supermodel3](https://github.com/trzy/Supermodel), which is GPL v3, so this modified program as a whole is GPL v3 as well.
 - The FFmpeg (`--enable-gpl`), x264 and x265 it contains are GPL too, and the distributed exe is under the GPL. Versions and build steps: [Docs/BUILD_FFMPEG.md](Docs/BUILD_FFMPEG.md).
+- Parts of it, mainly the Sega Model 1 and Model 2 and Namco System 21, 22 and 23 support, are based on code from [MAME](https://www.mamedev.org) by Aaron Giles, Alex W. Jackson, Andreas Naive, Angelo Salese, Ariane Fugmann, Bryan McPhail, David Haywood, ElSemi, Ernesto Corvi, Fabio Priuli, Farfetch'd, hap, K.Wilkins, Karl Stenerud, Matthew Daniels, Miguel Angel Horna, Morten Shearman Kirkegaard, Naibo, Nathan Woods, Olivier Galibert, Peter Wilhelmsen, Phil Stroffolino, Philip Bennett, R. Belmont, Robbbert, Ryan Holtz, Samuel Neves, smf, superctr, Tony La Porta, Vas Crabb and Ville Linde. Their code was made available under the BSD 3-Clause License: the full notice is in the Acknowledgments section of [Docs/README.txt](Docs/README.txt).
 - Anyone may use, modify and redistribute it. When you distribute it (modified or not), provide the source under GPL v3 too.
 - The licenses of the libraries are listed below and in [PonMi_LICENSE.txt](PonMi_LICENSE.txt). Their full license texts are in [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt) (include it when you distribute the exe).
 - No game ROM is included.

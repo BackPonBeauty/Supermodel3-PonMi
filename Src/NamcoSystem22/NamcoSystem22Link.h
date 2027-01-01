@@ -22,7 +22,8 @@
  * NamcoSystem22Link.h
  *
  * The C139 SCI, the serial chip that links System 22 cabinets (Ridge Racer 2,
- * Rave Racer, Ace Driver, Tokyo Wars, Dirt Dash...). MAME has no model of it
+ * Rave Racer, Ace Driver, Victory Lap, Cyber Commando, Cyber Cycles, Tokyo Wars;
+ * Dirt Dash, Aqua Jet and Air Combat 22 send nothing by it). MAME has no model of it
  * (its register 0 reads 4, writes are ignored); this one is worked out from
  * Ridge Racer 2's driver (the interrupt handler at 1BE4C, the frame builder at
  * 1C5CA, the sender at 1BF38) and agrees with the model of the
@@ -47,7 +48,11 @@
  *                   reads n while busy, then 0
  *   6 RX pointer    the receive ring's next word (low 12 bits)
  *   7 TX pointer    the first word to send (0000-1FFF; a pointer into the
- *                   ring relays a received frame and wraps inside the ring)
+ *                   ring relays a received frame). It wraps inside its half of
+ *                   the buffer: Ridge Racer's three monitor version uses all of
+ *                   0000-0FFF as a ring for what it sends. It moves on with
+ *                   the words sent: Time Crisis II sends a message of more
+ *                   than FF words in pieces and sets it for the first only
  *
  * The cabinets make a ring: each one's transmitter feeds the next one's
  * receiver, and the game relays the frames of the others. Between machines,
@@ -61,6 +66,7 @@
 #define INCLUDED_NAMCOSYSTEM22LINK_H
 
 #include "Network/NetServer.h"
+#include "Model3/NetBoardLink.h"
 #include <atomic>
 #include <cstdint>
 #include <deque>
@@ -71,7 +77,6 @@
 #include <vector>
 
 class CBlockFile;
-class CNetBoardLink;
 
 namespace NamcoSystem22
 {
@@ -97,6 +102,11 @@ namespace NamcoSystem22
      */
     void Tick(const std::function<bool()> &raiseIRQ);
 
+    // An interrupt raised and not yet cleared by writing the status (register
+    // 0): the chip's interrupt output, held until then (System 21's C148 sees
+    // it as a level, so an acknowledge alone doesn't lose it)
+    bool RequestPending() const { return m_request; }
+
     // Once a video frame: the frames sent go to the next machine, and the
     // previous machine's arrive
     void FrameSync();
@@ -106,13 +116,24 @@ namespace NamcoSystem22
     void LoadState(CBlockFile *file);
 
     /*
-     * Init(server, address, port, frameSync):
+     * Init(server, type, address, port, frameSync):
      *
      * With a server, frames go to the next machine at address:port; without
      * one nothing is received. frameSync: the machines wait for each other at
      * each frame (lock step).
      */
-    void Init(std::shared_ptr<CNetServer> server, const std::string &address, uint16_t port, bool frameSync);
+    void Init(std::shared_ptr<CNetServer> server, const CNetBoardLink::LinkType &type, const std::string &address, uint16_t port, bool frameSync);
+
+    /*
+     * The machine's place on the cable. Ring (System 22): each machine's
+     * transmitter feeds the next one's receiver. Sender and Relay (Driver's
+     * Eyes and Ridge Racer's three monitor version, one transmitter wired to
+     * the other machines' receivers): the
+     * sender's frames go round the ring of instances, each relay taking them
+     * and passing them on; what comes back to the sender is dropped.
+     */
+    enum class Role { Ring, Sender, Relay };
+    void SetRole(Role role) { m_role = role; }
 
     CLink();
     ~CLink();
@@ -125,6 +146,8 @@ namespace NamcoSystem22
     void Transmit(unsigned pointer, unsigned count);
     void Place(const std::vector<uint16_t> &frame);
     void ConnectProc();
+    void SendBlock(const std::deque<std::vector<uint16_t>> &frames);
+    bool ReceiveBlock(std::deque<std::vector<uint16_t>> &frames);
 
     uint16_t m_ram[0x2000];
     uint16_t m_reg[8];
@@ -139,6 +162,9 @@ namespace NamcoSystem22
     std::atomic_bool m_quit = false;
     bool m_frameSync = true;
     bool m_lost = false;
+    const char *m_name = "";   // the type of link, for the log
+    Role m_role = Role::Ring;
+    bool m_request = false;
   };
 }
 
