@@ -2359,6 +2359,13 @@ void CNew3D::RenderViewport(UINT32 addr)
 				m_modelMat.LoadMatrix(m);
 				m_modelMat.MultMatrix(g_satView.camFix);
 				MultMatrix(0, m_modelMat);
+				// 2027/01/01 (owner: the shadows move on the satellite): the game gives the sun as its own camera sees it - turned
+				// over to ours as the world is, else the sun swung about as the two cameras parted
+				const float sf = -vp->lightingParams[2], sr = vp->lightingParams[0], sd = -vp->lightingParams[1];	// Real3D: forward, right, down
+				const float *cf = g_satView.camFix;
+				vp->lightingParams[0] = cf[1]*sf + cf[5]*sr + cf[9]*sd;
+				vp->lightingParams[1] = -(cf[2]*sf + cf[6]*sr + cf[10]*sd);
+				vp->lightingParams[2] = -(cf[0]*sf + cf[4]*sr + cf[8]*sd);
 			}
 		}
 		// 12/05 (owner: the name tags must sit on the models, not swim): the world -> eye matrix this frame's 3D world is
