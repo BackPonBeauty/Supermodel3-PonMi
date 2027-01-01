@@ -9,7 +9,7 @@ A Windows build of the Sega Model 3 emulator [Supermodel](https://github.com/trz
 
 ### [⬇️ 最新版をダウンロード / Download the latest version](https://github.com/BackPonBeauty/Supermodel3-PonMi/releases/latest)
 
-> Build 20270101 / PonLuncher 3.1.2 · Windows 10 / 11, 64-bit
+> Build 20270101 / PonLuncher 3.1.3 · Windows 10 / 11, 64-bit
 
 **ファンが作った非公式のもので、セガとは関係ありません。無料です。ゲームのROMは入っていません。ゲームやキャラクターの名前などの権利は、それぞれの権利者のものです。**
 
