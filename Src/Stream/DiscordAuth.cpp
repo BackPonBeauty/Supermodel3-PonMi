@@ -123,6 +123,7 @@ namespace DiscordAuth
       else if (k == "ExpiresAt")    s_saved.expiresAt = atoll(v.c_str());
       else if (k == "UserId")       s_saved.userId = v;
       else if (k == "UserName")     s_saved.userName = v;
+      else if (wasPlain)            continue;   // 2027/01/01: a plain file (anyone can write one) doesn't say who is a member
       else if (k == "MemberAt")     s_saved.memberAt = atoll(v.c_str());
       else if (k == "MemberGuild")  s_saved.memberGuild = v;
       else if (k == "MemberName")   s_saved.memberName = v;

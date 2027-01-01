@@ -4659,7 +4659,7 @@ static void SaveWindowPosToINI(bool place)
   if (size) InfoLog("Window size saved: %d x %d", w, h);
 }
 
-// 12/29 (owner): a game starts only with a Discord login. The login saved in this folder (the lobby's), else the
+// 12/29 (owner): a game starts only with a Discord login; 2027/01/01 (owner): of a member of our server. The login saved in this folder (the lobby's), else the
 // launcher's (PonMi/Config, one up from the cabinet's folder). Without one: a box, then the browser. A build without Discord keys (Stream/Secrets.h) cannot log in, so it starts no game (owner)
 static bool RequireDiscordLogin(bool ask)
 {
@@ -4674,32 +4674,60 @@ static bool RequireDiscordLogin(bool ask)
                   L"Supermodel", MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND);
     return false;
   }
-  const auto have = []() { return DiscordAuth::GetState() == State::LoggedIn; };
-  if (have())
+  using DiscordAuth::Check;
+  Check last = Check::InvalidToken;   // = a login is needed
+  const auto member = [&last]()
+  {
+    std::string token, name, id;
+    last = DiscordAuth::GetState() == State::LoggedIn && DiscordAuth::GetAccessToken(token) ? DiscordAuth::CheckMember(token, name, id) : Check::InvalidToken;
+    return last == Check::Member;
+  };
+  if (member())
     return true;
+  const Check own = last;
   if (std::ifstream("../Config/DiscordLogin.ini").good())
   {
     DiscordAuth::SetLoginFile("../Config/DiscordLogin.ini");
-    if (have())
+    if (member())
       return true;
   }
-  DiscordAuth::SetLoginFile("Config/DiscordLogin.ini");
+  if (last == Check::InvalidToken)
+    last = own;
+  if (last != Check::Unavailable)
+    DiscordAuth::SetLoginFile("Config/DiscordLogin.ini");
   std::string why;
   while (ask)
   {
-    const std::string text = (why.empty() ? std::string() : why + "\n\n") +
-      "ゲームを始めるには、Discord のログインが必要です。\nOK を押すと、ブラウザーでログイン画面が開きます。\n\n"
-      "A Discord login is needed to start a game.\nPress OK to log in with your browser.";
+    const bool again = last == Check::Unavailable;   // no answer: ask once more with the same login
+    const std::string text = again ?
+      std::string("Discord サーバー「ポン美」のメンバーか確認できませんでした。\nインターネットの接続を確かめて、OK を押すともう一度確認します。\n\n"
+      "Your membership of our Discord server could not be checked.\nCheck your internet connection and press OK to try again.") :
+      last == Check::NotMember ?
+      std::string("Discord サーバー「ポン美」のメンバーだけが遊べます。\nサーバーに参加してから OK を押すと、ブラウザーでログイン画面が開きます。\n\n"
+      "Only members of our Discord server can play.\nJoin the server, then press OK to log in with your browser.") :
+      (why.empty() ? std::string() : why + "\n\n") +
+      "ゲームを始めるには、Discord のログインが必要です（サーバー「ポン美」のメンバーだけが遊べます）。\nOK を押すと、ブラウザーでログイン画面が開きます。\n\n"
+      "A Discord login is needed to start a game (members of our server only).\nPress OK to log in with your browser.";
     wchar_t wide[1024] = {};
     MultiByteToWideChar(CP_UTF8, 0, text.c_str(), -1, wide, 1023);
     if (MessageBoxW(nullptr, wide, L"Supermodel", MB_OKCANCEL | MB_ICONINFORMATION | MB_SETFOREGROUND) != IDOK)
       break;
-    DiscordAuth::StartLogin();
-    while (DiscordAuth::GetState() == State::Waiting)
-      Sleep(100);
-    if (DiscordAuth::GetState() == State::LoggedIn)
+    if (!again)
+    {
+      DiscordAuth::StartLogin();
+      while (DiscordAuth::GetState() == State::Waiting)
+        Sleep(100);
+    }
+    if (member())
       return true;
-    why = DiscordAuth::StateText();
+    why = DiscordAuth::GetState() == State::LoggedIn ? std::string() : DiscordAuth::StateText();
+  }
+  if (last == Check::NotMember || last == Check::Unavailable)
+  {
+    const char *msg = last == Check::NotMember ? "Not a member of our Discord server: the game is not started." : "The Discord membership could not be checked: the game is not started.";
+    printf("[Discord] %s\n", msg);
+    ErrorLog("%s", msg);
+    return false;
   }
   printf("[Discord] Not logged in: the game is not started.\n");
   ErrorLog("Not logged in to Discord: the game is not started.");
