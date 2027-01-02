@@ -25,7 +25,7 @@ A Windows build of the Sega Model 3 emulator [Supermodel](https://github.com/trz
 
 1. [最新版のzip](https://github.com/BackPonBeauty/Supermodel3-PonMi/releases/latest)をダウンロードして、解凍します
 2. 自分のROM `spikeofe.zip` を `PonMi/Roms/` に入れます（ゲームは入っていません）
-3. [Discord サーバー「ポン美」](https://discord.com/invite/zpKBFDA52f)に参加します（一人で遊ぶときも、メンバーであることが必要です）
+3. [Discord サーバー「ポン美」](https://discord.com/invite/zpKBFDA52f)に参加を申請します。**参加には承認が必要です。** 承認されるまでお待ちください（一人で遊ぶときも、メンバーであることが必要です）
 4. コントローラーをつないで `PonMi/PonLuncher.exe` を起動し、**DISCORD** タブでログインしてから、**MAIN** タブで **SOLO** を押します（人数は **LINKS** で2〜8人。はじめは8人です）
 
 タイトル画面で **START** を押せば始まります。ボットは自動で入ってきます。
@@ -53,7 +53,7 @@ A Windows build of the Sega Model 3 emulator [Supermodel](https://github.com/trz
 
 - **参加する**：`PonMi/00/supermodel.exe -lobby` を起動して、Discord でログインし、あいている席を押します
 - **ホストになる**：`PonMi/PonLuncher.exe` を起動して、**DISCORD** タブでログインし、**HOST** タブで名前を入れて、**MAIN** タブの **LUNCH** を押します
-- 一人でもネットでも、遊べるのは [Discord サーバー「ポン美」](https://discord.com/invite/zpKBFDA52f)のメンバーだけです。遊ぶ相手もここで探せます
+- 一人でもネットでも、遊べるのは [Discord サーバー「ポン美」](https://discord.com/invite/zpKBFDA52f)のメンバーだけです（参加には承認が必要です）。遊ぶ相手もここで探せます
 - 映像で参加する席なら、ROMを持っていない友達も遊べます
 
 一人ひとりに自分の画面があって、同じ戦いに参加します。
@@ -109,11 +109,11 @@ NETLINK、STREAM、REMOTE の席は、右の欄でボットを選んでおくと
 
 ### ▶️ Play alone with bots
 
-No network setup, nobody to wait for. You join our Discord server and log in with Discord once.
+No network setup, nobody to wait for. You join our Discord server (each request needs our approval) and log in with Discord once.
 
 1. **Unzip** `Supermodel3-PonMi-….zip`
 2. **Put your own ROM** `spikeofe.zip` in `PonMi/Roms/` (no game is included)
-3. **Join** [our Discord server](https://discord.com/invite/zpKBFDA52f): every game starts only for its members
+3. **Join** [our Discord server](https://discord.com/invite/zpKBFDA52f): every game starts only for its members. **You apply to join and we approve each request**, so please wait until yours is accepted
 4. **Plug in your controller**, start `PonMi/PonLuncher.exe`, log in on the **DISCORD** tab, open the **MAIN** tab and press **SOLO** (**LINKS** = number of players, 2–8; it starts at 8)
 
 Press **START** at the title. You are player 1, and the bots join by themselves.
@@ -144,7 +144,7 @@ Press **START** at the title. You are player 1, and the bots join by themselves.
 | **Join a game** | Start `PonMi/00/supermodel.exe -lobby`, log in with Discord, press a free slot → [Playing](#%EF%B8%8F-playing-client) |
 | **Host a game** | Start `PonMi/PonLuncher.exe`, log in on the **DISCORD** tab, type a name on the **HOST** tab, press **LUNCH** on **MAIN** → [Hosting](#-hosting) |
 
-Playing, alone or online, is for members of [our Discord server](https://discord.com/invite/zpKBFDA52f). It is also the place to find people to play with.
+Playing, alone or online, is for members of [our Discord server](https://discord.com/invite/zpKBFDA52f). Joining needs our approval. It is also the place to find people to play with.
 Some slots stream the game as video, so a friend **without the ROM** can join too.
 
 ### 🚀 PonLuncher, the launcher
